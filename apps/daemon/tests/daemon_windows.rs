@@ -138,3 +138,126 @@ async fn daemon_refuses_to_start_when_pipe_is_already_bound() {
     let _ = child.kill();
     let _ = child.wait();
 }
+
+fn request_with(request_id: &str, method: &str, params: serde_json::Value) -> RequestEnvelope {
+    RequestEnvelope {
+        version: PROTOCOL_VERSION,
+        request_id: request_id.to_string(),
+        method: method.to_string(),
+        params,
+    }
+}
+
+#[tokio::test]
+async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path()).await;
+    let pipe_path = mcpmux_runtime::control_socket_path(data_dir.path());
+    let pipe_str = pipe_path.to_str().unwrap();
+
+    // 1. Create a stdio custom server with a literal secret in env.
+    let created = call(
+        pipe_str,
+        &request_with(
+            "sc1",
+            "servers.create",
+            serde_json::json!({
+                "server_id": "My Custom",
+                "command": "echo",
+                "args": ["hello"],
+                "env": {"API_KEY": "win_literal_secret"},
+            }),
+        ),
+    )
+    .await;
+    assert!(created.ok, "servers.create failed: {:?}", created.error);
+    let data = created.data.unwrap();
+    assert_eq!(data["server_id"], "mycustom");
+    assert_eq!(data["enabled"], false);
+    let space_id = data["space_id"].as_str().unwrap().to_string();
+
+    // 2. Create an HTTP custom server in the same Space; first server stays intact.
+    let created_http = call(
+        pipe_str,
+        &request_with(
+            "sc2",
+            "servers.create",
+            serde_json::json!({
+                "server_id": "remote-api",
+                "url": "https://example.com/mcp",
+                "headers": {"Authorization": "Bearer win_header_secret"},
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        created_http.ok,
+        "http servers.create failed: {:?}",
+        created_http.error
+    );
+
+    // 3. Duplicate (including normalized collision) is rejected.
+    let dup = call(
+        pipe_str,
+        &request_with(
+            "sc3",
+            "servers.create",
+            serde_json::json!({"server_id": "my_custom", "command": "echo"}),
+        ),
+    )
+    .await;
+    assert!(!dup.ok, "duplicate normalized id must fail");
+    assert_eq!(dup.error.unwrap().code, mcpmux_control::codes::CONFLICT);
+
+    // 4. Space config file holds placeholders, never plaintext secrets.
+    let space_file = data_dir
+        .path()
+        .join("spaces")
+        .join(format!("{space_id}.json"));
+    let space_content = std::fs::read_to_string(&space_file).unwrap();
+    assert!(!space_content.contains("win_literal_secret"));
+    assert!(!space_content.contains("win_header_secret"));
+    assert!(space_content.contains("${input:API_KEY}"));
+    assert!(space_content.contains("${input:AUTHORIZATION}"));
+
+    // 5. servers.inspect confirms encrypted inputs are configured.
+    let inspect = call(
+        pipe_str,
+        &request_with(
+            "si1",
+            "servers.inspect",
+            serde_json::json!({"server_id": "mycustom"}),
+        ),
+    )
+    .await;
+    assert!(inspect.ok, "servers.inspect failed: {:?}", inspect.error);
+    assert_eq!(
+        inspect.data.unwrap()[0]["configured_inputs"],
+        serde_json::json!(["API_KEY"])
+    );
+
+    // 6. Removing one custom server preserves the other in DB and Space file.
+    let removed = call(
+        pipe_str,
+        &request_with(
+            "sr1",
+            "servers.remove",
+            serde_json::json!({"server_id": "mycustom"}),
+        ),
+    )
+    .await;
+    assert!(removed.ok, "servers.remove failed: {:?}", removed.error);
+
+    let listed = call(pipe_str, &request("sl1", "servers.list")).await;
+    let list = listed.data.unwrap();
+    let ids: Vec<&str> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["server_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids, vec!["remote-api"]);
+
+    let _ = child.kill();
+    let _ = child.wait();
+}

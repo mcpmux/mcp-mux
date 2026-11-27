@@ -178,6 +178,11 @@ The workflow to install and enable a registry server is:
     # Install from the registry into a Space (defaults to the default Space).
     mcpmux-cli servers add <registry-server-id> --space <space-id>
 
+    # Or create a custom stdio or HTTP server directly in a Space.
+    mcpmux-cli servers create my-local-mcp --command npx --arg -y --arg @scope/pkg --env API_KEY=secret
+    mcpmux-cli servers create my-remote-mcp --url https://mcp.example.com/mcp --header "Authorization=Bearer token"
+    mcpmux-cli servers create my-server --file server.json --enable
+
     # Provide inputs, env overrides, extra args, or headers from a JSON file.
     mcpmux-cli servers configure <registry-server-id> --file config.json
 

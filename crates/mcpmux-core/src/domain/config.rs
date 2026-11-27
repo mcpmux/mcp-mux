@@ -140,7 +140,7 @@ impl UserServerEntry {
     /// Normalize a server ID for prefix compatibility
     /// Removes spaces and special characters, converts to lowercase
     /// IMPORTANT: No underscores - underscore is reserved as delimiter in qualified names (prefix_toolname)
-    fn normalize_server_id(id: &str) -> String {
+    pub fn normalize_server_id(id: &str) -> String {
         id.chars()
             .filter_map(|c| {
                 if c.is_alphanumeric() {

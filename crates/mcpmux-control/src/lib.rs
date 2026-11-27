@@ -156,6 +156,7 @@ pub enum Method {
     RegistryList,
     RegistrySearch,
     ServersAdd,
+    ServersCreate,
     ServersConfigure,
     ServersEnable,
     ServersDisable,
@@ -207,6 +208,7 @@ impl Method {
             Self::RegistryList => "registry.list",
             Self::RegistrySearch => "registry.search",
             Self::ServersAdd => "servers.add",
+            Self::ServersCreate => "servers.create",
             Self::ServersConfigure => "servers.configure",
             Self::ServersEnable => "servers.enable",
             Self::ServersDisable => "servers.disable",
@@ -259,6 +261,7 @@ impl Method {
             "registry.list" => Self::RegistryList,
             "registry.search" => Self::RegistrySearch,
             "servers.add" => Self::ServersAdd,
+            "servers.create" => Self::ServersCreate,
             "servers.configure" => Self::ServersConfigure,
             "servers.enable" => Self::ServersEnable,
             "servers.disable" => Self::ServersDisable,
@@ -472,6 +475,52 @@ pub struct ServersAddParams {
     /// install is refused if the current definition differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_transport: Option<serde_json::Value>,
+}
+
+/// `servers.create` creates a custom (user-space) server in a Space, writing it
+/// into the Space's `<space_id>.json` file and syncing it into
+/// `installed_servers`. Literal `env` and `headers` values are moved into
+/// encrypted inputs.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServersCreateParams {
+    /// Custom server key/id (normalized into an MCP-safe lowercase id).
+    pub server_id: String,
+    /// Target Space. When omitted the default Space is used.
+    #[serde(default)]
+    pub space_id: Option<String>,
+    /// Optional display name (defaults to `server_id`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional short tool-prefix alias.
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// Optional icon (emoji or URL).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Stdio command to execute (mutually exclusive with `url`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Stdio command arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Stdio environment variables.
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    /// HTTP endpoint URL (mutually exclusive with `command`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// HTTP request headers.
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    /// Input values (for `${input:...}` placeholders).
+    #[serde(default)]
+    pub inputs: std::collections::HashMap<String, String>,
+    /// Enable and connect the server immediately after creating it.
+    #[serde(default)]
+    pub enable: bool,
 }
 
 /// `servers.configure` updates an installed server. Any omitted field is left
@@ -840,6 +889,7 @@ mod tests {
             Method::Status,
             Method::SpacesList,
             Method::ServersAdd,
+            Method::ServersCreate,
             Method::WorkspacesBind,
             Method::EventsSubscribe,
         ] {

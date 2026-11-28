@@ -16,12 +16,13 @@ use mcpmux_control::{
     ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse, DaemonStatus,
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
-    FeatureSetsUpdateParams, InstalledServerRef, LogsListParams, Method, PortResponse,
-    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope, ServersAddParams,
-    ServersAuthenticateParams, ServersConfigureParams, ServersFeaturesParams, ServersInspectParams,
-    ServersListParams, ServersRemoveParams, ServersTargetParams, SpacesCreateParams,
-    SpacesDeleteParams, SpacesGetParams, SpacesSetDefaultParams, WorkspaceConfigParams,
-    WorkspaceConfigResponse, WorkspacesBindParams, WorkspacesListParams, WorkspacesUnbindParams,
+    FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
+    LogsListParams, Method, PortResponse, PortSetParams, RegistryListParams, RegistrySearchParams,
+    RequestEnvelope, ServersAddParams, ServersAuthenticateParams, ServersConfigureParams,
+    ServersFeaturesParams, ServersInspectParams, ServersListParams, ServersRemoveParams,
+    ServersTargetParams, SpacesCreateParams, SpacesDeleteParams, SpacesGetParams,
+    SpacesSetDefaultParams, WorkspaceConfigParams, WorkspaceConfigResponse, WorkspacesBindParams,
+    WorkspacesListParams, WorkspacesUnbindParams,
 };
 use mcpmux_core::{
     ConfigExporter, ConfigFormat, DomainEvent, EventSender, FeatureType, LogLevel, MemberMode,
@@ -253,6 +254,9 @@ pub async fn dispatch(
         Method::ServersFeatures => servers_features(state, params(request)?).await,
         Method::RegistryList => registry_list(state, params(request)?).await,
         Method::RegistrySearch => registry_search(state, params(request)?).await,
+        Method::LibraryList => library_list(state).await,
+        Method::LibrarySave => library_save(state, params(request)?).await,
+        Method::LibraryDelete => library_delete(state, params(request)?).await,
         Method::ServersAdd => servers_add(state, params(request)?).await,
         Method::ServersConfigure => servers_configure(state, params(request)?).await,
         Method::ServersEnable => servers_enable(state, params(request)?).await,
@@ -1230,6 +1234,7 @@ async fn registry_catalog(
             };
             let source = match &s.source {
                 mcpmux_core::ServerSource::UserSpace { .. } => "user_space",
+                mcpmux_core::ServerSource::PrivateLibrary => "private_library",
                 mcpmux_core::ServerSource::Bundled => "bundled",
                 mcpmux_core::ServerSource::Registry { .. } => "registry",
             };
@@ -1264,6 +1269,102 @@ async fn registry_search(
 ) -> Result<serde_json::Value, ApiError> {
     let catalog = registry_catalog(state, Some(&p.query), p.category.as_deref(), p.refresh).await?;
     Ok(serde_json::Value::Array(catalog))
+}
+
+async fn library_list(state: &ControlState) -> Result<serde_json::Value, ApiError> {
+    let servers = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .list()
+        .await?;
+    Ok(serde_json::to_value(servers).expect("ServerDefinition is serializable"))
+}
+
+async fn library_save(
+    state: &ControlState,
+    p: LibrarySaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let saved = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .save(p.definition)
+        .await
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    state
+        .runtime
+        .server_discovery
+        .reload_private_library()
+        .await;
+
+    let mut propagated_spaces = Vec::new();
+    if p.propagate {
+        let updated = state
+            .server_app_service()
+            .propagate_private_definition(&saved)
+            .await?;
+        for installed in &updated {
+            propagated_spaces.push(installed.space_id.clone());
+            if installed.enabled {
+                if let Ok(space_uuid) = Uuid::parse_str(&installed.space_id) {
+                    let key = ServerKey::new(space_uuid, &installed.server_id);
+                    state
+                        .pool_service
+                        .remove_instance(space_uuid, &installed.server_id);
+                    state.server_manager.set_connecting(&key).await;
+                    let transport = build_transport_config(
+                        &saved.transport,
+                        installed,
+                        Some(state.runtime.data_dir.as_path()),
+                    );
+                    let ctx =
+                        ConnectionContext::auto(space_uuid, installed.server_id.clone(), transport);
+                    match state.pool_service.connect_server(&ctx).await {
+                        ConnectionResult::Connected { features, .. } => {
+                            state.server_manager.set_connected(&key, features).await;
+                        }
+                        ConnectionResult::OAuthRequired { .. } => {
+                            state.server_manager.set_auth_required(&key, None).await;
+                            mark_unavailable(state, space_uuid, &installed.server_id).await;
+                        }
+                        ConnectionResult::Failed { error } => {
+                            state.server_manager.set_error(&key, error).await;
+                            mark_unavailable(state, space_uuid, &installed.server_id).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "definition": saved,
+        "propagated_spaces": propagated_spaces,
+    }))
+}
+
+async fn library_delete(
+    state: &ControlState,
+    p: LibraryDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let deleted = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .delete(&p.server_id)
+        .await?;
+    if deleted {
+        state
+            .runtime
+            .server_discovery
+            .reload_private_library()
+            .await;
+    }
+    Ok(json!({
+        "server_id": p.server_id,
+        "deleted": deleted,
+    }))
 }
 
 async fn servers_add(

@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 use crate::domain::{ServerDefinition, ServerSource, UserSpaceConfig};
 use crate::service::app_settings_service::{keys, AppSettingsService};
+use crate::service::private_library::PrivateLibraryService;
 use crate::service::registry_api_client::{
     FetchBundleResult, HomeConfig, RegistryApiClient, RegistryBundle, UiConfig,
 };
@@ -38,6 +39,8 @@ pub struct ServerDiscoveryService {
     spaces_dir: PathBuf,
     /// Path to app data directory (e.g. %LOCALAPPDATA%/mcpmux)
     data_dir: PathBuf,
+    /// Local private server definitions library
+    private_library: PrivateLibraryService,
     /// HTTP client for fetching from Registry API
     registry_client: Option<RegistryApiClient>,
     /// App settings service for persistent storage
@@ -60,10 +63,12 @@ impl ServerDiscoveryService {
     /// - `data_dir`: App data directory (e.g. %LOCALAPPDATA%/mcpmux)
     /// - `spaces_dir`: User spaces directory (e.g. %LOCALAPPDATA%/mcpmux/spaces)
     pub fn new(data_dir: PathBuf, spaces_dir: PathBuf) -> Self {
+        let private_library = PrivateLibraryService::new(data_dir.clone());
         Self {
             servers: Arc::new(RwLock::new(HashMap::new())),
             spaces_dir,
             data_dir,
+            private_library,
             registry_client: None,
             settings_service: None,
             last_refresh: Arc::new(RwLock::new(None)),
@@ -84,6 +89,11 @@ impl ServerDiscoveryService {
     pub fn with_settings_service(mut self, settings: Arc<AppSettingsService>) -> Self {
         self.settings_service = Some(settings);
         self
+    }
+
+    /// Access the local Private Library service.
+    pub fn private_library(&self) -> &PrivateLibraryService {
+        &self.private_library
     }
 
     /// Check if cache should be refreshed (> 5 minutes old)
@@ -294,8 +304,8 @@ impl ServerDiscoveryService {
                         let mut last_refresh = self.last_refresh.write().await;
                         *last_refresh = Some(Instant::now());
 
-                        // Still need to reload user spaces in case they changed
-                        self.reload_user_spaces().await;
+                        // Still need to reload private library and user spaces in case they changed
+                        self.reload_private_library().await;
 
                         return Ok(());
                     }
@@ -422,7 +432,18 @@ impl ServerDiscoveryService {
             merged_servers.insert(server.id.clone(), server);
         }
 
-        // 3. Load User Spaces (highest priority - overrides everything)
+        // 3. Load Private Library (overrides Registry, reusable across Spaces)
+        match self.private_library.list().await {
+            Ok(private_servers) => {
+                info!("Loaded {} private library servers", private_servers.len());
+                for server in private_servers {
+                    merged_servers.insert(server.id.clone(), server);
+                }
+            }
+            Err(e) => error!("Failed to load private library: {}", e),
+        }
+
+        // 4. Load User Spaces (highest priority - overrides everything)
         match self.load_user_spaces().await {
             Ok(user_servers) => {
                 info!("Loaded {} user-configured servers", user_servers.len());
@@ -436,7 +457,7 @@ impl ServerDiscoveryService {
             Err(e) => error!("Failed to load user spaces: {}", e),
         }
 
-        // 4. Update Cache
+        // 5. Update Cache
         let mut lock = self.servers.write().await;
         *lock = merged_servers;
 
@@ -460,8 +481,41 @@ impl ServerDiscoveryService {
         Ok(())
     }
 
+    /// Reload private library and user spaces (preserving registry servers).
+    pub async fn reload_private_library(&self) {
+        let mut servers = self.servers.read().await.clone();
+        servers.retain(|_, s| {
+            !matches!(
+                s.source,
+                ServerSource::PrivateLibrary | ServerSource::UserSpace { .. }
+            )
+        });
+
+        match self.private_library.list().await {
+            Ok(private_servers) => {
+                info!("Reloaded {} private library servers", private_servers.len());
+                for server in private_servers {
+                    servers.insert(server.id.clone(), server);
+                }
+            }
+            Err(e) => error!("Failed to reload private library: {}", e),
+        }
+
+        match self.load_user_spaces().await {
+            Ok(user_servers) => {
+                for server in user_servers {
+                    servers.insert(server.id.clone(), server);
+                }
+            }
+            Err(e) => error!("Failed to reload user spaces: {}", e),
+        }
+
+        let mut lock = self.servers.write().await;
+        *lock = servers;
+    }
+
     /// Reload only user spaces (called when bundle is unchanged via 304)
-    async fn reload_user_spaces(&self) {
+    pub async fn reload_user_spaces(&self) {
         // Get current servers (registry servers from cache)
         let mut servers = self.servers.read().await.clone();
 
@@ -482,6 +536,11 @@ impl ServerDiscoveryService {
         // Update cache
         let mut lock = self.servers.write().await;
         *lock = servers;
+    }
+
+    /// Read all user-space custom server definitions from `<spaces_dir>/*.json`.
+    pub async fn list_user_space_definitions(&self) -> anyhow::Result<Vec<ServerDefinition>> {
+        self.load_user_spaces().await
     }
 
     async fn load_user_spaces(&self) -> anyhow::Result<Vec<ServerDefinition>> {

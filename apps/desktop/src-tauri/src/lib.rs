@@ -858,6 +858,16 @@ pub fn run() {
             commands::is_registry_offline,
             commands::refresh_registry,
             commands::search_servers,
+            // Private Library commands
+            commands::list_private_servers,
+            commands::get_private_server_usage,
+            commands::save_private_server,
+            commands::delete_private_server,
+            commands::export_private_library,
+            commands::import_private_library,
+            commands::detach_server_to_space_config,
+            commands::list_space_custom_servers,
+            commands::import_space_custom_server,
             // Installed Server commands
             commands::install_server,
             commands::uninstall_server,

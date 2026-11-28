@@ -24,6 +24,16 @@ describe('SourceBadge', () => {
       expect(badge).toHaveClass('bg-blue-100');
     });
 
+    it('should render private library badge', () => {
+      const source: InstallationSource = { type: 'private_library' };
+      render(<SourceBadge source={source} />);
+
+      const badge = screen.getByText('Private');
+      expect(badge).toBeInTheDocument();
+      expect(badge).toHaveAttribute('title', 'Installed from your Private Library');
+      expect(badge).toHaveClass('bg-purple-100');
+    });
+
     it('should render config file badge with file path in title', () => {
       const source: InstallationSource = {
         type: 'user_config',
@@ -100,6 +110,14 @@ describe('getUninstallConfirmMessage', () => {
     expect(message).toContain('Test Server');
     expect(message).toContain('remove');
     expect(message).toContain('config file');
+  });
+
+  it('should return private-library-specific message for private_library source', () => {
+    const source: InstallationSource = { type: 'private_library' };
+    const message = getUninstallConfirmMessage('Brevo MCP', source);
+
+    expect(message).toContain('Brevo MCP');
+    expect(message).toContain('Private Library definition will remain intact');
   });
 
   it('should return standard message for undefined source', () => {

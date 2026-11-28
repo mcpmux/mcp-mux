@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use args::{
     BaseDirsCommand, Cli, ClientsCommand, Command, ConfigCommand, DaemonCommand,
-    FeatureSetsCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand, SpacesCommand,
-    WorkspaceCommand, WorkspacesCommand,
+    FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
+    SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
 use client::ControlClient;
 
@@ -90,6 +90,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::FeatureSets { command } => run_feature_sets(&mut client, &cli, command).await?,
         Command::Servers { command } => run_servers(&mut client, &cli, command).await?,
         Command::Registry { command } => run_registry(&mut client, &cli, command).await?,
+        Command::Library { command } => run_library(&mut client, &cli, command).await?,
         Command::Workspaces { command } => run_workspaces(&mut client, &cli, command).await?,
         Command::Clients { command } => run_clients(&mut client, &cli, command).await?,
         Command::Config { command } => run_config(&mut client, &cli, command).await?,
@@ -397,6 +398,42 @@ async fn run_registry(
                 )
                 .await?;
             emit(&cli.output, &value, render_registry)
+        }
+    }
+}
+
+async fn run_library(
+    client: &mut ControlClient,
+    cli: &Cli,
+    command: &LibraryCommand,
+) -> Result<()> {
+    match command {
+        LibraryCommand::List => {
+            let value = client.call(Method::LibraryList, json!({})).await?;
+            emit(&cli.output, &value, render_library)
+        }
+        LibraryCommand::Save { file, no_propagate } => {
+            let raw = std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            let definition: Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", file.display()))?;
+            let value = client
+                .call(
+                    Method::LibrarySave,
+                    json!({
+                        "definition": definition,
+                        "propagate": !no_propagate,
+                    }),
+                )
+                .await?;
+            emit(&cli.output, &value, render_library_saved)
+        }
+        LibraryCommand::Delete { server_id } => {
+            confirm(cli, &format!("delete private server {server_id}"))?;
+            let value = client
+                .call(Method::LibraryDelete, json!({ "server_id": server_id }))
+                .await?;
+            emit(&cli.output, &value, render_mutation)
         }
     }
 }
@@ -1100,6 +1137,39 @@ fn render_registry(value: &Value) -> Result<()> {
 
 fn render_mutation(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+fn render_library(value: &Value) -> Result<()> {
+    for server in as_array(value) {
+        let transport = server
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        println!(
+            "{}  {}  ({})",
+            str_at(server, "id"),
+            str_at(server, "name"),
+            transport
+        );
+    }
+    Ok(())
+}
+
+fn render_library_saved(value: &Value) -> Result<()> {
+    let def = value.get("definition").unwrap_or(value);
+    let propagated = value
+        .get("propagated_spaces")
+        .map(as_array)
+        .unwrap_or_default()
+        .len();
+    println!(
+        "{}  {}  (propagated_spaces={})",
+        str_at(def, "id"),
+        str_at(def, "name"),
+        propagated
+    );
     Ok(())
 }
 

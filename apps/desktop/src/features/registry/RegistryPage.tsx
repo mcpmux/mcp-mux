@@ -16,6 +16,7 @@ import { ImportCustomServersModal } from '@/components/ImportCustomServersModal'
 import { useViewSpace, useNavigateTo } from '@/stores';
 import { capture } from '@/lib/analytics';
 import { RequestServerCTA, ContributeMenu } from '@/components/Contribute';
+import { copyPrivateShareJson } from '@/lib/privateShare';
 
 export function RegistryPage() {
   const {
@@ -156,6 +157,28 @@ export function RegistryPage() {
       success('Server uninstalled', `"${serverName}" has been uninstalled`);
     } catch {
       showToastError('Uninstall failed', `Failed to uninstall "${serverName}"`);
+    }
+  };
+
+  const handleSharePrivate = async (server: ServerViewModel) => {
+    try {
+      const { warnings } = await copyPrivateShareJson(server);
+      if (warnings.length > 0) {
+        success(
+          'Copied share JSON',
+          `Replace literal secret(s) (${warnings.join(', ')}) with \${input:...} before sharing with teammates.`,
+          { duration: 7000 }
+        );
+      } else {
+        success(
+          'Copied share JSON',
+          `Copied "${server.name}" — teammates can paste it via Add Private Server → Paste JSON.`,
+          { duration: 5000 }
+        );
+      }
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      showToastError('Copy failed', reason);
     }
   };
 
@@ -375,6 +398,7 @@ export function RegistryPage() {
                 onUninstall={handleUninstall}
                 onViewDetails={selectServer}
                 onEditPrivate={(s) => setEditingPrivateServer(s)}
+                onSharePrivate={handleSharePrivate}
                 isLoading={isLoading}
               />
             ))}

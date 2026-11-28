@@ -10,8 +10,12 @@ import {
   Terminal,
   Upload,
   Sparkles,
+  Copy,
+  Check,
+  ClipboardPaste,
 } from 'lucide-react';
 import { ServerIcon } from '@/components/ServerIcon';
+import { copyPrivateShareJson } from '@/lib/privateShare';
 import type {
   AuthConfig,
   InputDefinition,
@@ -157,6 +161,8 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
   const [jsonSnippet, setJsonSnippet] = useState('');
   const [isSaving, setIsSaving] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [shareWarning, setShareWarning] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -284,16 +290,15 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
     }
   };
 
-  const handleSave = async () => {
-    setError(null);
+  const buildDraftDefinition = (): ServerDefinition | null => {
     const cleanId = normalizePrivateId(serverId);
     if (!cleanId) {
       setError('Server ID is required (lowercase letters, digits, hyphens, dots, or /)');
-      return;
+      return null;
     }
     if (!name.trim()) {
       setError('Display name is required');
-      return;
+      return null;
     }
 
     let transport: TransportConfig;
@@ -301,7 +306,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
     if (transportType === 'stdio') {
       if (!command.trim()) {
         setError('Command is required for stdio transport');
-        return;
+        return null;
       }
       const args = argsText
         .split('\n')
@@ -320,7 +325,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
     } else {
       if (!url.trim()) {
         setError('URL is required for HTTP transport');
-        return;
+        return null;
       }
       const headers = Object.fromEntries(
         headerPairs.filter(([k]) => k.trim().length > 0).map(([k, v]) => [k.trim(), v])
@@ -333,7 +338,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
       };
     }
 
-    const definition: ServerDefinition = {
+    return {
       id: cleanId,
       name: name.trim(),
       description: description.trim() || null,
@@ -346,6 +351,46 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
       source: { type: 'PrivateLibrary' },
       hosting_type: transportType === 'stdio' ? 'local' : 'remote',
     };
+  };
+
+  const handleCopyShareJson = async () => {
+    setError(null);
+    setShareWarning(null);
+    const definition = buildDraftDefinition();
+    if (!definition) return;
+
+    try {
+      const { warnings } = await copyPrivateShareJson(definition);
+      setCopiedShare(true);
+      if (warnings.length > 0) {
+        setShareWarning(
+          `Literal secret-like values found in (${warnings.join(', ')}). Consider replacing them with \${input:VAR_NAME} before sharing with teammates.`
+        );
+      }
+      setTimeout(() => setCopiedShare(false), 2500);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handlePasteFromClipboard = async () => {
+    setError(null);
+    try {
+      if (!navigator.clipboard?.readText) {
+        setError('Clipboard read is unavailable — paste directly into the text box.');
+        return;
+      }
+      const text = await navigator.clipboard.readText();
+      setJsonSnippet(text);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const handleSave = async () => {
+    setError(null);
+    const definition = buildDraftDefinition();
+    if (!definition) return;
 
     try {
       setIsSaving(true);
@@ -421,6 +466,25 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
           <div className="flex items-center gap-2">
             <button
               type="button"
+              onClick={handleCopyShareJson}
+              className="flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-1.5 text-xs font-medium hover:bg-[rgb(var(--surface-hover))]"
+              title="Copy clean JSON to share with teammates"
+              data-testid="copy-private-share-btn"
+            >
+              {copiedShare ? (
+                <>
+                  <Check className="h-3.5 w-3.5 text-green-500" />
+                  Copied!
+                </>
+              ) : (
+                <>
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy JSON
+                </>
+              )}
+            </button>
+            <button
+              type="button"
               onClick={() => setShowJsonImport(!showJsonImport)}
               className="flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-1.5 text-xs font-medium hover:bg-[rgb(var(--surface-hover))]"
             >
@@ -446,12 +510,19 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
             </div>
           )}
 
+          {shareWarning && (
+            <div className="flex items-center gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-xs text-amber-700 dark:text-amber-300">
+              <AlertCircle className="h-4 w-4 shrink-0" />
+              <span>{shareWarning}</span>
+            </div>
+          )}
+
           {showJsonImport ? (
             <div className="space-y-3">
               <p className="text-sm text-[rgb(var(--muted))]">
                 Paste an MCP config snippet (<code>{`{"mcpServers": {...}}`}</code>,{' '}
-                <code>{`{"command": ...}`}</code>, <code>{`{"url": ...}`}</code>, or a{' '}
-                <code>ServerDefinition</code> JSON) to prefill the form:
+                <code>{`{"command": ...}`}</code>, <code>{`{"url": ...}`}</code>, or a shared{' '}
+                <code>Private Library</code> JSON) to prefill the form:
               </p>
               <textarea
                 value={jsonSnippet}
@@ -460,7 +531,15 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
                 placeholder='{"mcpServers":{"brevo":{"command":"npx","args":["-y","@acme/brevo-mcp"],"env":{"BREVO_API_KEY":"${input:BREVO_API_KEY}"}}}}'
                 className="input w-full font-mono text-xs"
               />
-              <div className="flex justify-end">
+              <div className="flex justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={handlePasteFromClipboard}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-2 text-xs font-medium hover:bg-[rgb(var(--surface-hover))]"
+                >
+                  <ClipboardPaste className="h-3.5 w-3.5" />
+                  Paste from Clipboard
+                </button>
                 <button
                   type="button"
                   onClick={handleApplyJsonSnippet}

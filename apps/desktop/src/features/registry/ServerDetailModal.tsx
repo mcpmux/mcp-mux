@@ -3,11 +3,12 @@
  */
 
 import { useState } from 'react';
-import { Code, Lock, Pencil } from 'lucide-react';
+import { Check, Code, Lock, Pencil, Share2 } from 'lucide-react';
 import type { ServerViewModel } from '../../types/registry';
 import { ServerIcon } from '../../components/ServerIcon';
 import { ServerDefinitionModal } from '../../components/ServerDefinitionModal';
 import { TransportSummary } from '../../components/TransportSummary';
+import { copyPrivateShareJson } from '@/lib/privateShare';
 
 interface ServerDetailModalProps {
   server: ServerViewModel;
@@ -27,6 +28,26 @@ export function ServerDetailModal({
   isLoading,
 }: ServerDetailModalProps) {
   const [showDefinition, setShowDefinition] = useState(false);
+  const [copiedShare, setCopiedShare] = useState(false);
+  const [shareNote, setShareNote] = useState<string | null>(null);
+
+  const handleCopyShare = async () => {
+    try {
+      const { warnings } = await copyPrivateShareJson(server);
+      setCopiedShare(true);
+      setShareNote(
+        warnings.length > 0
+          ? `Copied! Check literal values in: ${warnings.join(', ')}`
+          : 'Copied share JSON — teammates can paste it in Add Private Server → Paste JSON.'
+      );
+      setTimeout(() => {
+        setCopiedShare(false);
+        setShareNote(null);
+      }, 3500);
+    } catch (e) {
+      setShareNote(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -381,6 +402,11 @@ export function ServerDetailModal({
         </div>
 
         {/* Footer */}
+        {shareNote && (
+          <div className="border-t border-[rgb(var(--border-subtle))] bg-[rgb(var(--surface-dim))] px-6 py-2 text-xs text-[rgb(var(--muted))]">
+            {shareNote}
+          </div>
+        )}
         <div className="flex justify-end gap-3 p-6 border-t border-[rgb(var(--border))]">
           <button
             onClick={() => setShowDefinition(true)}
@@ -389,6 +415,26 @@ export function ServerDetailModal({
             <Code className="h-4 w-4 text-[rgb(var(--muted))]" />
             View JSON
           </button>
+          {server.source.type === 'PrivateLibrary' && (
+            <button
+              onClick={handleCopyShare}
+              className="flex items-center gap-1.5 px-4 py-2 text-sm rounded-lg border border-[rgb(var(--border))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              data-testid="detail-share-private-btn"
+              title="Copy clean JSON to share with teammates"
+            >
+              {copiedShare ? (
+                <>
+                  <Check className="h-4 w-4 text-green-500" />
+                  Copied!
+                </>
+              ) : (
+                <>
+                  <Share2 className="h-4 w-4 text-[rgb(var(--muted))]" />
+                  Share JSON
+                </>
+              )}
+            </button>
+          )}
           {server.source.type === 'PrivateLibrary' && onEditPrivate && (
             <button
               onClick={() => onEditPrivate(server)}

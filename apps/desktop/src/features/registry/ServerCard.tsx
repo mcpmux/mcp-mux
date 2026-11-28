@@ -2,7 +2,8 @@
  * Server card component for displaying a registry server.
  */
 
-import { Lock, Pencil } from 'lucide-react';
+import { useState } from 'react';
+import { Check, Lock, Pencil, Share2 } from 'lucide-react';
 import type { ServerViewModel } from '../../types/registry';
 import { ServerIcon } from '../../components/ServerIcon';
 
@@ -11,6 +12,7 @@ interface ServerCardProps {
   onUninstall: (id: string) => void;
   onViewDetails: (server: ServerViewModel) => void;
   onEditPrivate?: (server: ServerViewModel) => void;
+  onSharePrivate?: (server: ServerViewModel) => void;
   isLoading?: boolean;
 }
 
@@ -19,9 +21,11 @@ export function ServerCard({
   onUninstall,
   onViewDetails,
   onEditPrivate,
+  onSharePrivate,
   isLoading,
 }: ServerCardProps) {
   const isPrivate = server.source.type === 'PrivateLibrary';
+  const [copiedShare, setCopiedShare] = useState(false);
   const getAuthBadge = () => {
     const authType = server.auth?.type || 'none';
     switch (authType) {
@@ -177,6 +181,32 @@ export function ServerCard({
 
       {/* Action Button */}
       <div className="flex justify-end gap-2">
+        {isPrivate && onSharePrivate && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onSharePrivate(server);
+              setCopiedShare(true);
+              setTimeout(() => setCopiedShare(false), 2000);
+            }}
+            disabled={isLoading}
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg border border-[rgb(var(--border))] text-[rgb(var(--muted))] hover:bg-[rgb(var(--surface-hover))] hover:text-[rgb(var(--foreground))] transition-colors disabled:opacity-50"
+            title="Copy share JSON for teammates"
+            data-testid={`share-private-btn-${server.id}`}
+          >
+            {copiedShare ? (
+              <>
+                <Check className="h-3.5 w-3.5 text-green-500" />
+                Copied
+              </>
+            ) : (
+              <>
+                <Share2 className="h-3.5 w-3.5" />
+                Share
+              </>
+            )}
+          </button>
+        )}
         {isPrivate && onEditPrivate && (
           <button
             onClick={(e) => {

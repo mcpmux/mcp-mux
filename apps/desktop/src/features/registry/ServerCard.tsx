@@ -2,6 +2,7 @@
  * Server card component for displaying a registry server.
  */
 
+import { Lock, Pencil } from 'lucide-react';
 import type { ServerViewModel } from '../../types/registry';
 import { ServerIcon } from '../../components/ServerIcon';
 
@@ -9,6 +10,7 @@ interface ServerCardProps {
   server: ServerViewModel;
   onUninstall: (id: string) => void;
   onViewDetails: (server: ServerViewModel) => void;
+  onEditPrivate?: (server: ServerViewModel) => void;
   isLoading?: boolean;
 }
 
@@ -16,8 +18,10 @@ export function ServerCard({
   server,
   onUninstall,
   onViewDetails,
+  onEditPrivate,
   isLoading,
 }: ServerCardProps) {
+  const isPrivate = server.source.type === 'PrivateLibrary';
   const getAuthBadge = () => {
     const authType = server.auth?.type || 'none';
     switch (authType) {
@@ -136,6 +140,12 @@ export function ServerCard({
 
       {/* Badges */}
       <div className="flex flex-wrap gap-2 mb-4">
+        {isPrivate && (
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 text-xs rounded-full bg-purple-500/20 text-purple-600 dark:text-purple-400">
+            <Lock className="h-3 w-3" />
+            Private
+          </span>
+        )}
         {getBadges()}
         {getTransportBadge()}
         {getAuthBadge()}
@@ -166,7 +176,22 @@ export function ServerCard({
       )}
 
       {/* Action Button */}
-      <div className="flex justify-end">
+      <div className="flex justify-end gap-2">
+        {isPrivate && onEditPrivate && (
+          <button
+            onClick={(e) => {
+              e.stopPropagation();
+              onEditPrivate(server);
+            }}
+            disabled={isLoading}
+            className="inline-flex items-center gap-1 px-3 py-1.5 text-sm rounded-lg border border-[rgb(var(--border))] text-[rgb(var(--muted))] hover:bg-[rgb(var(--surface-hover))] hover:text-[rgb(var(--foreground))] transition-colors disabled:opacity-50"
+            title="Edit in Private Library"
+            data-testid={`edit-private-btn-${server.id}`}
+          >
+            <Pencil className="h-3.5 w-3.5" />
+            Edit
+          </button>
+        )}
         {server.is_installed ? (
           <button
             onClick={(e) => {

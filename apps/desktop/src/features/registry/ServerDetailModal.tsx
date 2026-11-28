@@ -3,7 +3,7 @@
  */
 
 import { useState } from 'react';
-import { Code } from 'lucide-react';
+import { Code, Lock, Pencil } from 'lucide-react';
 import type { ServerViewModel } from '../../types/registry';
 import { ServerIcon } from '../../components/ServerIcon';
 import { ServerDefinitionModal } from '../../components/ServerDefinitionModal';
@@ -14,6 +14,7 @@ interface ServerDetailModalProps {
   onClose: () => void;
   onInstall: (server: ServerViewModel) => void;
   onUninstall: (id: string) => void;
+  onEditPrivate?: (server: ServerViewModel) => void;
   isLoading?: boolean;
 }
 
@@ -22,6 +23,7 @@ export function ServerDetailModal({
   onClose,
   onInstall,
   onUninstall,
+  onEditPrivate,
   isLoading,
 }: ServerDetailModalProps) {
   const [showDefinition, setShowDefinition] = useState(false);
@@ -359,13 +361,20 @@ export function ServerDetailModal({
           )}
 
           {/* Source */}
-          {server.source.type === 'Registry' && (
+          {(server.source.type === 'Registry' || server.source.type === 'PrivateLibrary') && (
             <div>
               <h3 className="text-sm font-semibold mb-2">
                 Source
               </h3>
-              <p className="text-sm text-[rgb(var(--muted))]">
-                {server.source.name}
+              <p className="text-sm text-[rgb(var(--muted))] inline-flex items-center gap-1.5">
+                {server.source.type === 'PrivateLibrary' ? (
+                  <>
+                    <Lock className="h-3.5 w-3.5 text-purple-500" />
+                    Private Library (local, reusable across Spaces)
+                  </>
+                ) : (
+                  server.source.name
+                )}
               </p>
             </div>
           )}
@@ -380,6 +389,16 @@ export function ServerDetailModal({
             <Code className="h-4 w-4 text-[rgb(var(--muted))]" />
             View JSON
           </button>
+          {server.source.type === 'PrivateLibrary' && onEditPrivate && (
+            <button
+              onClick={() => onEditPrivate(server)}
+              className="flex items-center gap-1.5 px-4 py-2 text-sm rounded-lg border border-[rgb(var(--border))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              data-testid="detail-edit-private-btn"
+            >
+              <Pencil className="h-4 w-4 text-[rgb(var(--muted))]" />
+              Edit
+            </button>
+          )}
           <button
             onClick={onClose}
             className="px-4 py-2 text-sm rounded-lg border border-[rgb(var(--border))] hover:bg-[rgb(var(--surface-hover))] transition-colors"

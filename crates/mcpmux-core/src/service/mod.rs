@@ -7,6 +7,7 @@ mod cimd_fetcher;
 mod client_install;
 mod config_export;
 pub mod gateway_port_service;
+mod private_library;
 mod registry_api_client;
 mod server_discovery;
 mod server_log_manager;
@@ -21,6 +22,7 @@ pub use gateway_port_service::{
     allocate_dynamic_port, is_port_available, wait_for_port_available, GatewayPortService,
     PortAllocationError, PortResolution, AUTOSTART_PORT_WAIT, DEFAULT_GATEWAY_PORT,
 };
+pub use private_library::*;
 pub use registry_api_client::*;
 pub use server_discovery::*;
 pub use server_log_manager::*;

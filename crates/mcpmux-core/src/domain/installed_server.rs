@@ -15,6 +15,8 @@ pub enum InstallationSource {
     /// Installed from Registry via UI
     #[default]
     Registry,
+    /// Installed from the user's local Private Library
+    PrivateLibrary,
     /// Auto-synced from user space JSON file
     UserConfig {
         /// Path to the JSON file this server came from
@@ -197,6 +199,11 @@ impl InstalledServer {
     /// Check if this server came from a user config file
     pub fn is_from_user_config(&self) -> bool {
         matches!(self.source, InstallationSource::UserConfig { .. })
+    }
+
+    /// Check if this server was installed from the user's Private Library
+    pub fn is_from_private_library(&self) -> bool {
+        matches!(self.source, InstallationSource::PrivateLibrary)
     }
 
     /// Get the source file path if this server came from a user config

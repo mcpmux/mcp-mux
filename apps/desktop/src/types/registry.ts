@@ -41,6 +41,7 @@ export type TransportConfig =
 /** Server source */
 export type ServerSource =
   | { type: 'UserSpace'; space_id: string; file_path: string }
+  | { type: 'PrivateLibrary' }
   | { type: 'Bundled' }
   | { type: 'Registry'; url: string; name: string };
 
@@ -87,6 +88,7 @@ export type AuthConfig =
 /** Installation source - tracks how the server was installed */
 export type InstallationSource =
   | { type: 'registry' }
+  | { type: 'private_library' }
   | { type: 'user_config'; file_path: string }
   | { type: 'manual_entry' };
 

@@ -312,8 +312,12 @@ export function ServersPage() {
         return;
       }
 
-      // Reload server list when a server is installed or uninstalled
-      if (payload.action === 'installed' || payload.action === 'uninstalled') {
+      // Reload server list when a server is installed, uninstalled, or updated
+      if (
+        payload.action === 'installed' ||
+        payload.action === 'uninstalled' ||
+        payload.action === 'config_updated'
+      ) {
         console.log('[ServersPage] Server lifecycle event:', payload.action, payload.server_id);
         loadData();
       }
@@ -795,6 +799,24 @@ export function ServersPage() {
       await uninstallServer(server.id, viewSpace?.id ?? '');
       await loadData();
       showToast(`${server.name} ${actionLabel.toLowerCase()}ed`, 'success');
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleCustomizeForSpace = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`customize-${server.id}`);
+    try {
+      const { detachServerToSpaceConfig } = await import('@/lib/api/privateLibrary');
+      await detachServerToSpaceConfig(viewSpace.id, server.id);
+      await loadData();
+      showToast(
+        `${server.name} detached to this Space's config file (future library updates will not overwrite it)`,
+        'info'
+      );
     } catch (e) {
       showToast(String(e), 'error');
     } finally {
@@ -1319,6 +1341,12 @@ export function ServersPage() {
                         onViewLogs={() => setLogViewerServer({ id: server.id, name: server.name })}
                         onViewDefinition={() =>
                           setDefinitionServer({ id: server.id, name: server.name })
+                        }
+                        onCustomizeForSpace={
+                          server.installation_source?.type === 'private_library' ||
+                          server.installation_source?.type === 'registry'
+                            ? () => handleCustomizeForSpace(server)
+                            : undefined
                         }
                         onUninstall={() => handleUninstall(server)}
                       />

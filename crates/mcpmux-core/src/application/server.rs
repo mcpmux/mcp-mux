@@ -2,13 +2,16 @@
 //!
 //! Manages server installation and configuration with automatic event emission.
 
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use std::collections::HashMap;
 use std::sync::Arc;
 use tracing::{info, warn};
 use uuid::Uuid;
 
-use crate::domain::{DomainEvent, InstallationSource, InstalledServer, ServerDefinition};
+use crate::domain::{
+    DomainEvent, InstallationSource, InstalledServer, ServerDefinition, ServerSource,
+    TransportConfig,
+};
 use crate::event_bus::EventSender;
 use crate::repository::{
     CredentialRepository, InstalledServerRepository, OutboundOAuthRepository,
@@ -86,9 +89,14 @@ impl ServerAppService {
 
         // Create installation (disabled by default, user must enable)
         // Cache the definition for offline use
+        let source = match &definition.source {
+            ServerSource::PrivateLibrary => InstallationSource::PrivateLibrary,
+            _ => InstallationSource::Registry,
+        };
         let server = InstalledServer::new(&space_id_str, server_id)
             .with_inputs(input_values)
             .with_definition(definition)
+            .with_source(source)
             .with_enabled(false);
 
         self.server_repo.install(&server).await?;
@@ -365,5 +373,182 @@ impl ServerAppService {
         );
 
         Ok(())
+    }
+
+    /// List all installations across Spaces linked to a Private Library server ID.
+    pub async fn list_private_installations(
+        &self,
+        server_id: &str,
+    ) -> Result<Vec<InstalledServer>> {
+        let all = self.server_repo.list().await?;
+        Ok(all
+            .into_iter()
+            .filter(|s| s.server_id == server_id && s.is_from_private_library())
+            .collect())
+    }
+
+    /// Propagate an updated Private Library `ServerDefinition` to all Spaces
+    /// installed from it, preserving each Space's inputs, overrides, and enabled state.
+    pub async fn propagate_private_definition(
+        &self,
+        definition: &ServerDefinition,
+    ) -> Result<Vec<InstalledServer>> {
+        let targets = self.list_private_installations(&definition.id).await?;
+        if targets.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let cached_def = serde_json::to_string(definition)?;
+        let mut updated = Vec::with_capacity(targets.len());
+
+        for mut server in targets {
+            self.server_repo
+                .update_cached_definition(
+                    &server.id,
+                    Some(definition.name.clone()),
+                    Some(cached_def.clone()),
+                )
+                .await?;
+            server.server_name = Some(definition.name.clone());
+            server.cached_definition = Some(cached_def.clone());
+
+            if let Ok(space_uuid) = Uuid::parse_str(&server.space_id) {
+                self.event_sender.emit(DomainEvent::ServerConfigUpdated {
+                    space_id: space_uuid,
+                    server_id: server.server_id.clone(),
+                });
+            }
+            updated.push(server);
+        }
+
+        info!(
+            server_id = %definition.id,
+            spaces = updated.len(),
+            "[ServerAppService] Propagated private library definition"
+        );
+
+        Ok(updated)
+    }
+
+    /// Detach an installed server into `<spaces_dir>/<space_id>.json` (`UserConfig`)
+    /// so it can be customized structurally for this Space alone without receiving
+    /// future Private Library / Registry updates. Preserves all inputs and overrides.
+    pub async fn detach_to_user_config(
+        &self,
+        space_id: Uuid,
+        server_id: &str,
+        spaces_dir: &std::path::Path,
+    ) -> Result<InstalledServer> {
+        let space_id_str = space_id.to_string();
+        let mut server = self
+            .server_repo
+            .get_by_server_id(&space_id_str, server_id)
+            .await?
+            .ok_or_else(|| anyhow!("Server not installed"))?;
+
+        if server.is_from_user_config() {
+            return Ok(server);
+        }
+
+        let definition = server
+            .get_definition()
+            .ok_or_else(|| anyhow!("Server {} has no cached definition", server_id))?;
+
+        let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
+            .map_err(|e| anyhow!("Invalid space id: {e}"))?;
+
+        let mut doc = if space_config_path.is_file() {
+            let raw = std::fs::read_to_string(&space_config_path)
+                .with_context(|| format!("Failed to read {}", space_config_path.display()))?;
+            serde_json::from_str::<serde_json::Value>(&raw)
+                .with_context(|| format!("Invalid JSON in {}", space_config_path.display()))?
+        } else {
+            serde_json::json!({ "mcpServers": {} })
+        };
+
+        let obj = doc
+            .as_object_mut()
+            .ok_or_else(|| anyhow!("Space config root must be a JSON object"))?;
+        if !obj.contains_key("mcpServers") {
+            obj.insert("mcpServers".to_string(), serde_json::json!({}));
+        }
+        let servers_map = obj
+            .get_mut("mcpServers")
+            .and_then(|v| v.as_object_mut())
+            .ok_or_else(|| anyhow!("Space config mcpServers must be an object"))?;
+
+        let mut entry = serde_json::Map::new();
+        entry.insert("name".into(), serde_json::json!(definition.name));
+        if let Some(desc) = &definition.description {
+            entry.insert("description".into(), serde_json::json!(desc));
+        }
+        if let Some(alias) = &definition.alias {
+            entry.insert("alias".into(), serde_json::json!(alias));
+        }
+        if let Some(icon) = &definition.icon {
+            entry.insert("icon".into(), serde_json::json!(icon));
+        }
+        if let Some(auth) = &definition.auth {
+            entry.insert("auth".into(), serde_json::to_value(auth)?);
+        }
+        match &definition.transport {
+            TransportConfig::Stdio {
+                command,
+                args,
+                env,
+                metadata,
+            } => {
+                entry.insert("command".into(), serde_json::json!(command));
+                if !args.is_empty() {
+                    entry.insert("args".into(), serde_json::json!(args));
+                }
+                if !env.is_empty() {
+                    entry.insert("env".into(), serde_json::json!(env));
+                }
+                if !metadata.inputs.is_empty() {
+                    entry.insert(
+                        "metadata".into(),
+                        serde_json::json!({ "inputs": metadata.inputs }),
+                    );
+                }
+            }
+            TransportConfig::Http {
+                url,
+                headers,
+                metadata,
+            } => {
+                entry.insert("url".into(), serde_json::json!(url));
+                if !headers.is_empty() {
+                    entry.insert("headers".into(), serde_json::json!(headers));
+                }
+                if !metadata.inputs.is_empty() {
+                    entry.insert(
+                        "metadata".into(),
+                        serde_json::json!({ "inputs": metadata.inputs }),
+                    );
+                }
+            }
+        }
+
+        servers_map.insert(server_id.to_string(), serde_json::Value::Object(entry));
+        if let Some(parent) = space_config_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut pretty = serde_json::to_string_pretty(&doc)?;
+        pretty.push('\n');
+        std::fs::write(&space_config_path, pretty)?;
+
+        server.source = InstallationSource::UserConfig {
+            file_path: space_config_path,
+        };
+        server.updated_at = chrono::Utc::now();
+        self.server_repo.update(&server).await?;
+
+        self.event_sender.emit(DomainEvent::ServerConfigUpdated {
+            space_id,
+            server_id: server_id.to_string(),
+        });
+
+        Ok(server)
     }
 }

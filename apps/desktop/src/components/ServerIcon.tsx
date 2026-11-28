@@ -13,7 +13,7 @@ interface ServerIconProps {
   fallback?: string;
 }
 
-export function isImageIcon(icon: string | null | undefined): icon is string {
+function isImageIcon(icon: string | null | undefined): icon is string {
   return (
     !!icon &&
     (icon.startsWith('http://') || icon.startsWith('https://') || icon.startsWith('data:image/'))

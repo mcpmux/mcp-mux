@@ -16,10 +16,7 @@ function candidateKey(c: SpaceCustomServerCandidate): string {
   return `${c.space_id}:${c.definition.id}`;
 }
 
-export function ImportCustomServersModal({
-  onClose,
-  onImported,
-}: ImportCustomServersModalProps) {
+export function ImportCustomServersModal({ onClose, onImported }: ImportCustomServersModalProps) {
   const [candidates, setCandidates] = useState<SpaceCustomServerCandidate[]>([]);
   const [selected, setSelected] = useState<Set<string>>(new Set());
   const [linkSpaces, setLinkSpaces] = useState(true);
@@ -245,7 +242,9 @@ export function ImportCustomServersModal({
                           {targetSummary}
                         </p>
                       </div>
-                      {isChecked && <Check className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />}
+                      {isChecked && (
+                        <Check className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
+                      )}
                     </label>
                   );
                 })}

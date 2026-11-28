@@ -148,9 +148,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
       ? (initialServer.auth.instructions ?? '')
       : ''
   );
-  const [inputs, setInputs] = useState<InputDefinition[]>(
-    initialTransport?.metadata?.inputs ?? []
-  );
+  const [inputs, setInputs] = useState<InputDefinition[]>(initialTransport?.metadata?.inputs ?? []);
 
   const [propagate, setPropagate] = useState(true);
   const [usageCount, setUsageCount] = useState<number>(0);
@@ -767,7 +765,9 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
                             />
                             <button
                               type="button"
-                              onClick={() => setHeaderPairs(headerPairs.filter((_, i) => i !== idx))}
+                              onClick={() =>
+                                setHeaderPairs(headerPairs.filter((_, i) => i !== idx))
+                              }
                               className="px-2 text-xs text-[rgb(var(--muted))] hover:text-[rgb(var(--error))]"
                             >
                               ✕

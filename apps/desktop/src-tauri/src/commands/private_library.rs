@@ -1,9 +1,10 @@
 //! Tauri commands for managing the user's local Private Library (`private-library.json`).
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use mcpmux_core::application::ServerAppService;
-use mcpmux_core::{InstalledServer, ServerDefinition};
+use mcpmux_core::{InstalledServer, PrivateLibraryService, ServerDefinition, ServerSource};
 use mcpmux_gateway::pool::transport::resolution::build_transport_config;
 use mcpmux_gateway::{ConnectionContext, ConnectionResult, ServerKey};
 use serde::Serialize;
@@ -25,6 +26,22 @@ pub struct PrivateServerUsage {
 #[derive(Debug, Clone, Serialize)]
 pub struct SavePrivateServerResult {
     pub definition: ServerDefinition,
+    pub propagated_spaces: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SpaceCustomServerCandidate {
+    pub space_id: String,
+    pub space_name: String,
+    pub file_path: String,
+    pub definition: ServerDefinition,
+    pub already_in_library: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportSpaceCustomServerResult {
+    pub definition: ServerDefinition,
+    pub linked_space_id: Option<String>,
     pub propagated_spaces: Vec<String>,
 }
 
@@ -288,4 +305,173 @@ pub async fn detach_server_to_space_config(
 
     state.server_discovery.reload_user_spaces().await;
     Ok(updated)
+}
+
+#[tauri::command]
+pub async fn list_space_custom_servers(
+    state: State<'_, AppState>,
+) -> Result<Vec<SpaceCustomServerCandidate>, String> {
+    let spaces = state
+        .space_service
+        .list()
+        .await
+        .map_err(|e| e.to_string())?;
+    let space_names: HashMap<String, String> = spaces
+        .into_iter()
+        .map(|s| (s.id.to_string(), s.name))
+        .collect();
+
+    let private_ids: HashSet<String> = state
+        .server_discovery
+        .private_library()
+        .list()
+        .await
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(|d| d.id)
+        .collect();
+
+    let user_defs = state
+        .server_discovery
+        .list_user_space_definitions()
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut candidates = Vec::new();
+    for def in user_defs {
+        let ServerSource::UserSpace {
+            space_id,
+            file_path,
+        } = &def.source
+        else {
+            continue;
+        };
+        let space_name = space_names
+            .get(space_id)
+            .cloned()
+            .unwrap_or_else(|| space_id.clone());
+        let already_in_library = private_ids.contains(&def.id);
+        candidates.push(SpaceCustomServerCandidate {
+            space_id: space_id.clone(),
+            space_name,
+            file_path: file_path.display().to_string(),
+            definition: def,
+            already_in_library,
+        });
+    }
+
+    candidates.sort_by(|a, b| {
+        a.space_name
+            .to_lowercase()
+            .cmp(&b.space_name.to_lowercase())
+            .then_with(|| {
+                a.definition
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.definition.name.to_lowercase())
+            })
+    });
+
+    Ok(candidates)
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn import_space_custom_server(
+    space_id: String,
+    original_server_id: Option<String>,
+    definition: ServerDefinition,
+    link_space: bool,
+    app: AppHandle,
+    state: State<'_, AppState>,
+    app_service: State<'_, Arc<RwLock<Option<ServerAppService>>>>,
+    server_manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
+    gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+) -> Result<ImportSpaceCustomServerResult, String> {
+    let orig_id = original_server_id.unwrap_or_else(|| definition.id.clone());
+    let normalized_id = PrivateLibraryService::normalize_id(&definition.id);
+    if link_space && orig_id != normalized_id {
+        return Err(format!(
+            "Cannot link Space server '{}' when renamed to '{}'; keep the same ID or uncheck linking",
+            orig_id, normalized_id
+        ));
+    }
+
+    let space_uuid = if link_space {
+        Some(Uuid::parse_str(&space_id).map_err(|e| e.to_string())?)
+    } else {
+        None
+    };
+
+    let saved = state
+        .server_discovery
+        .private_library()
+        .save(definition)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let mut linked_space_id = None;
+    let mut propagated_spaces = Vec::new();
+
+    if let Some(space_uuid) = space_uuid {
+        let linked = {
+            let service_lock = app_service.read().await;
+            let service = service_lock
+                .as_ref()
+                .ok_or("ServerAppService not initialized")?;
+            service
+                .promote_user_config_to_private_library(
+                    space_uuid,
+                    &orig_id,
+                    &saved,
+                    state.spaces_dir(),
+                )
+                .await
+                .map_err(|e| e.to_string())?
+        };
+        if let Some(installed) = linked {
+            linked_space_id = Some(installed.space_id);
+        }
+    }
+
+    // Also update any other Spaces already linked to this library ID
+    let updated_installations = {
+        let service_lock = app_service.read().await;
+        let service = service_lock
+            .as_ref()
+            .ok_or("ServerAppService not initialized")?;
+        service
+            .propagate_private_definition(&saved)
+            .await
+            .map_err(|e| e.to_string())?
+    };
+
+    for installed in &updated_installations {
+        if Some(&installed.space_id) != linked_space_id.as_ref() {
+            propagated_spaces.push(installed.space_id.clone());
+            reconnect_if_running(
+                installed,
+                &saved,
+                &state,
+                &server_manager_state,
+                &gateway_state,
+            )
+            .await;
+        }
+    }
+
+    state.server_discovery.reload_private_library().await;
+
+    if let Err(e) = app.emit(
+        "private-library-changed",
+        serde_json::json!({ "action": "imported_from_space", "server_id": saved.id }),
+    ) {
+        warn!("[PrivateLibrary] Failed to emit event: {}", e);
+    }
+
+    Ok(ImportSpaceCustomServerResult {
+        definition: saved,
+        linked_space_id,
+        propagated_spaces,
+    })
 }

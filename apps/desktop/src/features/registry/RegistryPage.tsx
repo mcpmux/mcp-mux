@@ -5,13 +5,14 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ChevronDown, Lock, Plus } from 'lucide-react';
+import { ChevronDown, FolderInput, Lock, Plus } from 'lucide-react';
 import { useToast, ToastContainer } from '@mcpmux/ui';
 import { useRegistryStore, type RegistrySourceFilter } from '../../stores/registryStore';
 import type { ServerDefinition, ServerViewModel } from '../../types/registry';
 import { ServerCard } from './ServerCard';
 import { ServerDetailModal } from './ServerDetailModal';
 import { PrivateServerModal } from '@/components/PrivateServerModal';
+import { ImportCustomServersModal } from '@/components/ImportCustomServersModal';
 import { useViewSpace, useNavigateTo } from '@/stores';
 import { capture } from '@/lib/analytics';
 import { RequestServerCTA, ContributeMenu } from '@/components/Contribute';
@@ -46,6 +47,7 @@ export function RegistryPage() {
   const [editingPrivateServer, setEditingPrivateServer] = useState<
     ServerDefinition | null | 'new'
   >(null);
+  const [showImportCustomModal, setShowImportCustomModal] = useState(false);
   const viewSpace = useViewSpace();
   const navigateTo = useNavigateTo();
   const { toasts, success, error: showToastError, dismiss } = useToast();
@@ -177,6 +179,16 @@ export function RegistryPage() {
             )}
           </div>
           <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowImportCustomModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-1.5 text-sm font-medium transition-colors hover:bg-[rgb(var(--surface-hover))]"
+              data-testid="import-custom-servers-btn"
+              title="Import custom servers already configured in your Spaces into My Library"
+            >
+              <FolderInput className="h-4 w-4" />
+              Import from Spaces
+            </button>
             <button
               type="button"
               onClick={() => setEditingPrivateServer('new')}
@@ -448,6 +460,19 @@ export function RegistryPage() {
           onClose={() => setEditingPrivateServer(null)}
           onSaved={async (message) => {
             setEditingPrivateServer(null);
+            await loadRegistry(viewSpace?.id);
+            success('Private Library updated', message);
+          }}
+        />
+      )}
+
+      {/* Import Existing Custom Servers from Spaces */}
+      {showImportCustomModal && (
+        <ImportCustomServersModal
+          onClose={() => setShowImportCustomModal(false)}
+          onImported={async (message) => {
+            setShowImportCustomModal(false);
+            setSourceFilter('private');
             await loadRegistry(viewSpace?.id);
             success('Private Library updated', message);
           }}

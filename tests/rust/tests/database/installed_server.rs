@@ -1146,4 +1146,30 @@ async fn private_library_install_propagates_updates_and_supports_detach() {
         .unwrap();
     assert_eq!(loaded_a.server_name.as_deref(), Some("Brevo MCP v3"));
     assert_eq!(loaded_b.server_name.as_deref(), Some("Brevo MCP v2"));
+
+    // Promote Space B back into Private Library: removes entry from <space_b>.json,
+    // preserves Space B's credentials, and resumes propagation.
+    def.name = "Brevo MCP v4".to_string();
+    def.icon = Some("data:image/png;base64,iVBORw0KGgo=".to_string());
+    let promoted = app_service
+        .promote_user_config_to_private_library(space_b.id, "brevo-mcp", &def, spaces_dir.path())
+        .await
+        .unwrap()
+        .expect("promoted server row");
+    assert_eq!(promoted.source, InstallationSource::PrivateLibrary);
+    assert_eq!(
+        promoted.input_values.get("BREVO_KEY").map(String::as_str),
+        Some("key-client-b")
+    );
+
+    let space_b_json =
+        std::fs::read_to_string(spaces_dir.path().join(format!("{}.json", space_b.id))).unwrap();
+    let space_b_doc: serde_json::Value = serde_json::from_str(&space_b_json).unwrap();
+    assert!(space_b_doc["mcpServers"]["brevo-mcp"].is_null());
+
+    let propagated_v4 = app_service
+        .propagate_private_definition(&def)
+        .await
+        .unwrap();
+    assert_eq!(propagated_v4.len(), 2);
 }

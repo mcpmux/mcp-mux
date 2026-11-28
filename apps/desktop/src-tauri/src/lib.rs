@@ -866,6 +866,8 @@ pub fn run() {
             commands::export_private_library,
             commands::import_private_library,
             commands::detach_server_to_space_config,
+            commands::list_space_custom_servers,
+            commands::import_space_custom_server,
             // Installed Server commands
             commands::install_server,
             commands::uninstall_server,

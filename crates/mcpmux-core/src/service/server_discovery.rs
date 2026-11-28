@@ -538,6 +538,11 @@ impl ServerDiscoveryService {
         *lock = servers;
     }
 
+    /// Read all user-space custom server definitions from `<spaces_dir>/*.json`.
+    pub async fn list_user_space_definitions(&self) -> anyhow::Result<Vec<ServerDefinition>> {
+        self.load_user_spaces().await
+    }
+
     async fn load_user_spaces(&self) -> anyhow::Result<Vec<ServerDefinition>> {
         let mut results = Vec::new();
 

@@ -1,5 +1,17 @@
 import { useState, useEffect, useMemo } from 'react';
-import { X, Plus, Trash2, Code, AlertCircle, Lock, Globe, Terminal } from 'lucide-react';
+import {
+  X,
+  Plus,
+  Trash2,
+  Code,
+  AlertCircle,
+  Lock,
+  Globe,
+  Terminal,
+  Upload,
+  Sparkles,
+} from 'lucide-react';
+import { ServerIcon } from '@/components/ServerIcon';
 import type {
   AuthConfig,
   InputDefinition,
@@ -38,6 +50,68 @@ function collectPlaceholders(values: string[]): string[] {
     }
   }
   return Array.from(found).sort();
+}
+
+const MAX_LOGO_FILE_BYTES = 2 * 1024 * 1024;
+const MAX_SVG_BYTES = 64 * 1024;
+const LOGO_TARGET_PX = 128;
+
+async function readLogoFileAsDataUrl(file: File): Promise<string> {
+  if (file.size > MAX_LOGO_FILE_BYTES) {
+    throw new Error('Logo image must be under 2 MB');
+  }
+
+  if (file.type === 'image/svg+xml' || file.name.toLowerCase().endsWith('.svg')) {
+    if (file.size > MAX_SVG_BYTES) {
+      throw new Error('SVG logo must be under 64 KB');
+    }
+    return new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result === 'string') resolve(reader.result);
+        else reject(new Error('Failed to read SVG file'));
+      };
+      reader.onerror = () => reject(new Error('Failed to read SVG file'));
+      reader.readAsDataURL(file);
+    });
+  }
+
+  const objectUrl = URL.createObjectURL(file);
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Unsupported or invalid image file'));
+      el.src = objectUrl;
+    });
+
+    const scale = Math.min(1, LOGO_TARGET_PX / Math.max(img.width || 1, img.height || 1));
+    const width = Math.max(1, Math.round(img.width * scale));
+    const height = Math.max(1, Math.round(img.height * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable');
+    }
+    ctx.drawImage(img, 0, 0, width, height);
+    return canvas.toDataURL('image/png');
+  } finally {
+    URL.revokeObjectURL(objectUrl);
+  }
+}
+
+function deriveFaviconUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    return `https://www.google.com/s2/favicons?domain=${encodeURIComponent(parsed.hostname)}&sz=128`;
+  } catch {
+    return null;
+  }
 }
 
 export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateServerModalProps) {
@@ -456,17 +530,76 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
                     className="input w-full font-mono text-sm"
                   />
                 </div>
-                <div>
+                <div className="sm:col-span-2">
                   <label className="mb-1 block text-xs font-medium text-[rgb(var(--muted))]">
-                    Icon (emoji or URL)
+                    Logo / Icon (upload image, URL, or symbol)
                   </label>
-                  <input
-                    type="text"
-                    value={icon}
-                    onChange={(e) => setIcon(e.target.value)}
-                    placeholder="📧"
-                    className="input w-full"
-                  />
+                  <div className="flex flex-wrap items-center gap-2.5">
+                    <div
+                      className="flex h-11 w-11 shrink-0 items-center justify-center rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface-dim))] text-xl"
+                      data-testid="private-server-logo-preview"
+                    >
+                      <ServerIcon
+                        icon={icon.trim() || null}
+                        className="h-8 w-8 rounded object-contain"
+                      />
+                    </div>
+                    <input
+                      type="text"
+                      value={icon}
+                      onChange={(e) => setIcon(e.target.value)}
+                      placeholder="https://example.com/logo.png or upload"
+                      className="input min-w-0 flex-1 text-sm"
+                      data-testid="private-server-icon"
+                    />
+                    <label className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-2 text-xs font-medium hover:bg-[rgb(var(--surface-hover))]">
+                      <Upload className="h-3.5 w-3.5" />
+                      Upload
+                      <input
+                        type="file"
+                        accept="image/png,image/jpeg,image/webp,image/svg+xml,image/x-icon,.ico"
+                        className="hidden"
+                        data-testid="private-server-logo-file"
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          e.target.value = '';
+                          if (!file) return;
+                          setError(null);
+                          try {
+                            const dataUrl = await readLogoFileAsDataUrl(file);
+                            setIcon(dataUrl);
+                          } catch (err) {
+                            setError(err instanceof Error ? err.message : String(err));
+                          }
+                        }}
+                      />
+                    </label>
+                    {transportType === 'http' && deriveFaviconUrl(url) && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const fav = deriveFaviconUrl(url);
+                          if (fav) setIcon(fav);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-2 text-xs font-medium hover:bg-[rgb(var(--surface-hover))]"
+                        title="Use domain favicon from the server URL"
+                      >
+                        <Sparkles className="h-3.5 w-3.5" />
+                        Favicon
+                      </button>
+                    )}
+                    {icon.trim() && (
+                      <button
+                        type="button"
+                        onClick={() => setIcon('')}
+                        className="rounded-lg border border-[rgb(var(--border))] p-2 text-[rgb(var(--muted))] hover:bg-[rgb(var(--surface-hover))] hover:text-[rgb(var(--foreground))]"
+                        title="Clear logo"
+                        aria-label="Clear logo"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    )}
+                  </div>
                 </div>
               </div>
 

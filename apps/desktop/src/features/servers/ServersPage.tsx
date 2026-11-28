@@ -43,6 +43,7 @@ import { useGatewayEvents, useDomainEvents } from '@/hooks/useDomainEvents';
 import type { GatewayChangedPayload, ServerChangedPayload } from '@/hooks/useDomainEvents';
 import type { FeaturesUpdatedEvent } from '@/lib/api/serverManager';
 import { ServerLogViewer } from '@/components/ServerLogViewer';
+import { ServerIcon } from '@/components/ServerIcon';
 import { ConfigEditorModal } from '@/components/ConfigEditorModal';
 import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
 import { SourceBadge } from '@/components/SourceBadge';
@@ -824,6 +825,39 @@ export function ServersPage() {
     }
   };
 
+  const handlePromoteToLibrary = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`promote-${server.id}`);
+    try {
+      const { importSpaceCustomServer } = await import('@/lib/api/privateLibrary');
+      const definition: ServerDefinition = {
+        id: server.id,
+        name: server.name,
+        description: server.description,
+        alias: server.alias,
+        auth: server.auth,
+        icon: server.icon,
+        transport: server.transport,
+        categories: server.categories?.length ? server.categories : ['private'],
+        publisher: server.publisher,
+        source: { type: 'PrivateLibrary' },
+        hosting_type: server.hosting_type,
+      };
+      await importSpaceCustomServer({
+        spaceId: viewSpace.id,
+        originalServerId: server.id,
+        definition,
+        linkSpace: true,
+      });
+      await loadData();
+      showToast(`${server.name} saved to My Library and linked to this Space`, 'success');
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleStartGateway = async () => {
     try {
       const outcome = await gatewayControl.start();
@@ -1071,19 +1105,7 @@ export function ServersPage() {
                       )}
 
                       <div className="flex items-center justify-center text-3xl">
-                        {server.icon?.startsWith('http') ? (
-                          <img
-                            src={server.icon}
-                            alt=""
-                            className="h-8 w-8 object-contain"
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                              e.currentTarget.parentElement!.append(document.createTextNode('📦'));
-                            }}
-                          />
-                        ) : (
-                          server.icon || '📦'
-                        )}
+                        <ServerIcon icon={server.icon} className="h-8 w-8 object-contain" />
                       </div>
                       <div>
                         <div className="font-medium">{server.name}</div>
@@ -1346,6 +1368,11 @@ export function ServersPage() {
                           server.installation_source?.type === 'private_library' ||
                           server.installation_source?.type === 'registry'
                             ? () => handleCustomizeForSpace(server)
+                            : undefined
+                        }
+                        onPromoteToLibrary={
+                          server.installation_source?.type === 'user_config'
+                            ? () => handlePromoteToLibrary(server)
                             : undefined
                         }
                         onUninstall={() => handleUninstall(server)}

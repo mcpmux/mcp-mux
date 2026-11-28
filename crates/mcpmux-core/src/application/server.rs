@@ -9,8 +9,8 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::domain::{
-    DomainEvent, InstallationSource, InstalledServer, ServerDefinition, ServerSource,
-    TransportConfig,
+    config::UserServerEntry, DomainEvent, InstallationSource, InstalledServer, ServerDefinition,
+    ServerSource, TransportConfig,
 };
 use crate::event_bus::EventSender;
 use crate::repository::{
@@ -457,25 +457,8 @@ impl ServerAppService {
         let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
             .map_err(|e| anyhow!("Invalid space id: {e}"))?;
 
-        let mut doc = if space_config_path.is_file() {
-            let raw = std::fs::read_to_string(&space_config_path)
-                .with_context(|| format!("Failed to read {}", space_config_path.display()))?;
-            serde_json::from_str::<serde_json::Value>(&raw)
-                .with_context(|| format!("Invalid JSON in {}", space_config_path.display()))?
-        } else {
-            serde_json::json!({ "mcpServers": {} })
-        };
-
-        let obj = doc
-            .as_object_mut()
-            .ok_or_else(|| anyhow!("Space config root must be a JSON object"))?;
-        if !obj.contains_key("mcpServers") {
-            obj.insert("mcpServers".to_string(), serde_json::json!({}));
-        }
-        let servers_map = obj
-            .get_mut("mcpServers")
-            .and_then(|v| v.as_object_mut())
-            .ok_or_else(|| anyhow!("Space config mcpServers must be an object"))?;
+        let mut doc = read_space_config_doc(&space_config_path)?;
+        let servers_map = ensure_mcp_servers_object_mut(&mut doc)?;
 
         let mut entry = serde_json::Map::new();
         entry.insert("name".into(), serde_json::json!(definition.name));
@@ -531,12 +514,7 @@ impl ServerAppService {
         }
 
         servers_map.insert(server_id.to_string(), serde_json::Value::Object(entry));
-        if let Some(parent) = space_config_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        let mut pretty = serde_json::to_string_pretty(&doc)?;
-        pretty.push('\n');
-        std::fs::write(&space_config_path, pretty)?;
+        write_space_config_doc(&space_config_path, &doc)?;
 
         server.source = InstallationSource::UserConfig {
             file_path: space_config_path,
@@ -551,4 +529,106 @@ impl ServerAppService {
 
         Ok(server)
     }
+
+    /// Promote a Space custom server (`UserConfig`) into a Private Library-backed
+    /// installation, removing its entry from `<spaces_dir>/<space_id>.json` so
+    /// `UserSpaceSyncService` won't re-create or shadow it, while preserving all
+    /// Space inputs, credential profile links, and overrides.
+    pub async fn promote_user_config_to_private_library(
+        &self,
+        space_id: Uuid,
+        original_server_id: &str,
+        definition: &ServerDefinition,
+        spaces_dir: &std::path::Path,
+    ) -> Result<Option<InstalledServer>> {
+        if original_server_id != definition.id {
+            return Err(anyhow!(
+                "Cannot link Space server '{}' to renamed library ID '{}'; keep the same ID or import as a separate copy",
+                original_server_id,
+                definition.id
+            ));
+        }
+
+        let space_id_str = space_id.to_string();
+        let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
+            .map_err(|e| anyhow!("Invalid space id: {e}"))?;
+
+        if space_config_path.is_file() {
+            let mut doc = read_space_config_doc(&space_config_path)?;
+            if let Some(servers_map) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {
+                let keys_to_remove: Vec<String> = servers_map
+                    .keys()
+                    .filter(|k| {
+                        k.as_str() == original_server_id
+                            || UserServerEntry::normalize_server_id(k) == original_server_id
+                    })
+                    .cloned()
+                    .collect();
+
+                if !keys_to_remove.is_empty() {
+                    for key in keys_to_remove {
+                        servers_map.remove(&key);
+                    }
+                    write_space_config_doc(&space_config_path, &doc)?;
+                }
+            }
+        }
+
+        let Some(mut server) = self
+            .server_repo
+            .get_by_server_id(&space_id_str, original_server_id)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        let cached_def = serde_json::to_string(definition)?;
+        server.source = InstallationSource::PrivateLibrary;
+        server.server_name = Some(definition.name.clone());
+        server.cached_definition = Some(cached_def);
+        server.updated_at = chrono::Utc::now();
+        self.server_repo.update(&server).await?;
+
+        self.event_sender.emit(DomainEvent::ServerConfigUpdated {
+            space_id,
+            server_id: server.server_id.clone(),
+        });
+
+        Ok(Some(server))
+    }
+}
+
+fn read_space_config_doc(path: &std::path::Path) -> Result<serde_json::Value> {
+    if path.is_file() {
+        let raw = std::fs::read_to_string(path)
+            .with_context(|| format!("Failed to read {}", path.display()))?;
+        serde_json::from_str::<serde_json::Value>(&raw)
+            .with_context(|| format!("Invalid JSON in {}", path.display()))
+    } else {
+        Ok(serde_json::json!({ "mcpServers": {} }))
+    }
+}
+
+fn ensure_mcp_servers_object_mut(
+    doc: &mut serde_json::Value,
+) -> Result<&mut serde_json::Map<String, serde_json::Value>> {
+    let obj = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("Space config root must be a JSON object"))?;
+    if !obj.contains_key("mcpServers") {
+        obj.insert("mcpServers".to_string(), serde_json::json!({}));
+    }
+    obj.get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+        .ok_or_else(|| anyhow!("Space config mcpServers must be an object"))
+}
+
+fn write_space_config_doc(path: &std::path::Path, doc: &serde_json::Value) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut pretty = serde_json::to_string_pretty(doc)?;
+    pretty.push('\n');
+    std::fs::write(path, pretty)?;
+    Ok(())
 }

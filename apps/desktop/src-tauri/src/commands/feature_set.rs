@@ -497,13 +497,8 @@ pub async fn set_feature_set_members(
     // Convert inputs to members, filtering out invalid entries
     let new_members: Vec<FeatureSetMember> = members
         .into_iter()
-        .filter(|m| {
-            // Skip self-references
-            if m.member_type == "feature_set" && m.member_id == feature_set_id {
-                return false;
-            }
-            true
-        })
+        // Skip self-references
+        .filter(|m| !(m.member_type == "feature_set" && m.member_id == feature_set_id))
         .map(|input| {
             let member_type = match input.member_type.as_str() {
                 "feature_set" => MemberType::FeatureSet,

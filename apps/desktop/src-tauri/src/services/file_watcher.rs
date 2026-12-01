@@ -168,13 +168,12 @@ impl SpaceFileWatcher {
                                         result.updated.len(),
                                         result.removed.len()
                                     );
-
-                                    // Emit event for UI refresh
-                                    if let Some(ref emitter) = event_emitter {
-                                        emitter(space_id, &result);
-                                    }
                                 } else {
                                     debug!("Sync complete: no changes");
+                                }
+                                // Watch settings can change without changing an installed definition.
+                                if let Some(ref emitter) = event_emitter {
+                                    emitter(space_id, &result);
                                 }
                             }
                             Err(e) => {

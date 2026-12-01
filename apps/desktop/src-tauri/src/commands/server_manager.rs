@@ -7,15 +7,18 @@
 //! - Connect/Reconnect button based on connection history
 
 use crate::AppState;
+use mcpmux_core::domain::config::UserSpaceConfig;
+use mcpmux_core::{InstallationSource, InstalledServer, ServerDefinition, TransportConfig};
 use mcpmux_gateway::pool::transport::resolution::build_transport_config; // Import from gateway
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, ServerKey, ServerManager,
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, PoisonError, Weak};
 use tauri::State;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, OwnedMutexGuard, RwLock};
 use tracing::{info, warn};
 use uuid::Uuid;
 
@@ -34,6 +37,34 @@ pub struct ServerStatusResponse {
 pub struct ServerManagerState {
     pub manager: Option<Arc<ServerManager>>,
     pub pool_service: Option<Arc<mcpmux_gateway::PoolService>>,
+    /// One lock per server, so a watched reconnect cannot interleave with an
+    /// enable, disable or disconnect of the same server.
+    connection_actions: std::sync::Mutex<HashMap<ServerKey, Weak<Mutex<()>>>>,
+}
+
+impl ServerManagerState {
+    fn connection_action(&self, key: ServerKey) -> Arc<Mutex<()>> {
+        let mut actions = self
+            .connection_actions
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        actions.retain(|_, lock| lock.strong_count() > 0);
+        if let Some(lock) = actions.get(&key).and_then(Weak::upgrade) {
+            return lock;
+        }
+        let lock = Arc::new(Mutex::new(()));
+        actions.insert(key, Arc::downgrade(&lock));
+        lock
+    }
+}
+
+async fn lock_connection_action(
+    state: &RwLock<ServerManagerState>,
+    key: ServerKey,
+) -> OwnedMutexGuard<()> {
+    // Release the state lock before waiting, so a long action never blocks it.
+    let lock = state.read().await.connection_action(key);
+    lock.lock_owned().await
 }
 
 // Event bridge moved to unified gateway event system in commands/gateway.rs
@@ -91,6 +122,7 @@ pub async fn enable_server_v2(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+    let _action = lock_connection_action(&state, ServerKey::new(space_uuid, &server_id)).await;
 
     // Get installed server record
     let installed = app_state
@@ -100,8 +132,7 @@ pub async fn enable_server_v2(
         .map_err(|e| format!("Failed to get server: {}", e))?
         .ok_or_else(|| format!("Server {} not installed", server_id))?;
 
-    // Use cached definition from InstalledServer (offline-first)
-    let server_definition = installed
+    let definition = installed
         .get_definition()
         .ok_or_else(|| format!("Server {} has no cached definition", server_id))?;
 
@@ -112,6 +143,101 @@ pub async fn enable_server_v2(
         .await
         .map_err(|e| format!("Failed to update database: {}", e))?;
 
+    connect_installed_server(
+        space_uuid,
+        &installed,
+        &definition,
+        &state,
+        &gateway_state,
+        &app_state,
+        false,
+    )
+    .await
+}
+
+/// Reconnect a watched server without persisting any change to its enabled state.
+pub(crate) async fn refresh_watched_server(
+    space_uuid: Uuid,
+    server_id: &str,
+    config_path: &Path,
+    watched_file: &Path,
+    state: &RwLock<ServerManagerState>,
+    gateway_state: &RwLock<crate::commands::gateway::GatewayAppState>,
+    app_state: &AppState,
+) -> Result<(), String> {
+    let _action = lock_connection_action(state, ServerKey::new(space_uuid, server_id)).await;
+    // A Space edit may still be waiting for the config watcher's debounce.
+    let Ok(text) = tokio::fs::read_to_string(config_path).await else {
+        return Ok(());
+    };
+    let Ok(config) = serde_json::from_str::<UserSpaceConfig>(&text) else {
+        return Ok(());
+    };
+    if !config
+        .server_restart_files()
+        .any(|(id, path)| id == server_id && path == watched_file)
+    {
+        return Ok(());
+    }
+
+    let Some(installed) = app_state
+        .installed_server_repository
+        .get_by_server_id(&space_uuid.to_string(), server_id)
+        .await
+        .map_err(|e| format!("Failed to get server: {}", e))?
+    else {
+        return Ok(());
+    };
+    if !installed.enabled
+        || !matches!(&installed.source, InstallationSource::UserConfig { file_path } if file_path == config_path)
+    {
+        return Ok(());
+    }
+    let definition = installed
+        .get_definition()
+        .ok_or_else(|| format!("Server {} has no cached definition", server_id))?;
+    if !matches!(definition.transport, TransportConfig::Stdio { .. }) {
+        return Ok(());
+    }
+
+    // Restart a running server, or one whose last start failed so a fixed file
+    // brings it back. An explicit Disconnect leaves the server Disconnected.
+    let Some(manager) = state.read().await.manager.clone() else {
+        return Ok(());
+    };
+    let status = manager
+        .get_status(&ServerKey::new(space_uuid, server_id))
+        .await
+        .map(|(status, ..)| status);
+    if !matches!(
+        status,
+        Some(ConnectionStatus::Connected | ConnectionStatus::Error)
+    ) {
+        return Ok(());
+    }
+    connect_installed_server(
+        space_uuid,
+        &installed,
+        &definition,
+        state,
+        gateway_state,
+        app_state,
+        true,
+    )
+    .await
+}
+
+async fn connect_installed_server(
+    space_uuid: Uuid,
+    installed: &InstalledServer,
+    server_definition: &ServerDefinition,
+    state: &RwLock<ServerManagerState>,
+    gateway_state: &RwLock<crate::commands::gateway::GatewayAppState>,
+    app_state: &AppState,
+    refresh: bool,
+) -> Result<(), String> {
+    let space_id = &installed.space_id;
+    let server_id = &installed.server_id;
     let manager_state = state.read().await;
     let manager = manager_state
         .manager
@@ -125,7 +251,10 @@ pub async fn enable_server_v2(
         .clone();
     drop(manager_state);
 
-    let key = ServerKey::new(space_uuid, &server_id);
+    let key = ServerKey::new(space_uuid, server_id);
+    if refresh {
+        pool_service.remove_instance(space_uuid, server_id);
+    }
 
     // Set status = Connecting
     manager.set_connecting(&key).await;
@@ -133,7 +262,7 @@ pub async fn enable_server_v2(
     // Build transport config
     let transport = build_transport_config(
         &server_definition.transport,
-        &installed,
+        installed,
         Some(app_state.data_dir()),
     );
 
@@ -156,10 +285,7 @@ pub async fn enable_server_v2(
 
             // Mark features unavailable - not connected
             if let Some(ref feature_service) = gateway_state.read().await.feature_service {
-                if let Err(e) = feature_service
-                    .mark_unavailable(&space_id, &server_id)
-                    .await
-                {
+                if let Err(e) = feature_service.mark_unavailable(space_id, server_id).await {
                     warn!("[ServerManager] Failed to mark features unavailable: {}", e);
                 }
             }
@@ -171,10 +297,7 @@ pub async fn enable_server_v2(
 
             // Mark features unavailable - connection failed
             if let Some(ref feature_service) = gateway_state.read().await.feature_service {
-                if let Err(e) = feature_service
-                    .mark_unavailable(&space_id, &server_id)
-                    .await
-                {
+                if let Err(e) = feature_service.mark_unavailable(space_id, server_id).await {
                     warn!("[ServerManager] Failed to mark features unavailable: {}", e);
                 }
             }
@@ -194,6 +317,7 @@ pub async fn disable_server_v2(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+    let _action = lock_connection_action(&state, ServerKey::new(space_uuid, &server_id)).await;
 
     // Get installed server record
     let installed = app_state
@@ -556,6 +680,11 @@ pub async fn disconnect_server_v2(
     use mcpmux_core::AuthConfig;
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+    let _action = lock_connection_action(
+        &server_manager_state,
+        ServerKey::new(space_uuid, &server_id),
+    )
+    .await;
 
     let manager_state = server_manager_state.read().await;
     let manager = manager_state

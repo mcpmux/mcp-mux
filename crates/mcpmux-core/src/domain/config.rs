@@ -6,6 +6,7 @@ use lazy_static::lazy_static;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 
 lazy_static! {
     static ref INPUT_REGEX: Regex = Regex::new(r"\$\{input:([A-Z_][A-Z0-9_]*)\}").unwrap();
@@ -48,11 +49,27 @@ pub struct UserServerEntry {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct UserServerMetadata {
     pub inputs: Option<Vec<InputDefinition>>,
+    #[serde(
+        rename = "restartOnFileChange",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub restart_on_file_change: Option<PathBuf>,
     // We might allow overriding publisher info locally, though rare
     pub publisher: Option<PublisherInfo>,
 }
 
 impl UserSpaceConfig {
+    pub fn server_restart_files(&self) -> impl Iterator<Item = (String, &Path)> {
+        self.servers.iter().filter_map(|(id, entry)| {
+            if entry.command.is_none() || entry.url.is_some() {
+                return None;
+            }
+            let path = entry.metadata.as_ref()?.restart_on_file_change.as_deref()?;
+            path.is_absolute()
+                .then(|| (UserServerEntry::normalize_server_id(id), path))
+        })
+    }
+
     pub fn to_server_definitions(
         &self,
         space_id: &str,
@@ -656,6 +673,7 @@ mod tests {
             alias: None,
             auth: None,
             metadata: Some(UserServerMetadata {
+                restart_on_file_change: None,
                 inputs: Some(vec![InputDefinition {
                     id: "API_KEY".to_string(),
                     label: "My Custom Label".to_string(),
@@ -924,6 +942,7 @@ mod tests {
             alias: None,
             auth: None,
             metadata: Some(UserServerMetadata {
+                restart_on_file_change: None,
                 inputs: Some(vec![InputDefinition {
                     id: "LOG_LEVEL".to_string(),
                     label: "Log Level".to_string(),
@@ -997,5 +1016,31 @@ mod tests {
 
         assert_eq!(deserialized.id, "PORT");
         assert_eq!(deserialized.default, Some("8080".to_string()));
+    }
+    #[test]
+    fn restart_watch_accepts_only_explicit_absolute_stdio_paths() {
+        let absolute = std::env::temp_dir().join("server-config.json");
+        let json = serde_json::json!({
+            "mcpServers": {
+                "Local Server": {
+                    "command": "local-server",
+                    "metadata": { "restartOnFileChange": absolute }
+                },
+                "http-server": {
+                    "url": "https://example.com/mcp",
+                    "metadata": { "restartOnFileChange": absolute }
+                },
+                "relative-path": {
+                    "command": "local-server",
+                    "metadata": { "restartOnFileChange": "relative.json" }
+                },
+                "not-configured": { "command": "local-server" }
+            }
+        });
+        let config: UserSpaceConfig = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            config.server_restart_files().collect::<Vec<_>>(),
+            [("localserver".to_string(), absolute.as_path())],
+        );
     }
 }

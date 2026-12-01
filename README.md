@@ -177,6 +177,30 @@ That's the last config file you'll ever touch.
 >
 > See [mcpmux.com/download](https://mcpmux.com/download) for all platforms and install methods.
 
+### Reload a local server when its configuration changes
+
+For an enabled stdio server defined in a local [Space configuration](schemas/user-space.schema.json),
+`metadata.restartOnFileChange` can point to the absolute path of a file the server reads at startup:
+
+```json
+{
+  "mcpServers": {
+    "my-server": {
+      "command": "my-server",
+      "metadata": {
+        "restartOnFileChange": "C:/path/to/server-config.json"
+      }
+    }
+  }
+}
+```
+
+McpMux Desktop watches the file's directory for changes. Once writes settle and the file's size or
+modification time differs, it reconnects only that server if it is connected or its last start
+failed. A server you disconnected stays disconnected, and a missing file does not trigger a
+reconnect. Other servers and the gateway remain running. The file's directory must exist when the
+Space configuration is loaded.
+
 ---
 
 ## Install on Linux

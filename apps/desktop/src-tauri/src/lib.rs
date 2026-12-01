@@ -544,7 +544,14 @@ pub fn run() {
 
                 // Use the well-known default space UUID
                 // This is created by the initial migration (001_initial.sql)
-                let default_space_id = "00000000-0000-0000-0000-000000000001".to_string();
+                let default_space_id = uuid::Uuid::from_u128(1);
+                let (config_changed, server_watches) = tokio::sync::watch::channel(());
+                tauri::async_runtime::spawn(services::server_file_watcher::watch_server_files(
+                    app.handle().clone(),
+                    spaces_dir.clone(),
+                    default_space_id,
+                    server_watches,
+                ));
 
                 tauri::async_runtime::spawn(async move {
 
@@ -552,9 +559,10 @@ pub fn run() {
                     match services::SpaceFileWatcher::new(
                         spaces_dir.clone(),
                         Arc::new(mcpmux_core::application::UserSpaceSyncService::new(installed_repo)),
-                        default_space_id,
+                        default_space_id.to_string(),
                         space_repo,
                         Some(move |space_id: &str, result: &mcpmux_core::application::SyncResult| {
+                            config_changed.send_replace(());
                             // Emit event to refresh UI
                             if result.has_changes() {
                                 if let Err(e) = app_handle_for_watcher.emit("space-servers-updated", serde_json::json!({

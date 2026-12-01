@@ -96,6 +96,11 @@
     "metadata": {
       "type": "object",
       "properties": {
+        "restartOnFileChange": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Absolute file path. McpMux Desktop reconnects this enabled stdio server when the file's size or modification time changes."
+        },
         "inputs": {
           "type": "array",
           "description": "Input definitions for credentials/config",

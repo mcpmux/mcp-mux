@@ -26,7 +26,7 @@ pub async fn find_prior_credential(
     requested_keys: Option<&[String]>,
 ) -> anyhow::Result<Option<PriorCredentialSummary>> {
     let filter: Option<HashSet<&str>> = match requested_keys {
-        Some(keys) if keys.is_empty() => return Ok(None),
+        Some([]) => return Ok(None),
         Some(keys) => Some(keys.iter().map(String::as_str).collect()),
         None => None,
     };

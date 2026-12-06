@@ -439,7 +439,8 @@ jobs:
   # ─────────────────────────────────────────────────────────────
   e2e-web:
     needs: [ts-check]
-    runs-on: ubuntu-latest
+    # Playwright 1.58.1 does not support ubuntu26.04-x64 (current ubuntu-latest).
+    runs-on: ubuntu-24.04
     permissions:
       contents: read
       actions: read

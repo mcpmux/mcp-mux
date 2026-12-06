@@ -27,7 +27,12 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          # Ubuntu 26.04 (current ubuntu-latest) turned webkit2gtk-driver into a
+          # virtual package, which breaks cache-apt-pkgs-action (leaving
+          # WebKitWebDriver uninstalled so tauri-driver fails). `os` stays
+          # ubuntu-latest: it names the check, cache key, and artifact.
           - os: ubuntu-latest
+            runner: ubuntu-24.04
           # WebView2 Runtime 150+ ignores --remote-debugging-port passed through
           # env vars in elevated processes (GitHub runners run as admin), so
           # msedgedriver never gets a session ("DevToolsActivePort file doesn't

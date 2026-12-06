@@ -160,6 +160,28 @@ impl DatabaseCredentialStore {
     }
 }
 
+/// Proactive refresh window matching rmcp's `REFRESH_BUFFER_SECS` (30s).
+///
+/// `build_token_response` populates `expires_in` with the *remaining* lifetime
+/// rather than the token's original lifetime. rmcp 3.12+ uses a proactive
+/// buffer of `min(30, expires_in / 2)` so short-lived tokens aren't refreshed
+/// immediately; without accounting for that here, a 1-hour token with 5s left
+/// looks like a brand-new 5s token (2s buffer) and won't refresh proactively.
+const PROACTIVE_REFRESH_WINDOW_SECS: u64 = 30;
+
+/// Compute the `token_received_at` timestamp to pair with a recalculated
+/// `expires_in` so rmcp proactively refreshes once remaining time enters
+/// [`PROACTIVE_REFRESH_WINDOW_SECS`].
+fn effective_token_received_at(expires_in: Option<std::time::Duration>) -> u64 {
+    let now = now_epoch_secs();
+    match expires_in {
+        Some(rem) if rem.as_secs() < PROACTIVE_REFRESH_WINDOW_SECS => {
+            now.saturating_sub(rem.as_secs())
+        }
+        _ => now,
+    }
+}
+
 /// Current time as seconds since UNIX epoch, matching rmcp's `AuthorizationManager::now_epoch_secs()`.
 ///
 /// Used when loading credentials from the database: since `build_token_response` recalculates
@@ -219,11 +241,12 @@ impl CredentialStore for DatabaseCredentialStore {
                     self.space_id, self.server_id, client_id
                 );
                 let token_response = Self::build_token_response(access, refresh_cred.as_ref());
+                let received_at = effective_token_received_at(token_response.expires_in());
                 Some(StoredCredentials::new(
                     client_id,
                     Some(token_response),
                     Vec::new(),
-                    Some(now_epoch_secs()),
+                    Some(received_at),
                 ))
             }
             (Some(client_id), None) => {
@@ -244,11 +267,12 @@ impl CredentialStore for DatabaseCredentialStore {
                     self.space_id, self.server_id
                 );
                 let token_response = Self::build_token_response(access, refresh_cred.as_ref());
+                let received_at = effective_token_received_at(token_response.expires_in());
                 Some(StoredCredentials::new(
                     String::new(),
                     Some(token_response),
                     Vec::new(),
-                    Some(now_epoch_secs()),
+                    Some(received_at),
                 ))
             }
             (None, None) => {

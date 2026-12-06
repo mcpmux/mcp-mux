@@ -326,7 +326,7 @@ mod tests {
         let ok = ServerFeature::tool("s", "srv", "fine");
         assert!(super::within_limits(ok).is_some());
 
-        let long_name = ServerFeature::tool("s", "srv", &"n".repeat(super::MAX_NAME_LEN + 1));
+        let long_name = ServerFeature::tool("s", "srv", "n".repeat(super::MAX_NAME_LEN + 1));
         assert!(super::within_limits(long_name).is_none());
 
         let long = "é".repeat(super::MAX_DESCRIPTION_LEN);

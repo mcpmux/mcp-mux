@@ -32,6 +32,8 @@ vi.mock('@/lib/api/credentials', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/lib/api/credentials')>()),
   findPriorCredential: findPriorCredentialMock,
   getPriorCredentialValues: getPriorCredentialValuesMock,
+  listCredentialProfiles: async () => [],
+  getCredentialProfilesForServer: async () => [],
 }));
 vi.mock('@/lib/api/registry', () => ({
   listInstalledServers: async () => [

@@ -132,6 +132,12 @@ pub async fn set_server_oauth_connected(
         .map_err(|e| e.to_string())
 }
 
+/// Save server input values, overrides, and optional credential profile linkage.
+///
+/// `credential_profile_id` semantics:
+/// - `None` (omitted by caller): keep existing `credential_profile_id` unchanged
+/// - `Some("")` (empty string): explicitly unlink from any profile
+/// - `Some("<uuid>")`: link to the specified credential profile
 #[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn save_server_inputs(
@@ -142,7 +148,7 @@ pub async fn save_server_inputs(
     env_overrides: Option<HashMap<String, String>>,
     args_append: Option<Vec<String>>,
     extra_headers: Option<HashMap<String, String>>,
-    credential_profile_id: Option<uuid::Uuid>,
+    credential_profile_id: Option<String>,
 ) -> Result<InstalledServer, String> {
     let service_lock = app_service.read().await;
     let service = service_lock
@@ -150,6 +156,15 @@ pub async fn save_server_inputs(
         .ok_or("ServerAppService not initialized")?;
 
     let space_uuid = uuid::Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
+    let profile_update = match credential_profile_id {
+        None => None,
+        Some(raw) if raw.trim().is_empty() => Some(None),
+        Some(raw) => {
+            let parsed = uuid::Uuid::parse_str(raw.trim())
+                .map_err(|e| format!("Invalid credential_profile_id: {e}"))?;
+            Some(Some(parsed))
+        }
+    };
 
     service
         .update_config(
@@ -159,7 +174,7 @@ pub async fn save_server_inputs(
             env_overrides,
             args_append,
             extra_headers,
-            Some(credential_profile_id),
+            profile_update,
         )
         .await
         .map_err(|e| e.to_string())

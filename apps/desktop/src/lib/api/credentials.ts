@@ -12,6 +12,13 @@ export interface PriorCredentialSummary {
   updated_at?: string;
 }
 
+export interface CredentialProfileUsage {
+  space_id: string;
+  space_name: string;
+  server_id: string;
+  enabled: boolean;
+}
+
 export interface CredentialProfile {
   id: string;
   name: string;
@@ -29,8 +36,23 @@ export interface CredentialProfileSummary {
   server_name: string | null;
   input_keys: string[];
   usage_count: number;
+  usages: CredentialProfileUsage[];
   created_at: string;
   updated_at: string;
+}
+
+/**
+ * Strip empty/whitespace-only values before saving inputs as a reusable credential
+ * profile so blank optional fields do not overwrite values on other servers.
+ */
+export function filterNonEmptyProfileValues(
+  values: Record<string, string>
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values)
+      .map(([k, v]) => [k.trim(), v] as const)
+      .filter(([k, v]) => k.length > 0 && v.trim().length > 0)
+  );
 }
 
 /**
@@ -114,14 +136,14 @@ export async function getCredentialProfile(id: string): Promise<CredentialProfil
 }
 
 /**
- * Create a new credential profile.
+ * Create a new credential profile and return its non-sensitive summary.
  */
 export async function createCredentialProfile(
   name: string,
   serverId: string,
   serverName: string | null,
   values: Record<string, string>
-): Promise<CredentialProfile> {
+): Promise<CredentialProfileSummary> {
   return invoke('create_credential_profile', {
     name,
     serverId,
@@ -131,13 +153,27 @@ export async function createCredentialProfile(
 }
 
 /**
- * Update an existing credential profile.
+ * Rename an existing credential profile without touching its secrets or linked servers.
+ */
+export async function renameCredentialProfile(
+  id: string,
+  name: string
+): Promise<CredentialProfileSummary> {
+  return invoke('rename_credential_profile', {
+    id,
+    name,
+  });
+}
+
+/**
+ * Update an existing credential profile's name and secret values, immediately
+ * reconnecting all linked running servers to pick up rotated credentials.
  */
 export async function updateCredentialProfile(
   id: string,
   name: string,
   values: Record<string, string>
-): Promise<CredentialProfile> {
+): Promise<CredentialProfileSummary> {
   return invoke('update_credential_profile', {
     id,
     name,
@@ -146,7 +182,7 @@ export async function updateCredentialProfile(
 }
 
 /**
- * Delete a credential profile by ID.
+ * Delete a credential profile by ID and immediately revoke access on linked servers.
  */
 export async function deleteCredentialProfile(id: string): Promise<void> {
   return invoke('delete_credential_profile', { id });

@@ -433,6 +433,7 @@ impl InstalledServerRepository for SqliteInstalledServerRepository {
                 server.credential_profile_id.map(|u| u.to_string()),
             ],
         )?;
+        db.checkpoint_wal();
         Ok(())
     }
 
@@ -465,6 +466,7 @@ impl InstalledServerRepository for SqliteInstalledServerRepository {
                 server.credential_profile_id.map(|u| u.to_string()),
             ],
         )?;
+        db.checkpoint_wal();
         Ok(())
     }
 

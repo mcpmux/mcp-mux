@@ -7,9 +7,9 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use crate::domain::{
-    Client, Credential, CredentialProfile, CredentialType, FeatureSet, FeatureSetMember,
-    InstalledServer, MemberMode, OutboundOAuthRegistration, ServerFeature, Space, SpaceBaseDir,
-    WorkspaceBinding,
+    Client, Credential, CredentialProfile, CredentialProfileSummary, CredentialType, FeatureSet,
+    FeatureSetMember, InstalledServer, MemberMode, OutboundOAuthRegistration, ServerFeature, Space,
+    SpaceBaseDir, WorkspaceBinding,
 };
 
 /// Result type for repository operations
@@ -388,17 +388,37 @@ pub trait CredentialRepository: Send + Sync {
 /// survive server uninstalls.
 #[async_trait]
 pub trait CredentialProfileRepository: Send + Sync {
-    /// List all credential profiles
+    /// List all credential profiles (decrypts values; prefer `list_summaries` for UI listing)
     async fn list(&self) -> RepoResult<Vec<CredentialProfile>>;
 
-    /// List all credential profiles for a specific server_id
+    /// List all credential profiles for a specific server_id (decrypts values)
     async fn list_for_server(&self, server_id: &str) -> RepoResult<Vec<CredentialProfile>>;
 
-    /// Get a specific credential profile by ID
+    /// List non-sensitive summaries of all credential profiles without decrypting secrets
+    async fn list_summaries(&self) -> RepoResult<Vec<CredentialProfileSummary>>;
+
+    /// List non-sensitive summaries of credential profiles for a specific server_id without decrypting secrets
+    async fn list_summaries_for_server(
+        &self,
+        server_id: &str,
+    ) -> RepoResult<Vec<CredentialProfileSummary>>;
+
+    /// Get a non-sensitive summary for a single profile without decrypting secrets
+    async fn get_summary(&self, id: &Uuid) -> RepoResult<Option<CredentialProfileSummary>>;
+
+    /// Get a specific credential profile by ID (decrypts values)
     async fn get(&self, id: &Uuid) -> RepoResult<Option<CredentialProfile>>;
 
-    /// Save a credential profile (upsert by ID)
+    /// Save a credential profile (upsert by ID; `server_id` is immutable on update)
     async fn save(&self, profile: &CredentialProfile) -> RepoResult<()>;
+
+    /// Rename a credential profile without touching its encrypted secret values
+    async fn rename(
+        &self,
+        id: &Uuid,
+        name: &str,
+        updated_at: chrono::DateTime<chrono::Utc>,
+    ) -> RepoResult<bool>;
 
     /// Delete a credential profile by ID
     async fn delete(&self, id: &Uuid) -> RepoResult<()>;

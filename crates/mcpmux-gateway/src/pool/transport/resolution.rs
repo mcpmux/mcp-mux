@@ -4,11 +4,91 @@
 //! the static registry definition and user-specific installation settings.
 
 use super::ResolvedTransport;
-use mcpmux_core::{InstalledServer, TransportConfig as RegistryConfig};
+use mcpmux_core::{
+    CredentialProfile, CredentialProfileRepository, InstalledServer,
+    TransportConfig as RegistryConfig,
+};
 use std::collections::HashMap;
 use std::path::Path;
 
 const MCP_STATE_DIR_ENV: &str = "MCP_STATE_DIR";
+
+/// Combine per-install input values with an optional linked [`CredentialProfile`].
+///
+/// Profile values take precedence over per-install values for any key managed by
+/// the profile so single-point rotation always wins and cannot be shadowed by
+/// stale per-install entries. Profiles whose `server_id` does not match
+/// `installed.server_id` are ignored as defense-in-depth.
+pub fn combine_profile_inputs(
+    installed: &InstalledServer,
+    profile: Option<&CredentialProfile>,
+) -> HashMap<String, String> {
+    let mut combined = installed.input_values.clone();
+    if let Some(p) = profile {
+        if p.server_id == installed.server_id {
+            for (k, v) in &p.values {
+                combined.insert(k.clone(), v.clone());
+            }
+        } else {
+            tracing::warn!(
+                profile_id = %p.id,
+                profile_server_id = %p.server_id,
+                installed_server_id = %installed.server_id,
+                "[TransportResolution] Refusing to apply credential profile belonging to a different server"
+            );
+        }
+    }
+    combined
+}
+
+/// Resolve an installed server's effective inputs (per-install + linked profile)
+/// from storage when a `credential_profile_id` is configured.
+pub async fn resolve_linked_profile(
+    installed: &InstalledServer,
+    profile_repo: Option<&dyn CredentialProfileRepository>,
+) -> anyhow::Result<Option<CredentialProfile>> {
+    let (Some(profile_id), Some(repo)) = (installed.credential_profile_id, profile_repo) else {
+        return Ok(None);
+    };
+    let Some(profile) = repo.get(&profile_id).await? else {
+        tracing::warn!(
+            profile_id = %profile_id,
+            space_id = %installed.space_id,
+            server_id = %installed.server_id,
+            "[TransportResolution] Linked credential profile no longer exists"
+        );
+        return Ok(None);
+    };
+    if profile.server_id != installed.server_id {
+        tracing::warn!(
+            profile_id = %profile.id,
+            profile_server_id = %profile.server_id,
+            installed_server_id = %installed.server_id,
+            "[TransportResolution] Ignoring mismatched credential profile"
+        );
+        return Ok(None);
+    }
+    Ok(Some(profile))
+}
+
+/// Returns `true` if any required input declared by `registry_transport` has no
+/// non-empty value after merging per-install inputs, linked profile values, and
+/// registry input defaults.
+pub fn missing_required_inputs(
+    registry_transport: &RegistryConfig,
+    installed: &InstalledServer,
+    profile: Option<&CredentialProfile>,
+) -> bool {
+    let combined = combine_profile_inputs(installed, profile);
+    let effective = merge_input_defaults(registry_transport, &combined);
+    registry_transport.metadata().inputs.iter().any(|input| {
+        input.required
+            && effective
+                .get(&input.id)
+                .map(|v| v.trim().is_empty())
+                .unwrap_or(true)
+    })
+}
 
 /// Build a merged input_values map that includes defaults for any inputs
 /// not explicitly provided by the user.
@@ -33,21 +113,51 @@ fn merge_input_defaults(
     merged
 }
 
-/// Build transport config from registry transport and installed server
+/// Resolve linked credential profile (if any) and build the runtime transport config.
+pub async fn resolve_transport_config(
+    registry_transport: &RegistryConfig,
+    installed: &InstalledServer,
+    profile_repo: Option<&dyn CredentialProfileRepository>,
+    base_state_dir: Option<&Path>,
+) -> anyhow::Result<ResolvedTransport> {
+    let profile = resolve_linked_profile(installed, profile_repo).await?;
+    Ok(build_transport_config_with_profile(
+        registry_transport,
+        installed,
+        profile.as_ref(),
+        base_state_dir,
+    ))
+}
+
+/// Build transport config from registry transport and installed server (without a credential profile).
 pub fn build_transport_config(
     registry_transport: &RegistryConfig,
     installed: &InstalledServer,
     base_state_dir: Option<&Path>,
 ) -> ResolvedTransport {
+    build_transport_config_with_profile(registry_transport, installed, None, base_state_dir)
+}
+
+/// Build transport config from registry transport, installed server, and optional linked credential profile.
+pub fn build_transport_config_with_profile(
+    registry_transport: &RegistryConfig,
+    installed: &InstalledServer,
+    profile: Option<&CredentialProfile>,
+    base_state_dir: Option<&Path>,
+) -> ResolvedTransport {
+    let matching_profile = profile.filter(|p| p.server_id == installed.server_id);
+    let combined_values = combine_profile_inputs(installed, profile);
+
     tracing::debug!(
-        "[TransportResolution] Building config for {}/{} with {} input values",
+        "[TransportResolution] Building config for {}/{} with {} effective input values (profile_linked={})",
         installed.space_id,
         installed.server_id,
-        installed.input_values.len()
+        combined_values.len(),
+        matching_profile.is_some()
     );
 
-    // Merge user-provided values with defaults from input definitions
-    let effective_values = merge_input_defaults(registry_transport, &installed.input_values);
+    // Merge user-provided + profile values with defaults from input definitions
+    let effective_values = merge_input_defaults(registry_transport, &combined_values);
 
     match registry_transport {
         RegistryConfig::Stdio {
@@ -75,7 +185,7 @@ pub fn build_transport_config(
                 resolved_env.insert(k.clone(), resolved_value);
             }
 
-            // 2. Add input values (user-provided + defaults) directly as env vars
+            // 2. Add input values (user-provided + profile + defaults) directly as env vars
             tracing::debug!(
                 "[TransportResolution] Adding {} input values as direct env vars",
                 effective_values.len()
@@ -97,7 +207,12 @@ pub fn build_transport_config(
                 command: resolved_command,
                 args: resolved_args,
                 env: resolved_env,
-                redact: secret_values(registry_transport, &effective_values, installed),
+                redact: secret_values(
+                    registry_transport,
+                    &effective_values,
+                    installed,
+                    matching_profile,
+                ),
             }
         }
         RegistryConfig::Http { url, headers, .. } => {
@@ -122,9 +237,10 @@ pub fn build_transport_config(
 
 /// Values a stdio server's log lines are scrubbed of, longest first:
 /// - inputs marked secret (from 4 bytes);
-/// - env overrides whose name looks like a secret (`*KEY*`, `*TOKEN*`,
-///   `*SECRET*`, `*PASS*`, `*AUTH*`, `*CRED*`, `*COOKIE*`, `*SESSION*`,
-///   `*PAT*`);
+/// - values from a linked credential profile (all arbitrary keys, plus secret-named keys);
+/// - undeclared `input_values` and `env_overrides` whose name looks like a secret
+///   (`*KEY*`, `*TOKEN*`, `*SECRET*`, `*PASS*`, `*AUTH*`, `*CRED*`, `*COOKIE*`,
+///   `*SESSION*`, `*PAT*`);
 /// - in appended args, the value of such a flag: `--api-key=VALUE`, or the
 ///   argument after `--token`.
 ///
@@ -135,6 +251,7 @@ fn secret_values(
     registry_transport: &RegistryConfig,
     effective_values: &HashMap<String, String>,
     installed: &InstalledServer,
+    profile: Option<&CredentialProfile>,
 ) -> Vec<String> {
     const MIN_LEN: usize = 8;
     const MIN_SECRET_INPUT_LEN: usize = 4;
@@ -167,17 +284,44 @@ fn secret_values(
         }
     }
 
-    let mut values = Vec::new();
-    for input in registry_transport
+    let declared_inputs: HashMap<&str, bool> = registry_transport
         .metadata()
         .inputs
         .iter()
-        .filter(|input| input.secret)
-    {
-        if let Some(value) = effective_values.get(&input.id) {
-            add(&mut values, value, MIN_SECRET_INPUT_LEN);
+        .map(|input| (input.id.as_str(), input.secret))
+        .collect();
+
+    let mut values = Vec::new();
+    for (&input_id, &is_secret) in &declared_inputs {
+        if is_secret {
+            if let Some(value) = effective_values.get(input_id) {
+                add(&mut values, value, MIN_SECRET_INPUT_LEN);
+            }
         }
     }
+
+    // Scrub values sourced from a linked CredentialProfile:
+    // - explicitly non-secret declared inputs are left unredacted unless their name looks secret
+    // - declared-secret or secret-looking keys use MIN_SECRET_INPUT_LEN
+    // - arbitrary custom profile keys use MIN_LEN so they never leak to stderr logs
+    if let Some(profile) = profile {
+        for (name, value) in &profile.values {
+            match declared_inputs.get(name.as_str()) {
+                Some(&false) if !looks_secret(name) => {}
+                Some(&true) => add(&mut values, value, MIN_SECRET_INPUT_LEN),
+                _ if looks_secret(name) => add(&mut values, value, MIN_SECRET_INPUT_LEN),
+                _ => add(&mut values, value, MIN_LEN),
+            }
+        }
+    }
+
+    // Also scrub undeclared per-install input_values whose names look like secrets.
+    for (name, value) in &installed.input_values {
+        if !declared_inputs.contains_key(name.as_str()) && looks_secret(name) {
+            add(&mut values, value, MIN_LEN);
+        }
+    }
+
     for (name, value) in &installed.env_overrides {
         if looks_secret(name) {
             add(&mut values, value, MIN_LEN);
@@ -570,5 +714,119 @@ mod tests {
 
         assert_eq!(merged.get("A"), Some(&"user_a".to_string()));
         assert_eq!(merged.get("B"), Some(&"default_b".to_string()));
+    }
+
+    #[test]
+    fn test_profile_values_override_local_inputs_and_scrub_arbitrary_profile_secrets() {
+        let mut api_key = make_input("API_KEY", None);
+        api_key.secret = true;
+        let region = make_input("REGION", Some("us-east-1"));
+        let transport = RegistryConfig::Stdio {
+            command: "node".to_string(),
+            args: vec![],
+            env: HashMap::from([("API_KEY".to_string(), "${input:API_KEY}".to_string())]),
+            metadata: TransportMetadata {
+                inputs: vec![api_key, region],
+            },
+        };
+
+        let installed = make_installed(HashMap::from([
+            ("API_KEY".to_string(), "stale-local-secret".to_string()),
+            ("REGION".to_string(), "eu-west-1".to_string()),
+        ]));
+        let profile = CredentialProfile::new(
+            "Work",
+            "test-server",
+            HashMap::from([
+                ("API_KEY".to_string(), "rotated-profile-secret".to_string()),
+                (
+                    "CUSTOM_BLOB".to_string(),
+                    "arbitrary-profile-secret-123".to_string(),
+                ),
+            ]),
+        );
+
+        let ResolvedTransport::Stdio { env, redact, .. } =
+            build_transport_config_with_profile(&transport, &installed, Some(&profile), None)
+        else {
+            panic!("Expected Stdio transport");
+        };
+
+        assert_eq!(
+            env.get("API_KEY").map(String::as_str),
+            Some("rotated-profile-secret")
+        );
+        assert_eq!(
+            env.get("CUSTOM_BLOB").map(String::as_str),
+            Some("arbitrary-profile-secret-123")
+        );
+        assert_eq!(env.get("REGION").map(String::as_str), Some("eu-west-1"));
+        assert!(redact.contains(&"rotated-profile-secret".to_string()));
+        assert!(
+            redact.contains(&"arbitrary-profile-secret-123".to_string()),
+            "arbitrary credential profile value must be scrubbed from stderr: {redact:?}"
+        );
+        assert!(!redact.contains(&"eu-west-1".to_string()));
+    }
+
+    #[test]
+    fn test_mismatched_profile_server_id_is_ignored() {
+        let transport = RegistryConfig::Stdio {
+            command: "node".to_string(),
+            args: vec![],
+            env: HashMap::from([("API_KEY".to_string(), "${input:API_KEY}".to_string())]),
+            metadata: TransportMetadata {
+                inputs: vec![make_input("API_KEY", None)],
+            },
+        };
+        let installed = make_installed(HashMap::new());
+        let wrong_profile = CredentialProfile::new(
+            "Other Server",
+            "different-server",
+            HashMap::from([("API_KEY".to_string(), "wrong-server-secret".to_string())]),
+        );
+
+        let ResolvedTransport::Stdio { env, .. } =
+            build_transport_config_with_profile(&transport, &installed, Some(&wrong_profile), None)
+        else {
+            panic!("Expected Stdio transport");
+        };
+        assert_eq!(
+            env.get("API_KEY").map(String::as_str),
+            Some("${input:API_KEY}")
+        );
+        assert!(missing_required_inputs(
+            &transport,
+            &installed,
+            Some(&wrong_profile)
+        ));
+    }
+
+    #[test]
+    fn test_missing_required_inputs_accounts_for_profile_and_defaults() {
+        let transport = RegistryConfig::Stdio {
+            command: "node".to_string(),
+            args: vec![],
+            env: HashMap::new(),
+            metadata: TransportMetadata {
+                inputs: vec![
+                    make_input("API_KEY", None),
+                    make_input("REGION", Some("us-east-1")),
+                ],
+            },
+        };
+        let installed = make_installed(HashMap::new());
+        assert!(missing_required_inputs(&transport, &installed, None));
+
+        let profile = CredentialProfile::new(
+            "Work",
+            "test-server",
+            HashMap::from([("API_KEY".to_string(), "sk-valid".to_string())]),
+        );
+        assert!(!missing_required_inputs(
+            &transport,
+            &installed,
+            Some(&profile)
+        ));
     }
 }

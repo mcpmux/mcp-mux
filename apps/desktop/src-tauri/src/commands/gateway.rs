@@ -1639,12 +1639,15 @@ pub async fn connect_server(
         .ok_or("Pool service not initialized")?;
     drop(state); // Release lock before async work
 
-    // Build transport config from cached definition + input values
-    let transport = mcpmux_gateway::pool::transport::resolution::build_transport_config(
+    // Build transport config from cached definition + input values + linked credential profile
+    let transport = mcpmux_gateway::pool::transport::resolution::resolve_transport_config(
         &server_definition.transport,
         &installed,
+        Some(app_state.credential_profile_repository.as_ref()),
         Some(app_state.data_dir()),
-    );
+    )
+    .await
+    .map_err(|e| format!("Failed to resolve transport config: {}", e))?;
 
     // Connect using pool service (manual connect from API)
     let ctx = ConnectionContext::new(space_uuid, server_id.clone(), transport);
@@ -1872,11 +1875,19 @@ pub async fn connect_all_enabled_servers(
                 has_credentials,
             };
 
-            let transport = mcpmux_gateway::pool::transport::resolution::build_transport_config(
+            let transport = mcpmux_gateway::pool::transport::resolution::resolve_transport_config(
                 &server_definition.transport,
                 &installed,
+                Some(app_state.credential_profile_repository.as_ref()),
                 Some(app_state.data_dir()),
-            );
+            )
+            .await
+            .map_err(|e| {
+                format!(
+                    "Failed to resolve transport config for {}: {}",
+                    installed.server_id, e
+                )
+            })?;
 
             servers_to_connect.push((server_info, transport, server_definition, installed));
         }

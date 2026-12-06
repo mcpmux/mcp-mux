@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS credential_profiles (
     name             TEXT NOT NULL,
     server_id        TEXT NOT NULL,
     server_name      TEXT,
-    values_encrypted TEXT NOT NULL DEFAULT '{}',
+    input_keys_json  TEXT NOT NULL DEFAULT '[]',
+    values_encrypted TEXT NOT NULL,
     created_at       TEXT NOT NULL,
     updated_at       TEXT NOT NULL
 );

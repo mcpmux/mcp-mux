@@ -92,10 +92,47 @@ impl CredentialProfile {
             server_name: self.server_name.clone(),
             input_keys,
             usage_count,
+            usages: Vec::new(),
             created_at: self.created_at,
             updated_at: self.updated_at,
         }
     }
+
+    /// Convert into a summary with full Space usage details.
+    pub fn to_summary_with_usages(
+        &self,
+        usages: Vec<CredentialProfileUsage>,
+    ) -> CredentialProfileSummary {
+        let mut input_keys: Vec<String> = self.values.keys().cloned().collect();
+        input_keys.sort();
+        CredentialProfileSummary {
+            id: self.id,
+            name: self.name.clone(),
+            server_id: self.server_id.clone(),
+            server_name: self.server_name.clone(),
+            input_keys,
+            usage_count: usages.len(),
+            usages,
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// Identifies a Space / server installation linked to a credential profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialProfileUsage {
+    /// Space UUID string where the server is installed
+    pub space_id: String,
+
+    /// Human-readable Space name
+    pub space_name: String,
+
+    /// Installed MCP server definition ID
+    pub server_id: String,
+
+    /// Whether the server installation is currently enabled
+    pub enabled: bool,
 }
 
 /// Non-sensitive summary for listing credential profiles without exposing secrets.
@@ -118,6 +155,10 @@ pub struct CredentialProfileSummary {
 
     /// Number of installed servers currently referencing this profile
     pub usage_count: usize,
+
+    /// Spaces and server installations currently referencing this profile
+    #[serde(default)]
+    pub usages: Vec<CredentialProfileUsage>,
 
     /// Creation timestamp
     pub created_at: DateTime<Utc>,

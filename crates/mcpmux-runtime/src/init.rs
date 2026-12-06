@@ -479,6 +479,7 @@ impl Runtime {
         let mut builder = DependenciesBuilder::new()
             .with_installed_server_repo(self.repositories.installed_server.clone())
             .with_credential_repo(self.repositories.credential.clone())
+            .with_credential_profile_repo(self.repositories.credential_profile.clone())
             .with_backend_oauth_repo(self.repositories.backend_oauth.clone())
             .with_feature_repo(self.repositories.server_feature_core.clone())
             .with_feature_set_repo(self.repositories.feature_set.clone())

@@ -14,8 +14,8 @@ use crate::domain::{
 };
 use crate::event_bus::EventSender;
 use crate::repository::{
-    CredentialRepository, InstalledServerRepository, OutboundOAuthRepository,
-    ServerFeatureRepository,
+    CredentialProfileRepository, CredentialRepository, InstalledServerRepository,
+    OutboundOAuthRepository, ServerFeatureRepository,
 };
 use crate::service::private_library::{
     read_private_file_capped, write_private_json_atomic, MAX_LIBRARY_BYTES,
@@ -26,6 +26,7 @@ pub struct ServerAppService {
     server_repo: Arc<dyn InstalledServerRepository>,
     feature_repo: Option<Arc<dyn ServerFeatureRepository>>,
     credential_repo: Option<Arc<dyn CredentialRepository>>,
+    credential_profile_repo: Option<Arc<dyn CredentialProfileRepository>>,
     outbound_oauth_repo: Option<Arc<dyn OutboundOAuthRepository>>,
     event_sender: EventSender,
 }
@@ -41,9 +42,20 @@ impl ServerAppService {
             server_repo,
             feature_repo,
             credential_repo,
+            credential_profile_repo: None,
             outbound_oauth_repo: None,
             event_sender,
         }
+    }
+
+    /// Wire the central credential profile repository to validate profile links
+    /// and prevent duplicating profile-managed secrets into `installed_servers`.
+    pub fn with_credential_profile_repo(
+        mut self,
+        repo: Arc<dyn CredentialProfileRepository>,
+    ) -> Self {
+        self.credential_profile_repo = Some(repo);
+        self
     }
 
     /// Also delete the server's OAuth client registration on uninstall. It may
@@ -264,7 +276,36 @@ impl ServerAppService {
             .await?
             .ok_or_else(|| anyhow!("Server not installed"))?;
 
-        server.input_values = input_values;
+        let effective_profile_id = match credential_profile_id {
+            Some(profile_ref) => profile_ref,
+            None => server.credential_profile_id,
+        };
+
+        let mut cleaned_input_values = input_values;
+
+        // Validate profile link (exists + matches server_id) and ensure keys owned
+        // by the profile are not duplicated into `installed_servers.input_values`.
+        if let Some(pid) = effective_profile_id {
+            if let Some(ref profile_repo) = self.credential_profile_repo {
+                let summary = profile_repo
+                    .get_summary(&pid)
+                    .await?
+                    .ok_or_else(|| anyhow!("Credential profile not found: {pid}"))?;
+                if summary.server_id != server.server_id {
+                    return Err(anyhow!(
+                        "Credential profile '{}' belongs to server '{}' and cannot be linked to '{}'",
+                        summary.name,
+                        summary.server_id,
+                        server.server_id
+                    ));
+                }
+                for key in &summary.input_keys {
+                    cleaned_input_values.remove(key);
+                }
+            }
+        }
+
+        server.input_values = cleaned_input_values;
         if let Some(profile_ref) = credential_profile_id {
             server.credential_profile_id = profile_ref;
         }

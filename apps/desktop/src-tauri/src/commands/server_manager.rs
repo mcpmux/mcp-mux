@@ -7,7 +7,7 @@
 //! - Connect/Reconnect button based on connection history
 
 use crate::AppState;
-use mcpmux_gateway::pool::transport::resolution::build_transport_config; // Import from gateway
+use mcpmux_gateway::pool::transport::resolution::resolve_transport_config; // Import from gateway
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, ServerKey, ServerManager,
 };
@@ -130,12 +130,15 @@ pub async fn enable_server_v2(
     // Set status = Connecting
     manager.set_connecting(&key).await;
 
-    // Build transport config
-    let transport = build_transport_config(
+    // Build transport config (resolving any linked credential profile)
+    let transport = resolve_transport_config(
         &server_definition.transport,
         &installed,
+        Some(app_state.credential_profile_repository.as_ref()),
         Some(app_state.data_dir()),
-    );
+    )
+    .await
+    .map_err(|e| format!("Failed to resolve transport config: {}", e))?;
 
     // Attempt connection with auto_reconnect=true to avoid starting OAuth flow
     // If OAuth is needed, we just set AuthRequired and let user click Connect
@@ -325,11 +328,14 @@ pub async fn start_auth_v2(
     manager.set_connecting(&key).await;
 
     // Build transport config and attempt connection (manual connect from user clicking Connect button)
-    let transport = build_transport_config(
+    let transport = resolve_transport_config(
         &server_definition.transport,
         &installed,
+        Some(app_state.credential_profile_repository.as_ref()),
         Some(app_state.data_dir()),
-    );
+    )
+    .await
+    .map_err(|e| format!("Failed to resolve transport config: {}", e))?;
     let ctx = ConnectionContext::new(space_uuid, server_id.clone(), transport);
     let result = pool_service.connect_server(&ctx).await;
 

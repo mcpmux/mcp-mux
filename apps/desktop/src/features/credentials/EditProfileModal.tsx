@@ -1,13 +1,13 @@
 import { useState, useEffect, useRef } from 'react';
 import { Loader2, X, Edit3 } from 'lucide-react';
 import { Button, Card, CardHeader, CardTitle, CardContent } from '@mcpmux/ui';
-import { updateCredentialProfile, type CredentialProfile } from '@/lib/api/credentials';
+import { renameCredentialProfile, type CredentialProfileSummary } from '@/lib/api/credentials';
 
 interface EditProfileModalProps {
-  profile: CredentialProfile | null;
+  profile: CredentialProfileSummary | null;
   open: boolean;
   onClose: () => void;
-  onUpdated?: (profile: CredentialProfile) => void;
+  onUpdated?: (profile: CredentialProfileSummary) => void;
 }
 
 export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProfileModalProps) {
@@ -44,7 +44,7 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
     try {
       setIsSubmitting(true);
       setError(null);
-      const updated = await updateCredentialProfile(profile.id, name.trim(), profile.values);
+      const updated = await renameCredentialProfile(profile.id, name.trim());
       onUpdated?.(updated);
       onClose();
     } catch (err) {
@@ -59,11 +59,15 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
   return (
     <div
       className="fixed inset-0 z-[1000] flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
+      data-testid="rename-credential-profile-modal-overlay"
       onMouseDown={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}
     >
-      <Card className="animate-in fade-in zoom-in-95 w-full max-w-md border-[rgb(var(--border))] shadow-2xl duration-200">
+      <Card
+        className="animate-in fade-in zoom-in-95 w-full max-w-md border-[rgb(var(--border))] shadow-2xl duration-200"
+        data-testid="rename-credential-profile-modal"
+      >
         <CardHeader className="border-b border-[rgb(var(--border-subtle))] pb-4">
           <CardTitle className="flex items-center justify-between">
             <span className="flex items-center gap-2 text-lg">
@@ -71,6 +75,7 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
               Rename Profile
             </span>
             <button
+              type="button"
               onClick={onClose}
               className="rounded p-1 hover:bg-[rgb(var(--surface-hover))]"
               aria-label="Close"
@@ -81,7 +86,10 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
         </CardHeader>
         <CardContent className="space-y-4 pt-4">
           {error ? (
-            <div className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400">
+            <div
+              className="rounded-lg border border-red-500/20 bg-red-500/10 p-3 text-xs text-red-600 dark:text-red-400"
+              role="alert"
+            >
               {error}
             </div>
           ) : null}
@@ -95,7 +103,9 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
               type="text"
               value={name}
               onChange={(e) => setName(e.target.value)}
+              autoComplete="off"
               className="w-full rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface))] px-3 py-2 text-sm text-[rgb(var(--foreground))] focus:outline-none focus:ring-2 focus:ring-[rgb(var(--primary))]/40"
+              data-testid="rename-profile-name-input"
             />
           </div>
 
@@ -108,6 +118,7 @@ export function EditProfileModal({ profile, open, onClose, onUpdated }: EditProf
               size="sm"
               onClick={handleSave}
               disabled={isSubmitting || !name.trim() || name.trim() === profile.name}
+              data-testid="rename-profile-save-btn"
             >
               {isSubmitting ? (
                 <>

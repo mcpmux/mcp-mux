@@ -20,7 +20,7 @@ pub use app_settings_service::{keys, AppSettingsService};
 pub use cimd_fetcher::*;
 pub use client_install::{cursor_deep_link, vscode_deep_link};
 pub use config_export::*;
-pub use credential_profile::CredentialProfileService;
+pub use credential_profile::{CredentialProfileService, ProfileUpdateResult};
 pub use credential_reuse::*;
 pub use gateway_port_service::{
     allocate_dynamic_port, is_port_available, wait_for_port_available, GatewayPortService,

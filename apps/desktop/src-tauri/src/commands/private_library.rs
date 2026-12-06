@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use mcpmux_core::application::ServerAppService;
 use mcpmux_core::{InstalledServer, PrivateLibraryService, ServerDefinition, ServerSource};
-use mcpmux_gateway::pool::transport::resolution::build_transport_config;
+use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
 use mcpmux_gateway::{ConnectionContext, ConnectionResult, ServerKey};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, State};
@@ -74,8 +74,20 @@ async fn reconnect_if_running(
     pool_service.remove_instance(space_uuid, &installed.server_id);
     manager.set_connecting(&key).await;
 
-    let transport =
-        build_transport_config(&definition.transport, installed, Some(app_state.data_dir()));
+    let transport = match resolve_transport_config(
+        &definition.transport,
+        installed,
+        Some(app_state.credential_profile_repository.as_ref()),
+        Some(app_state.data_dir()),
+    )
+    .await
+    {
+        Ok(t) => t,
+        Err(e) => {
+            manager.set_error(&key, e.to_string()).await;
+            return;
+        }
+    };
     let ctx = ConnectionContext::auto(space_uuid, installed.server_id.clone(), transport);
 
     match pool_service.connect_server(&ctx).await {

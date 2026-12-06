@@ -29,7 +29,9 @@ use mcpmux_core::{
     PermissionAppService, ResolvedServer, ResolvedTransport, ServerAppService, ServerDefinition,
     TransportConfig, WorkspaceBinding,
 };
-use mcpmux_gateway::pool::transport::resolution::build_transport_config;
+use mcpmux_gateway::pool::transport::resolution::{
+    combine_profile_inputs, resolve_linked_profile, resolve_transport_config,
+};
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, FeatureService, GatewayState,
     PoolService, ServerKey, ServerManager,
@@ -111,6 +113,7 @@ impl ControlState {
             Some(self.runtime.repositories.credential.clone()),
             self.gateway_events.clone(),
         )
+        .with_credential_profile_repo(self.runtime.repositories.credential_profile.clone())
         .with_outbound_oauth_repo(self.runtime.repositories.backend_oauth.clone())
     }
 
@@ -1120,6 +1123,23 @@ async fn servers_inspect(
             }
             None => ("unknown", Vec::new()),
         };
+        let mut configured_inputs: Vec<String> = server.input_values.keys().cloned().collect();
+        if let Some(pid) = server.credential_profile_id {
+            if let Ok(Some(summary)) = state
+                .runtime
+                .repositories
+                .credential_profile
+                .get_summary(&pid)
+                .await
+            {
+                for key in summary.input_keys {
+                    if !configured_inputs.contains(&key) {
+                        configured_inputs.push(key);
+                    }
+                }
+            }
+        }
+        configured_inputs.sort();
         // Never echo input/env/header *values* — they may hold secrets.
         out.push(json!({
             "id": server.id,
@@ -1128,9 +1148,10 @@ async fn servers_inspect(
             "name": server.display_name(),
             "enabled": server.enabled,
             "oauth_connected": server.oauth_connected,
+            "credential_profile_id": server.credential_profile_id,
             "transport": transport,
             "declared_inputs": inputs,
-            "configured_inputs": server.input_values.keys().collect::<Vec<_>>(),
+            "configured_inputs": configured_inputs,
             "env_overrides": server.env_overrides.keys().collect::<Vec<_>>(),
             "extra_headers": server.extra_headers.keys().collect::<Vec<_>>(),
             // Appended arguments can carry secrets (`--api-key=…`) too.
@@ -1315,11 +1336,21 @@ async fn library_save(
                         .pool_service
                         .remove_instance(space_uuid, &installed.server_id);
                     state.server_manager.set_connecting(&key).await;
-                    let transport = build_transport_config(
+                    let transport = match resolve_transport_config(
                         &saved.transport,
                         installed,
+                        Some(state.runtime.repositories.credential_profile.as_ref()),
                         Some(state.runtime.data_dir.as_path()),
-                    );
+                    )
+                    .await
+                    {
+                        Ok(t) => t,
+                        Err(e) => {
+                            state.server_manager.set_error(&key, e.to_string()).await;
+                            mark_unavailable(state, space_uuid, &installed.server_id).await;
+                            continue;
+                        }
+                    };
                     let ctx =
                         ConnectionContext::auto(space_uuid, installed.server_id.clone(), transport);
                     match state.pool_service.connect_server(&ctx).await {
@@ -1719,7 +1750,7 @@ async fn servers_create(
         inputs.extend(combined_inputs);
         match state
             .server_app_service()
-            .update_config(space, &normalized_id, inputs, None, None, None)
+            .update_config(space, &normalized_id, inputs, None, None, None, None)
             .await
         {
             Ok(updated) => installed = updated,
@@ -1790,6 +1821,28 @@ async fn servers_configure(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
+    // Guard against silent drift when a server is linked to a CredentialProfile:
+    // reject overriding keys that are owned by the linked profile.
+    if let (Some(pid), Some(input_changes)) = (installed.credential_profile_id, p.inputs.as_ref()) {
+        if let Ok(Some(summary)) = state
+            .runtime
+            .repositories
+            .credential_profile
+            .get_summary(&pid)
+            .await
+        {
+            if let Some(conflict_key) = input_changes
+                .keys()
+                .find(|k| summary.input_keys.contains(k))
+            {
+                return Err(ApiError::conflict(format!(
+                    "input '{}' is managed by credential profile '{}'; update the profile or unlink it before editing this input directly",
+                    conflict_key, summary.name
+                )));
+            }
+        }
+    }
+
     // `update_config` replaces whole maps, so merge the caller's changes
     // into the stored values first: a partial file must not erase keys
     // (e.g. a stored API key) it does not mention.
@@ -1855,11 +1908,14 @@ async fn enable_and_connect_server(
     let key = ServerKey::new(space, installed.server_id.clone());
     state.server_manager.set_connecting(&key).await;
 
-    let transport = build_transport_config(
+    let transport = resolve_transport_config(
         &definition.transport,
         installed,
+        Some(state.runtime.repositories.credential_profile.as_ref()),
         Some(state.runtime.data_dir.as_path()),
-    );
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     let ctx = ConnectionContext::auto(space, installed.server_id.clone(), transport);
     match state.pool_service.connect_server(&ctx).await {
         ConnectionResult::Connected { features, .. } => {
@@ -1974,11 +2030,14 @@ async fn servers_authenticate(
 
     let key = ServerKey::new(space, p.server_id.clone());
     state.server_manager.set_connecting(&key).await;
-    let transport = build_transport_config(
+    let transport = resolve_transport_config(
         &definition.transport,
         &installed,
+        Some(state.runtime.repositories.credential_profile.as_ref()),
         Some(state.runtime.data_dir.as_path()),
-    );
+    )
+    .await
+    .map_err(|e| ApiError::internal(e.to_string()))?;
     // auto_reconnect = false so the pool actually starts the OAuth flow.
     let ctx = ConnectionContext::new(space, p.server_id.clone(), transport);
 
@@ -2370,15 +2429,16 @@ const REDACTED: &str = "<redacted>";
 /// [`REDACTED`], so the export holds no stored secret.
 fn resolved_server(
     installed: &mcpmux_core::InstalledServer,
+    profile: Option<&mcpmux_core::CredentialProfile>,
     include_secrets: bool,
 ) -> Option<ResolvedServer> {
     let definition = installed.get_definition()?;
-    let no_values = HashMap::new();
-    let values = if include_secrets {
-        &installed.input_values
+    let merged_values = if include_secrets {
+        combine_profile_inputs(installed, profile)
     } else {
-        &no_values
+        HashMap::new()
     };
+    let values = &merged_values;
     let definition_value = |key: &str, value: &str| {
         if include_secrets {
             resolve_placeholders(value, values)
@@ -2457,9 +2517,20 @@ async fn config_export(
             p.server_id
         )));
     }
-    let resolved = resolved_server(&installed, p.include_secrets).ok_or_else(|| {
-        ApiError::invalid(format!("server {} has no cached definition", p.server_id))
-    })?;
+    let profile = if p.include_secrets {
+        resolve_linked_profile(
+            &installed,
+            Some(state.runtime.repositories.credential_profile.as_ref()),
+        )
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    } else {
+        None
+    };
+    let resolved =
+        resolved_server(&installed, profile.as_ref(), p.include_secrets).ok_or_else(|| {
+            ApiError::invalid(format!("server {} has no cached definition", p.server_id))
+        })?;
     let content = ConfigExporter::new()
         .export_json(format, std::slice::from_ref(&resolved))
         .map_err(|e| ApiError::internal(e.to_string()))?;

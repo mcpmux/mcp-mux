@@ -40,8 +40,13 @@ import { discoverServers, listInstalledServers } from '@/lib/api/registry';
 import {
   findPriorCredential,
   fillEmptyCredentialValues,
+  filterNonEmptyProfileValues,
   getPriorCredentialValues,
   type PriorCredentialSummary,
+  listCredentialProfiles,
+  getCredentialProfilesForServer,
+  createCredentialProfile,
+  type CredentialProfileSummary,
 } from '@/lib/api/credentials';
 import type { ConnectionStatus, ServerStatusResponse } from '@/lib/api/serverManager';
 import { getServerStatuses as fetchServerStatuses } from '@/lib/api/serverManager';
@@ -58,20 +63,39 @@ import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
 import { SourceBadge } from '@/components/SourceBadge';
 
 // Helper to merge definitions with states (same as registryStore)
+function isInputSatisfied(
+  input: InputDefinition,
+  inputValues: Record<string, string>,
+  profileKeys?: ReadonlySet<string>
+): boolean {
+  if (inputValues[input.id]?.trim()) return true;
+  if (input.default !== undefined && input.default !== null && String(input.default).length > 0) {
+    return true;
+  }
+  if (profileKeys?.has(input.id)) return true;
+  return false;
+}
+
 function mergeDefinitionsWithStates(
   definitions: ServerDefinition[],
-  states: InstalledServerState[]
+  states: InstalledServerState[],
+  profileKeysById?: ReadonlyMap<string, ReadonlySet<string>>
 ): ServerViewModel[] {
   const stateMap = new Map(states.map((s) => [s.server_id, s]));
 
   return definitions.map((def) => {
     const state = stateMap.get(def.id);
 
-    // Check if any required inputs are missing
+    // Check if any required inputs are missing (accounting for per-Space inputs,
+    // defaults, and keys provided by a linked central Credential Profile)
     const inputs = def.transport.metadata?.inputs ?? [];
     const inputValues = state?.input_values ?? {};
+    const profileKeys = state?.credential_profile_id
+      ? profileKeysById?.get(state.credential_profile_id)
+      : undefined;
     const missing_required_inputs = inputs.some(
-      (input: InputDefinition) => input.required && !inputValues[input.id]
+      (input: InputDefinition) =>
+        input.required && !isInputSatisfied(input, inputValues, profileKeys)
     );
 
     // Runtime status is in-memory only and comes from ServerManager.
@@ -85,6 +109,7 @@ function mergeDefinitionsWithStates(
       enabled: state?.enabled ?? false,
       oauth_connected: state?.oauth_connected ?? false,
       input_values: inputValues,
+      credential_profile_id: state?.credential_profile_id,
       connection_status, // Initial status, will be overridden by runtime events
       missing_required_inputs,
       last_error: null, // Runtime-only, will be set by ServerManager events
@@ -99,14 +124,22 @@ function mergeDefinitionsWithStates(
 
 // Helper to create ServerViewModel from installed state when registry is unavailable
 // Uses cached_definition if available (proper offline support), otherwise falls back to minimal data
-function createOfflineServerViewModel(state: InstalledServerState): ServerViewModel {
+function createOfflineServerViewModel(
+  state: InstalledServerState,
+  profileKeysById?: ReadonlyMap<string, ReadonlySet<string>>
+): ServerViewModel {
   // Try to use cached definition first (proper offline support)
   if (state.cached_definition) {
     try {
       const definition: ServerDefinition = JSON.parse(state.cached_definition);
       const inputValues = state.input_values;
+      const profileKeys = state.credential_profile_id
+        ? profileKeysById?.get(state.credential_profile_id)
+        : undefined;
       const requiredInputs = definition.transport.metadata?.inputs?.filter((i) => i.required) || [];
-      const missing_required_inputs = requiredInputs.some((input) => !inputValues[input.id]);
+      const missing_required_inputs = requiredInputs.some(
+        (input) => !isInputSatisfied(input, inputValues, profileKeys)
+      );
       const connection_status = 'disconnected';
 
       return {
@@ -115,6 +148,7 @@ function createOfflineServerViewModel(state: InstalledServerState): ServerViewMo
         enabled: state.enabled,
         oauth_connected: state.oauth_connected,
         input_values: inputValues,
+        credential_profile_id: state.credential_profile_id,
         connection_status,
         missing_required_inputs,
         last_error: null,
@@ -151,6 +185,7 @@ function createOfflineServerViewModel(state: InstalledServerState): ServerViewMo
     enabled: state.enabled,
     oauth_connected: state.oauth_connected,
     input_values: state.input_values,
+    credential_profile_id: state.credential_profile_id,
     connection_status: 'disconnected',
     missing_required_inputs: false,
     last_error: null,
@@ -174,6 +209,8 @@ interface ConfigModalState {
   argsAppend: string[];
   /** Extra HTTP headers (http only) */
   extraHeaders: Record<string, string>;
+  /** Linked central credential profile ID, if any */
+  credentialProfileId?: string | null;
 }
 
 export function ServersPage() {
@@ -196,8 +233,23 @@ export function ServersPage() {
     envOverrides: {},
     argsAppend: [],
     extraHeaders: {},
+    credentialProfileId: null,
   });
   const [priorCredential, setPriorCredential] = useState<PriorCredentialSummary | null>(null);
+
+  // Central credential profiles for the currently configured server
+  const [availableProfiles, setAvailableProfiles] = useState<CredentialProfileSummary[]>([]);
+  const [saveAsNewProfile, setSaveAsNewProfile] = useState(false);
+  const [newProfileName, setNewProfileName] = useState('');
+
+  const selectedConfigProfile = useMemo(
+    () => availableProfiles.find((p) => p.id === configModal.credentialProfileId) ?? null,
+    [availableProfiles, configModal.credentialProfileId]
+  );
+  const profileManagedKeys = useMemo(
+    () => new Set(selectedConfigProfile?.input_keys ?? []),
+    [selectedConfigProfile]
+  );
 
   // Features state
   const [serverFeatures, setServerFeatures] = useState<Record<string, ServerFeature[]>>({});
@@ -303,6 +355,30 @@ export function ServersPage() {
     loadData();
   }, [viewSpace?.id]);
 
+  // Load credential profiles when modal opens for a server
+  useEffect(() => {
+    if (!configModal.open || !configModal.server?.id) {
+      setAvailableProfiles([]);
+      setSaveAsNewProfile(false);
+      setNewProfileName('');
+      return;
+    }
+
+    let active = true;
+    getCredentialProfilesForServer(configModal.server.id)
+      .then((profiles) => {
+        if (active) setAvailableProfiles(profiles);
+      })
+      .catch((err) => {
+        console.error('Failed to load credential profiles for server:', err);
+        if (active) setAvailableProfiles([]);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [configModal.open, configModal.server?.id]);
+
   // Subscribe to gateway events for reactive updates (no polling!)
   useGatewayEvents((payload: GatewayChangedPayload) => {
     if (payload.action === 'started') {
@@ -344,7 +420,7 @@ export function ServersPage() {
       setIsLoading(true);
 
       // Use allSettled so we can show installed servers even if registry is offline
-      const [installedResult, gatewayResult, definitionsResult, statusesResult] =
+      const [installedResult, gatewayResult, definitionsResult, statusesResult, profilesResult] =
         await Promise.allSettled([
           listInstalledServers(viewSpace?.id),
           getGatewayStatus(viewSpace?.id),
@@ -352,6 +428,7 @@ export function ServersPage() {
           viewSpace?.id
             ? fetchServerStatuses(viewSpace.id)
             : Promise.resolve({} as Record<string, ServerStatusResponse>),
+          listCredentialProfiles(),
         ]);
 
       // Extract values, using fallbacks for failures
@@ -361,6 +438,11 @@ export function ServersPage() {
       const definitions = definitionsResult.status === 'fulfilled' ? definitionsResult.value : [];
       const runtimeStatuses: Record<string, ServerStatusResponse> =
         statusesResult.status === 'fulfilled' ? statusesResult.value : {};
+      const allProfiles: CredentialProfileSummary[] =
+        profilesResult.status === 'fulfilled' ? profilesResult.value : [];
+      const profileKeysById = new Map<string, ReadonlySet<string>>(
+        allProfiles.map((p) => [p.id, new Set(p.input_keys)])
+      );
 
       // Log if registry is offline but we have installed servers
       if (definitionsResult.status === 'rejected' && installed.length > 0) {
@@ -380,7 +462,11 @@ export function ServersPage() {
         const spaceLocalInstalled = installed.filter((s) => s.source?.type === 'user_config');
         const catalogBackedInstalled = installed.filter((s) => s.source?.type !== 'user_config');
 
-        const allMerged = mergeDefinitionsWithStates(definitions, catalogBackedInstalled);
+        const allMerged = mergeDefinitionsWithStates(
+          definitions,
+          catalogBackedInstalled,
+          profileKeysById
+        );
         mergedServers = allMerged.filter((s) => s.is_installed);
 
         // Handle catalog-backed installed servers not present in definitions
@@ -392,13 +478,15 @@ export function ServersPage() {
         ];
         if (unmatchedInstalled.length > 0) {
           const offlineViewModels = unmatchedInstalled.map((state) =>
-            createOfflineServerViewModel(state)
+            createOfflineServerViewModel(state, profileKeysById)
           );
           mergedServers = [...mergedServers, ...offlineViewModels];
         }
       } else {
         // Offline case: create minimal view models from installed states only
-        mergedServers = installed.map((state) => createOfflineServerViewModel(state));
+        mergedServers = installed.map((state) =>
+          createOfflineServerViewModel(state, profileKeysById)
+        );
       }
 
       // Apply runtime statuses from ServerManager to fix initial connection_status
@@ -606,6 +694,7 @@ export function ServersPage() {
         envOverrides: { ...(server.env_overrides ?? {}) },
         argsAppend: [...(server.args_append ?? [])],
         extraHeaders: { ...(server.extra_headers ?? {}) },
+        credentialProfileId: server.credential_profile_id ?? null,
       });
       return;
     }
@@ -677,6 +766,7 @@ export function ServersPage() {
       envOverrides: { ...(server.env_overrides ?? {}) },
       argsAppend: [...(server.args_append ?? [])],
       extraHeaders: { ...(server.extra_headers ?? {}) },
+      credentialProfileId: server.credential_profile_id ?? null,
     });
   };
 
@@ -691,17 +781,60 @@ export function ServersPage() {
     try {
       const { saveServerInputs } = await import('@/lib/api/registry');
 
-      // Save input values with env overrides, args, and headers.
+      let profileIdToSave = configModal.credentialProfileId ?? null;
+      let inputValuesToSave = { ...configModal.inputValues };
+
+      // If user chose to save current manual inputs as a reusable credential profile,
+      // only store non-empty values so blank optional fields never overwrite other servers.
+      if (!profileIdToSave && saveAsNewProfile && newProfileName.trim()) {
+        const nonEmptyValues = filterNonEmptyProfileValues(configModal.inputValues);
+        if (Object.keys(nonEmptyValues).length === 0) {
+          showToast('Enter at least one non-empty value before saving a profile', 'error');
+          setActionLoading(null);
+          return;
+        }
+        try {
+          const newProfile = await createCredentialProfile(
+            newProfileName.trim(),
+            serverId,
+            server.name,
+            nonEmptyValues
+          );
+          profileIdToSave = newProfile.id;
+          // Secrets now live in the central profile — do not duplicate them into per-install inputs.
+          for (const key of newProfile.input_keys) {
+            delete inputValuesToSave[key];
+          }
+        } catch (profileErr) {
+          console.error('Failed to save reusable credential profile:', profileErr);
+          showToast(`Failed to save credential profile (${profileErr})`, 'error');
+          setActionLoading(null);
+          return;
+        }
+      } else if (profileIdToSave) {
+        const linked = availableProfiles.find((p) => p.id === profileIdToSave);
+        if (linked) {
+          for (const key of linked.input_keys) {
+            delete inputValuesToSave[key];
+          }
+        }
+      }
+
+      // Strip empty strings from per-Space inputs so blank optional fields stay unset.
+      inputValuesToSave = filterNonEmptyProfileValues(inputValuesToSave);
+
+      // Save input values with env overrides, args, headers, and credential_profile_id.
       // Always send the values (even if empty) so that clearing them works.
       // Backend treats None as "keep existing", so we must send Some({}/[])
       // to actually clear fields the user removed.
       await saveServerInputs(
         serverId,
-        configModal.inputValues,
+        inputValuesToSave,
         viewSpace?.id ?? '',
         configModal.envOverrides,
         configModal.argsAppend,
-        configModal.extraHeaders
+        configModal.extraHeaders,
+        profileIdToSave
       );
 
       setConfigModal({
@@ -711,8 +844,11 @@ export function ServersPage() {
         envOverrides: {},
         argsAppend: [],
         extraHeaders: {},
+        credentialProfileId: null,
       });
       setPriorCredential(null);
+      setSaveAsNewProfile(false);
+      setNewProfileName('');
 
       // Only enable if requested (from Enable flow)
       if (shouldEnable && !server.enabled) {
@@ -759,8 +895,11 @@ export function ServersPage() {
       envOverrides: {},
       argsAppend: [],
       extraHeaders: {},
+      credentialProfileId: null,
     });
     setPriorCredential(null);
+    setSaveAsNewProfile(false);
+    setNewProfileName('');
   };
 
   // Check for reusable credentials from other spaces when config modal opens (Issue #227)
@@ -1638,7 +1777,7 @@ export function ServersPage() {
               {/* Prior Credential Reuse Nudge (Issue #227) */}
               {priorCredential &&
                 priorCredential.available_keys.some(
-                  (key) => !configModal.inputValues[key]?.trim()
+                  (key) => !profileManagedKeys.has(key) && !configModal.inputValues[key]?.trim()
                 ) && (
                 <div
                   className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
@@ -1671,6 +1810,46 @@ export function ServersPage() {
                   </div>
                 </div>
               )}
+
+              {/* Central Credential Profile Selection */}
+              {availableProfiles.length > 0 && (
+                <div className="rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface-hover))] p-3">
+                  <div className="mb-1.5 flex items-center gap-2">
+                    <Key className="h-4 w-4 text-[rgb(var(--primary))]" />
+                    <label className="text-xs font-semibold uppercase tracking-wider text-[rgb(var(--foreground))]">
+                      Credential Profile
+                    </label>
+                  </div>
+                  <p className="mb-2 text-xs text-[rgb(var(--muted))]">
+                    Link a profile from your Central Credential Store to resolve secrets at runtime
+                    without copying them into this Space.
+                  </p>
+                  <select
+                    value={configModal.credentialProfileId || ''}
+                    onChange={(e) => {
+                      const selectedId = e.target.value || null;
+                      setConfigModal((prev) => ({
+                        ...prev,
+                        credentialProfileId: selectedId,
+                      }));
+                      if (selectedId) {
+                        setSaveAsNewProfile(false);
+                        setNewProfileName('');
+                      }
+                    }}
+                    className="input w-full text-sm"
+                    data-testid="config-credential-profile-select"
+                  >
+                    <option value="">Manual / Unlinked</option>
+                    {availableProfiles.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name} ({p.input_keys.length} {p.input_keys.length === 1 ? 'key' : 'keys'}
+                        )
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               {(configModal.server.transport.metadata?.inputs ?? []).map(
                 (input: InputDefinition) => {
                   const obtainUrl = input.obtain_url || input.obtain?.url;
@@ -1678,15 +1857,32 @@ export function ServersPage() {
                     input.obtain_instructions || input.obtain?.instructions;
                   const inputType = input.type || 'text';
                   const currentValue = configModal.inputValues[input.id] ?? '';
+                  const isManagedByProfile = profileManagedKeys.has(input.id);
 
                   const handleChange = (value: string) => {
-                    setConfigModal({
-                      ...configModal,
-                      inputValues: { ...configModal.inputValues, [input.id]: value },
-                    });
+                    setConfigModal((prev) => ({
+                      ...prev,
+                      inputValues: { ...prev.inputValues, [input.id]: value },
+                    }));
                   };
 
                   const renderInput = () => {
+                    if (isManagedByProfile && selectedConfigProfile) {
+                      return (
+                        <div
+                          className="flex items-center justify-between gap-2 rounded-lg border border-emerald-500/30 bg-emerald-500/5 px-3 py-2 text-xs text-[rgb(var(--foreground))]"
+                          data-testid={`config-input-managed-${input.id}`}
+                        >
+                          <span className="truncate">
+                            Provided by profile{' '}
+                            <strong>&ldquo;{selectedConfigProfile.name}&rdquo;</strong>
+                          </span>
+                          <span className="shrink-0 font-mono text-[11px] text-[rgb(var(--muted))]">
+                            ••••••••
+                          </span>
+                        </div>
+                      );
+                    }
                     switch (inputType) {
                       case 'boolean':
                         return (
@@ -1796,6 +1992,8 @@ export function ServersPage() {
                             placeholder={
                               input.placeholder || `Enter ${input.label.toLowerCase()}...`
                             }
+                            autoComplete={input.secret ? 'off' : undefined}
+                            spellCheck={input.secret ? false : undefined}
                             className="input w-full"
                             data-testid={`config-input-${input.id}`}
                           />
@@ -1826,6 +2024,39 @@ export function ServersPage() {
                     </div>
                   );
                 }
+              )}
+
+              {/* Option to save current manual inputs as a reusable Credential Profile */}
+              {!configModal.credentialProfileId &&
+                (configModal.server.transport.metadata?.inputs ?? []).length > 0 && (
+                <div className="rounded-lg border border-dashed border-[rgb(var(--border))] p-3">
+                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[rgb(var(--foreground))]">
+                    <input
+                      type="checkbox"
+                      checked={saveAsNewProfile}
+                      onChange={(e) => setSaveAsNewProfile(e.target.checked)}
+                      className="h-4 w-4 rounded border-[rgb(var(--border))] text-[rgb(var(--primary))] focus:ring-[rgb(var(--primary))]"
+                      data-testid="config-save-as-profile-check"
+                    />
+                    <span>Save credentials as reusable profile across Spaces</span>
+                  </label>
+                  {saveAsNewProfile && (
+                    <div className="mt-2 pl-6">
+                      <input
+                        type="text"
+                        value={newProfileName}
+                        onChange={(e) => setNewProfileName(e.target.value)}
+                        placeholder="Profile name (e.g., Work Account, Personal)"
+                        className="input w-full text-sm"
+                        data-testid="config-new-profile-name"
+                      />
+                      <p className="mt-1 text-[11px] text-[rgb(var(--muted))]">
+                        Secrets are encrypted with AES-256-GCM and available when configuring this
+                        server in any Space.
+                      </p>
+                    </div>
+                  )}
+                </div>
               )}
 
               {/* Additional Arguments (stdio only) */}
@@ -2009,9 +2240,14 @@ export function ServersPage() {
               </button>
               <button
                 onClick={handleSaveConfig}
-                disabled={(configModal.server.transport.metadata?.inputs ?? []).some(
-                  (i: InputDefinition) => i.required && !configModal.inputValues[i.id]
-                )}
+                disabled={
+                  (configModal.server.transport.metadata?.inputs ?? []).some(
+                    (i: InputDefinition) =>
+                      i.required &&
+                      !isInputSatisfied(i, configModal.inputValues, profileManagedKeys)
+                  ) ||
+                  (!configModal.credentialProfileId && saveAsNewProfile && !newProfileName.trim())
+                }
                 className="rounded-lg bg-[rgb(var(--primary))] px-4 py-2 text-sm text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))] disabled:opacity-50"
                 data-testid="config-save-btn"
               >

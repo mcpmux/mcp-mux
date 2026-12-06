@@ -32,7 +32,7 @@ export async function isRegistryOffline(): Promise<boolean> {
   return invoke<boolean>('is_registry_offline');
 }
 
-/** Force refresh server discovery from all sources (ignores cache) 
+/** Force refresh server discovery from all sources (ignores cache)
  * Returns number of newly auto-installed user-configured servers */
 export async function refreshRegistry(): Promise<number> {
   return invoke<number>('refresh_registry');
@@ -95,14 +95,33 @@ export async function setServerOAuthConnected(
   return invoke<void>('set_server_oauth_connected', { id, connected, spaceId });
 }
 
-/** Save input values for a server */
+/**
+ * Save input values for a server.
+ *
+ * `credentialProfileId` semantics:
+ * - `undefined` (omitted): preserve the server's existing credential profile link
+ * - `null`: explicitly unlink the server from any credential profile
+ * - `string`: link the server to the given credential profile ID
+ */
 export async function saveServerInputs(
   id: string,
   inputValues: Record<string, string>,
   spaceId: string,
   envOverrides?: Record<string, string>,
   argsAppend?: string[],
-  extraHeaders?: Record<string, string>
+  extraHeaders?: Record<string, string>,
+  credentialProfileId?: string | null
 ): Promise<void> {
-  return invoke<void>('save_server_inputs', { id, inputValues, spaceId, envOverrides, argsAppend, extraHeaders });
+  const payload: Record<string, unknown> = {
+    id,
+    inputValues,
+    spaceId,
+    envOverrides,
+    argsAppend,
+    extraHeaders,
+  };
+  if (credentialProfileId !== undefined) {
+    payload.credentialProfileId = credentialProfileId ?? '';
+  }
+  return invoke<void>('save_server_inputs', payload);
 }

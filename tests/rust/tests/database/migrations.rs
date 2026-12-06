@@ -208,6 +208,14 @@ fn test_new_schema_objects_exist_after_migration() {
             "migration 025 must add outbound_oauth_clients.{column}"
         );
     }
+    assert!(
+        table_exists(&db, "credential_profiles"),
+        "migration 027 must create credential_profiles"
+    );
+    assert!(
+        column_exists(&db, "installed_servers", "credential_profile_id"),
+        "migration 027 must add installed_servers.credential_profile_id"
+    );
 }
 
 #[test]
@@ -224,6 +232,9 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         db.connection()
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 20;
+                 DROP INDEX IF EXISTS idx_installed_servers_credential_profile;
+                 ALTER TABLE installed_servers DROP COLUMN credential_profile_id;
+                 DROP TABLE IF EXISTS credential_profiles;
                  DROP TABLE IF EXISTS inbound_client_api_keys;
                  ALTER TABLE workspace_bindings DROP COLUMN binding_type;
                  ALTER TABLE inbound_clients DROP COLUMN locked_space_id;
@@ -239,7 +250,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         );
     }
 
-    // 2. Reopen — run_migrations() must re-apply 020/021/022.
+    // 2. Reopen — run_migrations() must re-apply 020..=027.
     let db = Database::open(&path).expect("reopen older DB");
     assert!(
         table_exists(&db, "inbound_client_api_keys"),
@@ -255,6 +266,12 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
     ] {
         assert!(column_exists(&db, "outbound_oauth_clients", column));
     }
+    assert!(table_exists(&db, "credential_profiles"));
+    assert!(column_exists(
+        &db,
+        "installed_servers",
+        "credential_profile_id"
+    ));
 }
 
 /// An outbound OAuth registration saved by a release without migrations 024 and 025
@@ -270,6 +287,9 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
         db.connection()
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 24;
+                 DROP INDEX IF EXISTS idx_installed_servers_credential_profile;
+                 ALTER TABLE installed_servers DROP COLUMN credential_profile_id;
+                 DROP TABLE IF EXISTS credential_profiles;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
@@ -337,6 +357,9 @@ fn reapply_023(path: &std::path::Path, seed: &str) -> Database {
         db.connection()
             .execute_batch(&format!(
                 "DELETE FROM schema_migrations WHERE version >= 23;
+                 DROP INDEX IF EXISTS idx_installed_servers_credential_profile;
+                 ALTER TABLE installed_servers DROP COLUMN credential_profile_id;
+                 DROP TABLE IF EXISTS credential_profiles;
                  ALTER TABLE feature_sets DROP COLUMN auto_include;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;

@@ -1,5 +1,5 @@
 /**
- * Credential and Prior Input Reuse API for Tauri IPC (Issue #227).
+ * Credential Reuse & Central Credential Profiles API for Tauri IPC.
  */
 
 import { invoke } from '@tauri-apps/api/core';
@@ -10,6 +10,49 @@ export interface PriorCredentialSummary {
   server_id: string;
   available_keys: string[];
   updated_at?: string;
+}
+
+export interface CredentialProfileUsage {
+  space_id: string;
+  space_name: string;
+  server_id: string;
+  enabled: boolean;
+}
+
+export interface CredentialProfile {
+  id: string;
+  name: string;
+  server_id: string;
+  server_name: string | null;
+  values: Record<string, string>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface CredentialProfileSummary {
+  id: string;
+  name: string;
+  server_id: string;
+  server_name: string | null;
+  input_keys: string[];
+  usage_count: number;
+  usages: CredentialProfileUsage[];
+  created_at: string;
+  updated_at: string;
+}
+
+/**
+ * Strip empty/whitespace-only values before saving inputs as a reusable credential
+ * profile so blank optional fields do not overwrite values on other servers.
+ */
+export function filterNonEmptyProfileValues(
+  values: Record<string, string>
+): Record<string, string> {
+  return Object.fromEntries(
+    Object.entries(values)
+      .map(([k, v]) => [k.trim(), v] as const)
+      .filter(([k, v]) => k.length > 0 && v.trim().length > 0)
+  );
 }
 
 /**
@@ -67,4 +110,80 @@ export function fillEmptyCredentialValues(
       )
     ),
   };
+}
+
+/**
+ * List all credential profile summaries.
+ */
+export async function listCredentialProfiles(): Promise<CredentialProfileSummary[]> {
+  return invoke('list_credential_profiles');
+}
+
+/**
+ * List credential profile summaries for a specific server definition ID.
+ */
+export async function getCredentialProfilesForServer(
+  serverId: string
+): Promise<CredentialProfileSummary[]> {
+  return invoke('get_credential_profiles_for_server', { serverId });
+}
+
+/**
+ * Get a full credential profile by ID (including decrypted values).
+ */
+export async function getCredentialProfile(id: string): Promise<CredentialProfile> {
+  return invoke('get_credential_profile', { id });
+}
+
+/**
+ * Create a new credential profile and return its non-sensitive summary.
+ */
+export async function createCredentialProfile(
+  name: string,
+  serverId: string,
+  serverName: string | null,
+  values: Record<string, string>
+): Promise<CredentialProfileSummary> {
+  return invoke('create_credential_profile', {
+    name,
+    serverId,
+    serverName,
+    values,
+  });
+}
+
+/**
+ * Rename an existing credential profile without touching its secrets or linked servers.
+ */
+export async function renameCredentialProfile(
+  id: string,
+  name: string
+): Promise<CredentialProfileSummary> {
+  return invoke('rename_credential_profile', {
+    id,
+    name,
+  });
+}
+
+/**
+ * Update an existing credential profile's name and secret values, immediately
+ * reconnecting all linked running servers to pick up rotated credentials.
+ */
+export async function updateCredentialProfile(
+  id: string,
+  name: string,
+  values: Record<string, string>
+): Promise<CredentialProfileSummary> {
+  return invoke('update_credential_profile', {
+    id,
+    name,
+    values,
+  });
+}
+
+/**
+ * Delete a credential profile by ID and immediately revoke access on linked servers.
+ */
+export async function deleteCredentialProfile(id: string): Promise<void> {
+  return invoke('delete_credential_profile', { id });
 }

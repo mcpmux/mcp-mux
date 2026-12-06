@@ -244,12 +244,14 @@ impl StartupOrchestrator {
             return Ok(ConnectOutcome::NeedsOAuth);
         }
 
-        // Build transport config using cached definition
-        let transport_config = crate::pool::transport::resolution::build_transport_config(
+        // Build transport config using cached definition + linked credential profile
+        let transport_config = crate::pool::transport::resolution::resolve_transport_config(
             &definition.transport,
             server,
+            self.dependencies.credential_profile_repo.as_deref(),
             self.dependencies.state_dir.as_deref(),
-        );
+        )
+        .await?;
 
         // Explicitly set state to connecting in ServerManager BEFORE starting connection
         // This ensures the UI reflects the "Connecting" state during startup

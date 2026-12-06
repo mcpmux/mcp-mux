@@ -8,10 +8,11 @@ use std::sync::Arc;
 
 use crate::services::ClientMetadataService;
 use mcpmux_core::{
-    AppSettingsRepository, CimdMetadataFetcher, CredentialRepository, FeatureSetRepository,
-    InboundMcpClientRepository, InstalledServerRepository, OutboundOAuthRepository,
-    ServerDiscoveryService, ServerFeatureRepository, ServerLogManager, SpaceBaseDirRepository,
-    SpaceBuiltinConfigRepository, SpaceRepository, WorkspaceBindingRepository,
+    AppSettingsRepository, CimdMetadataFetcher, CredentialProfileRepository, CredentialRepository,
+    FeatureSetRepository, InboundMcpClientRepository, InstalledServerRepository,
+    OutboundOAuthRepository, ServerDiscoveryService, ServerFeatureRepository, ServerLogManager,
+    SpaceBaseDirRepository, SpaceBuiltinConfigRepository, SpaceRepository,
+    WorkspaceBindingRepository,
 };
 use mcpmux_storage::{Database, InboundClientRepository};
 use tokio::sync::Mutex;
@@ -25,6 +26,7 @@ pub struct GatewayDependencies {
     // Repositories (Data Layer)
     pub installed_server_repo: Arc<dyn InstalledServerRepository>,
     pub credential_repo: Arc<dyn CredentialRepository>,
+    pub credential_profile_repo: Option<Arc<dyn CredentialProfileRepository>>,
     pub backend_oauth_repo: Arc<dyn OutboundOAuthRepository>,
     pub feature_repo: Arc<dyn ServerFeatureRepository>,
     pub feature_set_repo: Arc<dyn FeatureSetRepository>,
@@ -98,6 +100,7 @@ impl GatewayDependencies {
         Self {
             installed_server_repo,
             credential_repo,
+            credential_profile_repo: None,
             backend_oauth_repo,
             feature_repo,
             feature_set_repo,
@@ -123,6 +126,7 @@ impl GatewayDependencies {
 pub struct DependenciesBuilder {
     installed_server_repo: Option<Arc<dyn InstalledServerRepository>>,
     credential_repo: Option<Arc<dyn CredentialRepository>>,
+    credential_profile_repo: Option<Arc<dyn CredentialProfileRepository>>,
     backend_oauth_repo: Option<Arc<dyn OutboundOAuthRepository>>,
     feature_repo: Option<Arc<dyn ServerFeatureRepository>>,
     feature_set_repo: Option<Arc<dyn FeatureSetRepository>>,
@@ -143,6 +147,7 @@ impl DependenciesBuilder {
         Self {
             installed_server_repo: None,
             credential_repo: None,
+            credential_profile_repo: None,
             backend_oauth_repo: None,
             feature_repo: None,
             feature_set_repo: None,
@@ -166,6 +171,14 @@ impl DependenciesBuilder {
 
     pub fn with_credential_repo(mut self, repo: Arc<dyn CredentialRepository>) -> Self {
         self.credential_repo = Some(repo);
+        self
+    }
+
+    pub fn with_credential_profile_repo(
+        mut self,
+        repo: Arc<dyn CredentialProfileRepository>,
+    ) -> Self {
+        self.credential_profile_repo = Some(repo);
         self
     }
 
@@ -273,6 +286,7 @@ impl DependenciesBuilder {
                 .installed_server_repo
                 .ok_or("installed_server_repo is required")?,
             credential_repo: self.credential_repo.ok_or("credential_repo is required")?,
+            credential_profile_repo: self.credential_profile_repo,
             backend_oauth_repo: self
                 .backend_oauth_repo
                 .ok_or("backend_oauth_repo is required")?,

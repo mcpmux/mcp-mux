@@ -17,6 +17,7 @@ import type {
   TransportConfig,
 } from '../types/registry';
 import * as api from '../lib/api/registry';
+import { listCredentialProfiles } from '../lib/api/credentials';
 
 // ============================================
 // State & Actions Types
@@ -113,15 +114,20 @@ export const useRegistryStore = create<RegistryState & RegistryActions>((set, ge
 
     set({ isLoading: true, error: null, spaceId: currentSpaceId });
     try {
-      const [definitions, uiConfig, homeConfig, installedStates, isOffline] = await Promise.all([
-        api.discoverServers(),
-        api.getRegistryUiConfig(),
-        api.getRegistryHomeConfig(),
-        currentSpaceId ? api.listInstalledServers(currentSpaceId) : Promise.resolve([]),
-        api.isRegistryOffline()
-      ]);
-      
-      const mergedServers = mergeServers(definitions, installedStates);
+      const [definitions, uiConfig, homeConfig, installedStates, isOffline, profileSummaries] =
+        await Promise.all([
+          api.discoverServers(),
+          api.getRegistryUiConfig(),
+          api.getRegistryHomeConfig(),
+          currentSpaceId ? api.listInstalledServers(currentSpaceId) : Promise.resolve([]),
+          api.isRegistryOffline(),
+          listCredentialProfiles().catch(() => []),
+        ]);
+
+      const profileKeysById = new Map<string, ReadonlySet<string>>(
+        profileSummaries.map((p) => [p.id, new Set(p.input_keys)])
+      );
+      const mergedServers = mergeServers(definitions, installedStates, profileKeysById);
       const registryServers = mergedServers.filter(s => s.source.type !== 'UserSpace');
       
       // Mark featured servers
@@ -375,17 +381,29 @@ function applySorting(servers: ServerViewModel[], sortOption: SortOption): Serve
 }
 
 /** Merge server definitions with installed state */
-function mergeServers(defs: ServerDefinition[], states: InstalledServerState[]): ServerViewModel[] {
+function mergeServers(
+  defs: ServerDefinition[],
+  states: InstalledServerState[],
+  profileKeysById?: ReadonlyMap<string, ReadonlySet<string>>
+): ServerViewModel[] {
   const stateMap = new Map(states.map(s => [s.server_id, s]));
   
   return defs.map(def => {
     const state = stateMap.get(def.id);
     
-    // Check if any required inputs are missing
+    // Check if any required inputs are missing (accounting for per-Space inputs,
+    // defaults, and keys provided by a linked central Credential Profile)
     const inputs = def.transport.metadata?.inputs ?? [];
     const inputValues = state?.input_values ?? {};
-    const missing_required_inputs = inputs.some((input) => 
-      input.required && !inputValues[input.id]
+    const profileKeys = state?.credential_profile_id
+      ? profileKeysById?.get(state.credential_profile_id)
+      : undefined;
+    const missing_required_inputs = inputs.some(
+      (input) =>
+        input.required &&
+        !inputValues[input.id]?.trim() &&
+        !input.default &&
+        !profileKeys?.has(input.id)
     );
     
     // Runtime connection status is not persisted. Do not infer Connecting from
@@ -398,6 +416,7 @@ function mergeServers(defs: ServerDefinition[], states: InstalledServerState[]):
       enabled: state?.enabled ?? false,
       oauth_connected: state?.oauth_connected ?? false,
       input_values: inputValues,
+      credential_profile_id: state?.credential_profile_id,
       connection_status,
       missing_required_inputs,
       last_error: null

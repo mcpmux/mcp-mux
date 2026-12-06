@@ -332,6 +332,7 @@ pub fn run() {
                 Some(app_state.credential_repository.clone()),
                 event_sender,
             )
+            .with_credential_profile_repo(app_state.credential_profile_repository.clone())
             .with_outbound_oauth_repo(app_state.runtime().repositories.backend_oauth.clone());
 
             let managed_app_service = Arc::new(RwLock::new(Some(server_app_service)));
@@ -875,6 +876,14 @@ pub fn run() {
             // Credential reuse commands (Issue #227)
             commands::find_prior_credential,
             commands::get_prior_credential_values,
+            // Credential Profile commands
+            commands::list_credential_profiles,
+            commands::get_credential_profiles_for_server,
+            commands::get_credential_profile,
+            commands::create_credential_profile,
+            commands::rename_credential_profile,
+            commands::update_credential_profile,
+            commands::delete_credential_profile,
             // FeatureSet commands
             commands::list_feature_sets,
             commands::list_feature_sets_by_space,

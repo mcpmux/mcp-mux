@@ -74,6 +74,17 @@ pub trait InstalledServerRepository: Send + Sync {
     /// Get installed servers for a space
     async fn list_for_space(&self, space_id: &str) -> RepoResult<Vec<InstalledServer>>;
 
+    /// Get installed servers matching a specific server_id across all spaces.
+    /// Implementations should filter in SQL before decrypting secret columns.
+    async fn list_by_server_id(&self, server_id: &str) -> RepoResult<Vec<InstalledServer>> {
+        Ok(self
+            .list()
+            .await?
+            .into_iter()
+            .filter(|s| s.server_id == server_id)
+            .collect())
+    }
+
     /// Get all servers installed from a specific source file
     async fn list_by_source_file(
         &self,

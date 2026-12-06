@@ -29,8 +29,6 @@ use tracing::{debug, error, info, warn};
 use process_wrap::tokio::{CommandWrap, CreationFlags, KillOnDrop};
 #[cfg(not(windows))]
 use rmcp::transport::ConfigureCommandExt;
-#[cfg(windows)]
-use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
 /// Windows job-object containment for a spawned stdio server.
 ///
@@ -225,7 +223,7 @@ fn stdio_child_command(
     // CREATE_NO_WINDOW must be the only console-related flag: adding
     // CREATE_SUSPENDED (as process-wrap's JobObject does) brings the terminal
     // window back. The kill-on-close job is attached after spawn instead.
-    command.wrap(CreationFlags(PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)));
+    command.wrap(CreationFlags(CREATE_NO_WINDOW));
     command.wrap(KillOnDrop);
     command.wrap(job_tree::JobTree);
     command

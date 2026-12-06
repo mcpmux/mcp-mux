@@ -145,12 +145,17 @@ pub fn control_pipe_path(data_dir: &Path) -> PathBuf {
 
 /// Stable 64-bit FNV-1a hash of the data directory. Spelled out rather than
 /// `DefaultHasher` so a CLI and a daemon from different builds agree. The
-/// path is normalized first so `/x/` and `/x` map to the same socket.
+/// path is normalized first so `/x/` and `/x` map to the same socket, and
+/// ASCII-lowercased on Windows where filesystem paths are case-insensitive.
 fn data_dir_id(data_dir: &Path) -> u64 {
     let normalized: PathBuf = data_dir.components().collect();
     let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
     for byte in normalized.as_os_str().as_encoded_bytes() {
-        hash ^= u64::from(*byte);
+        #[cfg(windows)]
+        let b = byte.to_ascii_lowercase();
+        #[cfg(not(windows))]
+        let b = *byte;
+        hash ^= u64::from(b);
         hash = hash.wrapping_mul(0x0100_0000_01b3);
     }
     hash
@@ -283,9 +288,14 @@ mod tests {
     fn control_pipe_path_format_and_stability() {
         let a = control_pipe_path(Path::new(r"C:\mcpmux\data"));
         let b = control_pipe_path(Path::new(r"C:\mcpmux\data\"));
+        let c = control_pipe_path(Path::new(r"c:\McpMux\Data"));
         assert_eq!(
             a, b,
             "trailing slashes must normalize to the same pipe name"
+        );
+        assert_eq!(
+            a, c,
+            "Windows paths differing only by case must normalize to the same pipe name"
         );
         let path_str = a.to_str().unwrap();
         assert!(

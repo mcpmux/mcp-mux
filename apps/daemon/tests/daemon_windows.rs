@@ -1,5 +1,6 @@
 #![cfg(windows)]
 
+use std::os::windows::io::AsRawHandle;
 use std::path::Path;
 use std::process::{Child, Command};
 use std::time::Duration;
@@ -8,8 +9,23 @@ use mcpmux_control::{
     read_frame, write_frame, RequestEnvelope, ResponseEnvelope, PROTOCOL_VERSION,
 };
 use tokio::io::BufReader;
-use tokio::net::windows::named_pipe::ClientOptions;
+use tokio::net::windows::named_pipe::{ClientOptions, ServerOptions};
 use tokio::time::{sleep, timeout};
+
+struct DaemonGuard(Child);
+
+impl DaemonGuard {
+    fn id(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for DaemonGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
 
 fn free_port() -> u16 {
     std::net::TcpListener::bind(("127.0.0.1", 0))
@@ -19,9 +35,25 @@ fn free_port() -> u16 {
         .port()
 }
 
+async fn open_pipe_with_retry(
+    pipe_str: &str,
+) -> std::io::Result<tokio::net::windows::named_pipe::NamedPipeClient> {
+    const ERROR_PIPE_BUSY: i32 = 231;
+    for _ in 0..40 {
+        match ClientOptions::new().open(pipe_str) {
+            Ok(client) => return Ok(client),
+            Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) => {
+                sleep(Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    ClientOptions::new().open(pipe_str)
+}
+
 /// Spawn `mcpmuxd` against a disposable data dir and wait until
 /// the control Named Pipe accepts a connection.
-async fn spawn_daemon(data_dir: &Path) -> (Child, u16) {
+async fn spawn_daemon(data_dir: &Path) -> (DaemonGuard, u16) {
     let port = free_port();
     let port_arg = port.to_string();
     let child = Command::new(env!("CARGO_BIN_EXE_mcpmuxd"))
@@ -35,6 +67,7 @@ async fn spawn_daemon(data_dir: &Path) -> (Child, u16) {
         ])
         .spawn()
         .unwrap();
+    let guard = DaemonGuard(child);
 
     let pipe_path = mcpmux_runtime::control_socket_path(data_dir);
     let pipe_str = pipe_path.to_str().unwrap();
@@ -49,18 +82,24 @@ async fn spawn_daemon(data_dir: &Path) -> (Child, u16) {
     })
     .await;
 
-    if ready.is_err() {
-        let mut child = child;
-        let _ = child.kill();
-        let _ = child.wait();
-        panic!("mcpmuxd control pipe did not become ready at {pipe_str}");
-    }
+    assert!(
+        ready.is_ok(),
+        "mcpmuxd control pipe did not become ready at {pipe_str}"
+    );
 
-    (child, port)
+    (guard, port)
 }
 
 async fn call(pipe_str: &str, request: &RequestEnvelope) -> ResponseEnvelope {
-    let client = ClientOptions::new().open(pipe_str).unwrap();
+    let client = open_pipe_with_retry(pipe_str).await.unwrap();
+    mcpmux_control::windows_pipe::verify_handle_owner(client.as_raw_handle())
+        .expect("daemon pipe must be owned by current user");
+    let server_pid =
+        mcpmux_control::windows_pipe::get_named_pipe_server_pid(client.as_raw_handle())
+            .expect("named pipe must report server pid");
+    mcpmux_control::windows_pipe::verify_process_owner(server_pid)
+        .expect("daemon process must run as current user");
+
     let (read_half, mut write_half) = tokio::io::split(client);
     write_frame(&mut write_half, request).await.unwrap();
     let mut reader = BufReader::new(read_half);
@@ -79,7 +118,7 @@ fn request(request_id: &str, method: &str) -> RequestEnvelope {
 #[tokio::test]
 async fn daemon_serves_named_pipe_ping_and_status() {
     let data_dir = tempfile::tempdir().unwrap();
-    let (mut child, port) = spawn_daemon(data_dir.path()).await;
+    let (guard, port) = spawn_daemon(data_dir.path()).await;
     let pipe_path = mcpmux_runtime::control_socket_path(data_dir.path());
     let pipe_str = pipe_path.to_str().unwrap();
 
@@ -91,33 +130,37 @@ async fn daemon_serves_named_pipe_ping_and_status() {
     assert!(status.ok, "status failed: {:?}", status.error);
     let data = status.data.unwrap();
     assert_eq!(data["port"], port);
-    assert_eq!(data["pid"], child.id());
-
-    let _ = child.kill();
-    let _ = child.wait();
+    assert_eq!(data["pid"], guard.id());
 }
 
 #[tokio::test]
 async fn daemon_serves_health_endpoint() {
     let data_dir = tempfile::tempdir().unwrap();
-    let (mut child, port) = spawn_daemon(data_dir.path()).await;
+    let (_guard, port) = spawn_daemon(data_dir.path()).await;
 
     let client = reqwest::Client::new();
     let health_url = format!("http://127.0.0.1:{port}/health");
     let response = client.get(&health_url).send().await.unwrap();
     assert!(response.status().is_success());
-
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 #[tokio::test]
 async fn daemon_refuses_to_start_when_pipe_is_already_bound() {
+    // Pre-create the named pipe WITHOUT holding DataDirLock so we actually test
+    // ControlServer::spawn's first_pipe_instance rejection rather than DataDirLock.
     let data_dir = tempfile::tempdir().unwrap();
-    let (mut child, _port) = spawn_daemon(data_dir.path()).await;
+    let pipe_path = mcpmux_runtime::control_socket_path(data_dir.path());
+    let pipe_str = pipe_path.to_str().unwrap();
+    let mut sa = mcpmux_control::windows_pipe::OwnerOnlySecurityAttributes::new().unwrap();
+    let _prebound = unsafe {
+        ServerOptions::new()
+            .first_pipe_instance(true)
+            .create_with_security_attributes_raw(pipe_str, sa.as_raw_mut())
+    }
+    .expect("pre-binding pipe");
 
-    let port2 = free_port();
-    let port_arg = port2.to_string();
+    let port = free_port();
+    let port_arg = port.to_string();
     let second = Command::new(env!("CARGO_BIN_EXE_mcpmuxd"))
         .args([
             "--data-dir",
@@ -132,11 +175,13 @@ async fn daemon_refuses_to_start_when_pipe_is_already_bound() {
 
     assert!(
         !second.status.success(),
-        "second daemon on same data_dir must fail"
+        "daemon must fail when control pipe is already bound"
     );
-
-    let _ = child.kill();
-    let _ = child.wait();
+    let stderr = String::from_utf8_lossy(&second.stderr);
+    assert!(
+        stderr.contains("already listening") || stderr.contains("cannot create control pipe"),
+        "expected pipe-already-bound error, got stderr: {stderr}"
+    );
 }
 
 fn request_with(request_id: &str, method: &str, params: serde_json::Value) -> RequestEnvelope {
@@ -151,7 +196,7 @@ fn request_with(request_id: &str, method: &str, params: serde_json::Value) -> Re
 #[tokio::test]
 async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
     let data_dir = tempfile::tempdir().unwrap();
-    let (mut child, _port) = spawn_daemon(data_dir.path()).await;
+    let (_guard, _port) = spawn_daemon(data_dir.path()).await;
     let pipe_path = mcpmux_runtime::control_socket_path(data_dir.path());
     let pipe_str = pipe_path.to_str().unwrap();
 
@@ -196,7 +241,7 @@ async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
         created_http.error
     );
 
-    // 3. Duplicate (including normalized collision) is rejected.
+    // 3. Duplicate (including normalized collision) and traversal/reserved IDs are rejected.
     let dup = call(
         pipe_str,
         &request_with(
@@ -209,7 +254,22 @@ async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
     assert!(!dup.ok, "duplicate normalized id must fail");
     assert_eq!(dup.error.unwrap().code, mcpmux_control::codes::CONFLICT);
 
-    // 4. Space config file holds placeholders, never plaintext secrets.
+    let traversal = call(
+        pipe_str,
+        &request_with(
+            "sc4",
+            "servers.create",
+            serde_json::json!({"server_id": "..", "command": "echo"}),
+        ),
+    )
+    .await;
+    assert!(!traversal.ok, "traversal server_id must fail");
+    assert_eq!(
+        traversal.error.unwrap().code,
+        mcpmux_control::codes::INVALID_PARAMS
+    );
+
+    // 4. Space config file holds placeholders, never plaintext secrets, and no leftover backup.
     let space_file = data_dir
         .path()
         .join("spaces")
@@ -258,6 +318,7 @@ async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
         .collect();
     assert_eq!(ids, vec!["remote-api"]);
 
-    let _ = child.kill();
-    let _ = child.wait();
+    let space_after_remove = std::fs::read_to_string(&space_file).unwrap();
+    assert!(!space_after_remove.contains("\"mycustom\""));
+    assert!(space_after_remove.contains("\"remote-api\""));
 }

@@ -5,8 +5,10 @@
 //! versioned JSON protocol in `mcpmux-control`.
 //!
 //! On Windows, binds `\\.\pipe\mcpmux-<data-dir-id>` as a local Named Pipe with
-//! default user-restricted security descriptors (`PIPE_REJECT_REMOTE_CLIENTS`).
-//! The transport is never exposed over the network; it is a local IPC surface only.
+//! `PIPE_REJECT_REMOTE_CLIENTS` and an explicit protected owner-only DACL
+//! (`O:<user_sid>D:P(A;;GA;;;<user_sid>)`, `bInheritHandle = FALSE`), and
+//! verifies each peer's process owner SID. The transport is never exposed over
+//! the network; it is a local, single-user IPC surface only.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -31,6 +33,18 @@ use super::ControlState;
 pub struct ControlServer {
     socket_path: PathBuf,
     task: tokio::task::JoinHandle<()>,
+}
+
+#[cfg(windows)]
+fn create_owner_only_pipe(pipe_name: &str, first: bool) -> std::io::Result<NamedPipeServer> {
+    let mut sa = mcpmux_control::windows_pipe::OwnerOnlySecurityAttributes::new()?;
+    let mut opts = ServerOptions::new();
+    if first {
+        opts.first_pipe_instance(true);
+    }
+    // SAFETY: `sa.as_raw_mut()` points to a valid `SECURITY_ATTRIBUTES` struct
+    // whose security descriptor stays alive for the duration of `CreateNamedPipeW`.
+    unsafe { opts.create_with_security_attributes_raw(pipe_name, sa.as_raw_mut()) }
 }
 
 impl ControlServer {
@@ -71,6 +85,8 @@ impl ControlServer {
 
     #[cfg(windows)]
     pub async fn spawn(state: Arc<ControlState>) -> anyhow::Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+
         let pipe_path = mcpmux_runtime::control_socket_path(&state.runtime.data_dir);
         let pipe_name = pipe_path.to_str().ok_or_else(|| {
             anyhow::anyhow!(
@@ -79,14 +95,20 @@ impl ControlServer {
             )
         })?;
 
-        let server = match ServerOptions::new()
-            .first_pipe_instance(true)
-            .create(pipe_name)
-        {
+        let first = match create_owner_only_pipe(pipe_name, true) {
             Ok(server) => server,
             Err(err) => {
-                // If another daemon is already responding on this pipe, return friendly error.
-                if ClientOptions::new().open(pipe_name).is_ok() {
+                // Distinguish another live daemon run by this user from a pipe
+                // squatted by another local user.
+                if let Ok(probe) = ClientOptions::new().open(pipe_name) {
+                    if mcpmux_control::windows_pipe::verify_handle_owner(probe.as_raw_handle())
+                        .is_err()
+                    {
+                        anyhow::bail!(
+                            "control pipe {} is held by another user; refusing to connect",
+                            pipe_path.display()
+                        );
+                    }
                     anyhow::bail!(
                         "another McpMux daemon is already listening on {}",
                         pipe_path.display()
@@ -99,9 +121,18 @@ impl ControlServer {
             }
         };
 
+        // Create the reserve instance synchronously before returning so a client
+        // connecting right after readiness never races into ERROR_PIPE_BUSY.
+        let reserve = create_owner_only_pipe(pipe_name, false).map_err(|err| {
+            anyhow::anyhow!(
+                "cannot create reserve control pipe {}: {err}",
+                pipe_path.display()
+            )
+        })?;
+
         info!(path = %pipe_path.display(), "[control] listening");
 
-        let task = tokio::spawn(accept_loop(server, pipe_name.to_string(), state));
+        let task = tokio::spawn(accept_loop(first, reserve, pipe_name.to_string(), state));
         Ok(Self {
             socket_path: pipe_path,
             task,
@@ -149,51 +180,66 @@ async fn accept_loop(listener: UnixListener, state: Arc<ControlState>) {
 }
 
 #[cfg(windows)]
-async fn accept_loop(first: NamedPipeServer, pipe_name: String, state: Arc<ControlState>) {
-    // Keep one idle instance in reserve at all times. A Named Pipe client that
-    // arrives while no instance is free gets ERROR_PIPE_BUSY (os error 231), and
-    // creating the replacement only *after* `connect()` returns leaves a window
-    // in which exactly that happens (a CLI call right behind another one, or a
-    // readiness probe that connects and drops). With a reserve, the next client
-    // always finds a free instance, and the replacement is created off the
-    // critical path.
-    let mut server = first;
-    let mut reserve = match ServerOptions::new().create(&pipe_name) {
-        Ok(next) => next,
-        Err(e) => {
-            warn!(error = %e, "[control] failed to create reserve named pipe instance");
-            return;
+const MAX_CONCURRENT_PIPE_CONNECTIONS: usize = 64;
+
+#[cfg(windows)]
+async fn create_pipe_with_retry(pipe_name: &str) -> NamedPipeServer {
+    let mut delay_ms = 50u64;
+    loop {
+        match create_owner_only_pipe(pipe_name, false) {
+            Ok(next) => return next,
+            Err(e) => {
+                warn!(
+                    error = %e,
+                    retry_ms = delay_ms,
+                    "[control] failed to create named pipe instance, retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                delay_ms = (delay_ms * 2).min(2_000);
+            }
         }
-    };
+    }
+}
+
+#[cfg(windows)]
+async fn accept_loop(
+    first: NamedPipeServer,
+    reserve: NamedPipeServer,
+    pipe_name: String,
+    state: Arc<ControlState>,
+) {
+    // Keep one idle instance in reserve at all times so a client arriving right
+    // after another never hits ERROR_PIPE_BUSY. Both `first` and `reserve` were
+    // created synchronously in `spawn()` with the owner-only DACL.
+    let permits = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_PIPE_CONNECTIONS));
+    let mut server = first;
+    let mut reserve = reserve;
+
     loop {
         match server.connect().await {
             Ok(()) => {
                 let connected_client = server;
                 server = reserve;
-                reserve = match ServerOptions::new().create(&pipe_name) {
-                    Ok(next) => next,
-                    Err(e) => {
-                        warn!(error = %e, "[control] failed to create next named pipe instance");
-                        break;
-                    }
-                };
                 let state = state.clone();
+                let permits = Arc::clone(&permits);
+                // Always serve the already-connected client before replenishing.
                 tokio::spawn(async move {
+                    let Ok(_permit) = permits.acquire_owned().await else {
+                        return;
+                    };
                     if let Err(e) = handle_connection(state, connected_client).await {
                         debug!(error = %e, "[control] connection closed");
                     }
                 });
+                reserve = create_pipe_with_retry(&pipe_name).await;
             }
             Err(e) => {
                 warn!(error = %e, "[control] accept failed");
+                // Rotate `reserve` into `server` so any client already waiting on
+                // `reserve` is served instead of hanging indefinitely.
+                server = reserve;
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                match ServerOptions::new().create(&pipe_name) {
-                    Ok(next_server) => server = next_server,
-                    Err(err) => {
-                        warn!(error = %err, "[control] failed to recreate named pipe server");
-                        break;
-                    }
-                }
+                reserve = create_pipe_with_retry(&pipe_name).await;
             }
         }
     }
@@ -224,32 +270,26 @@ async fn handle_connection(
     state: Arc<ControlState>,
     stream: NamedPipeServer,
 ) -> anyhow::Result<()> {
-    let client_pid = get_named_pipe_client_pid(&stream);
-    debug!(client_pid = ?client_pid, "[control] accepted named pipe connection");
+    use std::os::windows::io::AsRawHandle;
+
+    let Some(client_pid) =
+        mcpmux_control::windows_pipe::get_named_pipe_client_pid(stream.as_raw_handle())
+    else {
+        warn!("[control] rejecting named pipe connection with unknown client pid");
+        return Ok(());
+    };
+    if let Err(e) = mcpmux_control::windows_pipe::verify_process_owner(client_pid) {
+        warn!(
+            client_pid,
+            error = %e,
+            "[control] rejecting named pipe connection from a different user"
+        );
+        return Ok(());
+    }
+    debug!(client_pid, "[control] accepted named pipe connection");
 
     let (read_half, write_half) = tokio::io::split(stream);
     serve_control_stream(state, BufReader::new(read_half), write_half).await
-}
-
-#[cfg(windows)]
-fn get_named_pipe_client_pid(pipe: &NamedPipeServer) -> Option<u32> {
-    use std::os::windows::io::AsRawHandle;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetNamedPipeClientProcessId(
-            pipe: *mut std::ffi::c_void,
-            client_process_id: *mut u32,
-        ) -> i32;
-    }
-    let mut pid: u32 = 0;
-    let handle = pipe.as_raw_handle();
-    // SAFETY: handle is a valid named pipe handle and pid is a valid stack pointer.
-    let success = unsafe { GetNamedPipeClientProcessId(handle, &mut pid) };
-    if success != 0 {
-        Some(pid)
-    } else {
-        None
-    }
 }
 
 async fn serve_control_stream<R, W>(

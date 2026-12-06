@@ -2,9 +2,10 @@
 //! operator CLI (`mcpmux`).
 //!
 //! The CLI never writes the SQLite database directly. Every operation is a
-//! newline-delimited JSON request/response over a Unix domain socket owned by
-//! the daemon. This crate holds only the wire types and framing helpers so the
-//! daemon and the CLI cannot drift apart.
+//! newline-delimited JSON request/response over a local control endpoint owned
+//! by the daemon (Unix domain socket on Unix, Named Pipe on Windows). This
+//! crate holds only the wire types and framing helpers so the daemon and the
+//! CLI cannot drift apart.
 //!
 //! Wire format: one JSON object per line, terminated by `\n`.
 //!
@@ -16,6 +17,9 @@
 //!
 //! `events.subscribe` upgrades the connection to a one-way stream of
 //! [`EventEnvelope`] lines (no `request_id` correlation after the ack).
+
+#[cfg(windows)]
+pub mod windows_pipe;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
@@ -481,7 +485,7 @@ pub struct ServersAddParams {
 /// into the Space's `<space_id>.json` file and syncing it into
 /// `installed_servers`. Literal `env` and `headers` values are moved into
 /// encrypted inputs.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub struct ServersCreateParams {
     /// Custom server key/id (normalized into an MCP-safe lowercase id).
     pub server_id: String,
@@ -521,6 +525,24 @@ pub struct ServersCreateParams {
     /// Enable and connect the server immediately after creating it.
     #[serde(default)]
     pub enable: bool,
+}
+
+impl std::fmt::Debug for ServersCreateParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServersCreateParams")
+            .field("server_id", &self.server_id)
+            .field("space_id", &self.space_id)
+            .field("name", &self.name)
+            .field("alias", &self.alias)
+            .field("command", &self.command)
+            .field("args_len", &self.args.len())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
+            .field("input_keys", &self.inputs.keys().collect::<Vec<_>>())
+            .field("enable", &self.enable)
+            .finish()
+    }
 }
 
 /// `servers.configure` updates an installed server. Any omitted field is left

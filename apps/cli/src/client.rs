@@ -102,6 +102,8 @@ impl ControlClient {
     /// Connect to the daemon Named Pipe on Windows.
     #[cfg(windows)]
     pub async fn connect(data_dir: Option<&Path>, socket: Option<&Path>) -> Result<Self> {
+        use std::os::windows::io::AsRawHandle;
+
         let path = resolve_socket_path(data_dir, socket)?;
         let path_str = path.to_str().ok_or_else(|| {
             anyhow::anyhow!("control pipe path is not valid utf-8: {}", path.display())
@@ -112,18 +114,34 @@ impl ControlClient {
                 path.display()
             )
         })?;
-        let peer_pid = get_named_pipe_server_pid(&client);
+
+        // Refuse pipes owned or served by another local user: `\\.\pipe\` is a
+        // machine-wide namespace, so a squatted pipe could otherwise steal
+        // plaintext secrets or spoof daemon responses.
+        mcpmux_control::windows_pipe::verify_handle_owner(client.as_raw_handle())
+            .with_context(|| format!("refusing to use control pipe {}", path.display()))?;
+        let server_pid =
+            mcpmux_control::windows_pipe::get_named_pipe_server_pid(client.as_raw_handle())
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "cannot identify the process behind {} — refusing to connect",
+                        path.display()
+                    )
+                })?;
+        mcpmux_control::windows_pipe::verify_process_owner(server_pid).with_context(|| {
+            format!(
+                "control pipe {} is served by another user — refusing to connect",
+                path.display()
+            )
+        })?;
+
+        let peer_pid = i32::try_from(server_pid).ok();
         let (read_half, write_half) = tokio::io::split(client);
         Ok(Self {
             reader: BufReader::new(read_half),
             writer: write_half,
             peer_pid,
         })
-    }
-
-    #[cfg(not(any(unix, windows)))]
-    pub async fn connect(_data_dir: Option<&Path>, _socket: Option<&Path>) -> Result<Self> {
-        anyhow::bail!("mcpmux-cli currently supports Unix domain sockets and Windows named pipes")
     }
 
     /// Pid of the process serving the endpoint, when the OS reports it.
@@ -207,37 +225,12 @@ impl ControlClient {
     }
 }
 
-#[cfg(windows)]
-fn get_named_pipe_server_pid(pipe: &NamedPipeClient) -> Option<i32> {
-    use std::os::windows::io::AsRawHandle;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetNamedPipeServerProcessId(
-            pipe: *mut std::ffi::c_void,
-            server_process_id: *mut u32,
-        ) -> i32;
-    }
-    let mut pid: u32 = 0;
-    let handle = pipe.as_raw_handle();
-    // SAFETY: handle is a valid named pipe handle and pid is a valid stack pointer.
-    let success = unsafe { GetNamedPipeServerProcessId(handle, &mut pid) };
-    if success != 0 {
-        i32::try_from(pid).ok()
-    } else {
-        None
-    }
-}
-
 /// Resolve the socket or pipe path the same way the daemon does.
 pub fn resolve_socket_path(data_dir: Option<&Path>, socket: Option<&Path>) -> Result<PathBuf> {
     if let Some(path) = socket {
         #[cfg(windows)]
         {
-            let path_str = path.to_string_lossy();
-            if path_str.starts_with(r"\\.\pipe\") {
-                return Ok(path.to_path_buf());
-            }
-            return Ok(PathBuf::from(format!(r"\\.\pipe\{path_str}")));
+            return normalize_windows_pipe_path(path);
         }
         #[cfg(not(windows))]
         return Ok(path.to_path_buf());
@@ -247,6 +240,25 @@ pub fn resolve_socket_path(data_dir: Option<&Path>, socket: Option<&Path>) -> Re
     let data_dir =
         mcpmux_runtime::resolve_data_dir(data_dir).map_err(|e| anyhow::anyhow!(e.to_string()))?;
     Ok(mcpmux_runtime::control_socket_path(&data_dir))
+}
+
+#[cfg(any(windows, test))]
+fn normalize_windows_pipe_path(path: &Path) -> Result<PathBuf> {
+    let raw = path.to_string_lossy().replace('/', "\\");
+    let lower = raw.to_ascii_lowercase();
+    let name = lower
+        .strip_prefix(r"\\.\pipe\")
+        .map(|_| &raw[r"\\.\pipe\".len()..])
+        .unwrap_or(raw.as_str());
+    if name.is_empty()
+        || name.contains('\0')
+        || name
+            .split('\\')
+            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+    {
+        bail!("invalid Windows named pipe path: {}", path.display());
+    }
+    Ok(PathBuf::from(format!(r"\\.\pipe\{name}")))
 }
 
 fn next_request_id() -> String {
@@ -265,5 +277,30 @@ mod peer_tests {
         assert!(check_peer_uid(path, 1000, 1000).is_ok());
         let err = check_peer_uid(path, 0, 1000).unwrap_err();
         assert!(err.to_string().contains("another user"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod windows_pipe_path_tests {
+    use super::normalize_windows_pipe_path;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn normalizes_short_prefixed_and_mixed_case_pipe_names() {
+        assert_eq!(
+            normalize_windows_pipe_path(Path::new("mcpmux-1234")).unwrap(),
+            PathBuf::from(r"\\.\pipe\mcpmux-1234")
+        );
+        assert_eq!(
+            normalize_windows_pipe_path(Path::new(r"\\.\PIPE\mcpmux-1234")).unwrap(),
+            PathBuf::from(r"\\.\pipe\mcpmux-1234")
+        );
+        assert_eq!(
+            normalize_windows_pipe_path(Path::new("//./pipe/mcpmux-1234")).unwrap(),
+            PathBuf::from(r"\\.\pipe\mcpmux-1234")
+        );
+        assert!(normalize_windows_pipe_path(Path::new("")).is_err());
+        assert!(normalize_windows_pipe_path(Path::new(r"\\.\pipe\")).is_err());
+        assert!(normalize_windows_pipe_path(Path::new(r"..\escape")).is_err());
     }
 }

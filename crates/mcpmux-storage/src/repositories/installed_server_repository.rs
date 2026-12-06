@@ -318,6 +318,22 @@ impl InstalledServerRepository for SqliteInstalledServerRepository {
         Ok(self.build_servers(rows))
     }
 
+    async fn list_by_server_id(&self, server_id: &str) -> Result<Vec<InstalledServer>> {
+        let db = self.db.lock().await;
+        let conn = db.connection();
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM installed_servers WHERE server_id = ?1 ORDER BY updated_at DESC",
+            Self::SELECT_COLUMNS
+        ))?;
+
+        let rows: Vec<_> = stmt
+            .query_map([server_id], Self::extract_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(self.build_servers(rows))
+    }
+
     async fn list_by_source_file(
         &self,
         file_path: &std::path::Path,

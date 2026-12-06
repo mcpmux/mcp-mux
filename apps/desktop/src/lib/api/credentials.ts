@@ -13,47 +13,58 @@ export interface PriorCredentialSummary {
 }
 
 /**
- * Check if the same server has been configured with credentials in another Space.
+ * Check if the same server has been configured with inputs in another Space.
  * Returns a summary without secret values.
  */
 export async function findPriorCredential(
   spaceId: string,
   serverId: string,
-  inputId?: string
+  inputIds?: string[]
 ): Promise<PriorCredentialSummary | null> {
   return invoke<PriorCredentialSummary | null>('find_prior_credential', {
     spaceId,
     serverId,
-    inputId,
+    inputIds,
   });
 }
 
 /**
- * Fetch decrypted credentials / inputs for a server from the source Space.
+ * Fetch decrypted input values for a server from the source Space,
+ * restricted strictly to the requested `inputIds`.
  * Only called when the user explicitly clicks "[ Use ]".
  */
 export async function getPriorCredentialValues(
   sourceSpaceId: string,
-  serverId: string
+  serverId: string,
+  inputIds: string[]
 ): Promise<Record<string, string>> {
   return invoke<Record<string, string>>('get_prior_credential_values', {
     sourceSpaceId,
     serverId,
+    inputIds,
   });
 }
 
 /**
  * Fill only blank configuration fields from a prior installation.
  * Values the user has already entered always take precedence.
+ * When `allowedKeys` is provided, keys outside the server's declared inputs are ignored.
  */
 export function fillEmptyCredentialValues(
   currentValues: Record<string, string>,
-  priorValues: Record<string, string>
+  priorValues: Record<string, string>,
+  allowedKeys?: readonly string[]
 ): Record<string, string> {
+  const allowedSet = allowedKeys ? new Set(allowedKeys) : null;
   return {
     ...currentValues,
     ...Object.fromEntries(
-      Object.entries(priorValues).filter(([key]) => !currentValues[key]?.trim())
+      Object.entries(priorValues).filter(
+        ([key, value]) =>
+          (!allowedSet || allowedSet.has(key)) &&
+          Boolean(value?.trim()) &&
+          !currentValues[key]?.trim()
+      )
     ),
   };
 }

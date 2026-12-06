@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 
@@ -83,14 +83,21 @@ vi.mock('@/components/SourceBadge', () => ({ SourceBadge: () => null }));
 import { ServersPage } from '@/features/servers/ServersPage';
 
 describe('ServersPage credential reuse', () => {
-  it('fills only blank fields when reusing credentials from another Space', async () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('fills only blank declared fields when reusing credentials from another Space', async () => {
     findPriorCredentialMock.mockResolvedValue({
       source_space_id: 'prior-space',
       source_space_name: 'Prior Space',
+      server_id: 'example/server',
+      available_keys: ['TOKEN', 'ENDPOINT'],
     });
     getPriorCredentialValuesMock.mockResolvedValue({
       TOKEN: 'prior-token',
       ENDPOINT: 'https://prior.example.test',
+      access_token: 'should-not-be-copied',
     });
 
     const user = userEvent.setup();
@@ -105,5 +112,31 @@ describe('ServersPage credential reuse', () => {
       expect(screen.getByTestId('config-input-TOKEN')).toHaveValue('user-entered-token');
       expect(screen.getByTestId('config-input-ENDPOINT')).toHaveValue('https://prior.example.test');
     });
+
+    expect(findPriorCredentialMock).toHaveBeenCalledWith('new-space', 'example/server', [
+      'TOKEN',
+      'ENDPOINT',
+    ]);
+    expect(getPriorCredentialValuesMock).toHaveBeenCalledWith('prior-space', 'example/server', [
+      'ENDPOINT',
+    ]);
+  });
+
+  it('hides the nudge once the user fills every reusable key manually', async () => {
+    findPriorCredentialMock.mockResolvedValue({
+      source_space_id: 'prior-space',
+      source_space_name: 'Prior Space',
+      server_id: 'example/server',
+      available_keys: ['TOKEN'],
+    });
+
+    const user = userEvent.setup();
+    render(<ServersPage />);
+
+    await user.click(await screen.findByRole('button', { name: 'Configure' }));
+    await screen.findByTestId('prior-credential-nudge');
+
+    await user.type(screen.getByTestId('config-input-TOKEN'), 'typed-token');
+    expect(screen.queryByTestId('prior-credential-nudge')).not.toBeInTheDocument();
   });
 });

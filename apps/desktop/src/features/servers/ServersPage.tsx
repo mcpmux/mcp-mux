@@ -765,22 +765,24 @@ export function ServersPage() {
       return;
     }
 
-    // Only look for prior credentials if at least one input field is currently empty
-    const hasEmptyField = serverInputs.some(
-      (input: InputDefinition) => !configModal.inputValues[input.id]?.trim()
-    );
+    // Only look for prior credentials covering input fields that are currently empty
+    const emptyInputIds = serverInputs
+      .filter((input: InputDefinition) => !configModal.inputValues[input.id]?.trim())
+      .map((input: InputDefinition) => input.id);
 
-    if (!hasEmptyField) {
+    if (emptyInputIds.length === 0) {
       setPriorCredential(null);
       return;
     }
 
     let active = true;
-    findPriorCredential(viewSpace.id, server.id)
+    findPriorCredential(viewSpace.id, server.id, emptyInputIds)
       .then((summary) => {
-        if (active) {
-          setPriorCredential(summary);
-        }
+        if (!active) return;
+        const hasOverlap =
+          summary !== null &&
+          summary.available_keys.some((key) => emptyInputIds.includes(key));
+        setPriorCredential(hasOverlap ? summary : null);
       })
       .catch((err) => {
         console.warn('[ServersPage] Failed to look for prior credentials:', err);
@@ -795,17 +797,41 @@ export function ServersPage() {
   // Handle clicking "Use" on prior credential nudge
   const handleUsePriorCredential = async () => {
     if (!priorCredential || !configModal.server) return;
+    const serverInputs = configModal.server.transport.metadata?.inputs ?? [];
+    const declaredInputIds = serverInputs.map((input: InputDefinition) => input.id);
+    const emptyInputIds = declaredInputIds.filter(
+      (id) => !configModal.inputValues[id]?.trim()
+    );
+    if (emptyInputIds.length === 0) {
+      setPriorCredential(null);
+      return;
+    }
+
     try {
       const priorValues = await getPriorCredentialValues(
         priorCredential.source_space_id,
-        configModal.server.id
+        configModal.server.id,
+        emptyInputIds
       );
+      const nextValues = fillEmptyCredentialValues(
+        configModal.inputValues,
+        priorValues,
+        declaredInputIds
+      );
+      const filledCount = emptyInputIds.filter((id) => Boolean(nextValues[id]?.trim())).length;
+
       setConfigModal((prev) => ({
         ...prev,
-        inputValues: fillEmptyCredentialValues(prev.inputValues, priorValues),
+        inputValues: fillEmptyCredentialValues(prev.inputValues, priorValues, declaredInputIds),
       }));
       setPriorCredential(null);
-      showToast(`Applied credentials from Space "${priorCredential.source_space_name}"`, 'success');
+
+      if (filledCount > 0) {
+        showToast(
+          `Applied credentials from Space "${priorCredential.source_space_name}"`,
+          'success'
+        );
+      }
     } catch (err) {
       showToast(`Failed to reuse credential: ${err}`, 'error');
     }
@@ -1547,7 +1573,10 @@ export function ServersPage() {
             {/* Scrollable body — the footer below stays pinned (#163) */}
             <div className="flex-1 space-y-4 overflow-y-auto px-6 pb-4">
               {/* Prior Credential Reuse Nudge (Issue #227) */}
-              {priorCredential && (
+              {priorCredential &&
+                priorCredential.available_keys.some(
+                  (key) => !configModal.inputValues[key]?.trim()
+                ) && (
                 <div
                   className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
                   data-testid="prior-credential-nudge"

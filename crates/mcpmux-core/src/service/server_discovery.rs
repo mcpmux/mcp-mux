@@ -15,6 +15,7 @@ use tracing::{error, info, warn};
 
 use crate::domain::{ServerDefinition, ServerSource, UserSpaceConfig};
 use crate::service::app_settings_service::{keys, AppSettingsService};
+use crate::service::private_library::PrivateLibraryService;
 use crate::service::registry_api_client::{
     FetchBundleResult, HomeConfig, RegistryApiClient, RegistryBundle, UiConfig,
 };
@@ -32,12 +33,23 @@ fn default_ui_config() -> UiConfig {
 }
 
 pub struct ServerDiscoveryService {
-    /// In-memory cache of all discovered servers, keyed by ID.
+    /// Merged global catalog (`registry_servers` overridden by `private_servers`).
+    /// Space-local `UserSpace` files are tracked separately in `user_space_servers`
+    /// so detaching a server in Space B never hides a Private Library or Registry
+    /// entry globally or bleeds Space B's config into Space A.
     servers: Arc<RwLock<HashMap<String, ServerDefinition>>>,
+    /// Registry bundle definitions keyed by server ID.
+    registry_servers: Arc<RwLock<HashMap<String, ServerDefinition>>>,
+    /// Private Library definitions keyed by server ID.
+    private_servers: Arc<RwLock<HashMap<String, ServerDefinition>>>,
+    /// Per-Space custom config definitions keyed by `(space_id, server_id)`.
+    user_space_servers: Arc<RwLock<HashMap<(String, String), ServerDefinition>>>,
     /// Path to user spaces directory (e.g. %LOCALAPPDATA%/mcpmux/spaces)
     spaces_dir: PathBuf,
     /// Path to app data directory (e.g. %LOCALAPPDATA%/mcpmux)
     data_dir: PathBuf,
+    /// Local private server definitions library
+    private_library: PrivateLibraryService,
     /// HTTP client for fetching from Registry API
     registry_client: Option<RegistryApiClient>,
     /// App settings service for persistent storage
@@ -60,10 +72,15 @@ impl ServerDiscoveryService {
     /// - `data_dir`: App data directory (e.g. %LOCALAPPDATA%/mcpmux)
     /// - `spaces_dir`: User spaces directory (e.g. %LOCALAPPDATA%/mcpmux/spaces)
     pub fn new(data_dir: PathBuf, spaces_dir: PathBuf) -> Self {
+        let private_library = PrivateLibraryService::new(data_dir.clone());
         Self {
             servers: Arc::new(RwLock::new(HashMap::new())),
+            registry_servers: Arc::new(RwLock::new(HashMap::new())),
+            private_servers: Arc::new(RwLock::new(HashMap::new())),
+            user_space_servers: Arc::new(RwLock::new(HashMap::new())),
             spaces_dir,
             data_dir,
+            private_library,
             registry_client: None,
             settings_service: None,
             last_refresh: Arc::new(RwLock::new(None)),
@@ -84,6 +101,11 @@ impl ServerDiscoveryService {
     pub fn with_settings_service(mut self, settings: Arc<AppSettingsService>) -> Self {
         self.settings_service = Some(settings);
         self
+    }
+
+    /// Access the local Private Library service.
+    pub fn private_library(&self) -> &PrivateLibraryService {
+        &self.private_library
     }
 
     /// Check if cache should be refreshed (> 5 minutes old)
@@ -229,7 +251,6 @@ impl ServerDiscoveryService {
     ///
     /// Uses ETag-based conditional fetching to avoid re-downloading unchanged bundles.
     pub async fn refresh(&self) -> anyhow::Result<()> {
-        let mut merged_servers = HashMap::new();
         let mut offline_mode = false;
 
         // Once bundles must be signed, only a cache saved from a verified
@@ -273,10 +294,10 @@ impl ServerDiscoveryService {
                     // Bundle unchanged - but we still need to ensure memory is populated
                     info!("Registry bundle unchanged (304 Not Modified)");
 
-                    // Check if in-memory cache is empty (e.g., after app restart)
+                    // Check if in-memory registry cache is empty (e.g., after app restart)
                     let memory_empty = {
-                        let servers = self.servers.read().await;
-                        servers.is_empty()
+                        let reg = self.registry_servers.read().await;
+                        reg.is_empty()
                     };
 
                     if memory_empty {
@@ -290,11 +311,12 @@ impl ServerDiscoveryService {
                             None
                         }
                     } else {
-                        // Memory already has data, just update timestamp
+                        // Memory already has registry data, just update timestamp
                         let mut last_refresh = self.last_refresh.write().await;
                         *last_refresh = Some(Instant::now());
 
-                        // Still need to reload user spaces in case they changed
+                        // Still reload private library and user spaces in case they changed
+                        self.reload_private_library().await;
                         self.reload_user_spaces().await;
 
                         return Ok(());
@@ -418,29 +440,36 @@ impl ServerDiscoveryService {
             *offline_lock = offline_mode;
         }
 
-        for server in base_servers {
-            merged_servers.insert(server.id.clone(), server);
-        }
-
-        // 3. Load User Spaces (highest priority - overrides everything)
-        match self.load_user_spaces().await {
-            Ok(user_servers) => {
-                info!("Loaded {} user-configured servers", user_servers.len());
-                for server in user_servers {
-                    if merged_servers.contains_key(&server.id) {
-                        info!("User configuration overriding server: {}", server.id);
-                    }
-                    merged_servers.insert(server.id.clone(), server);
-                }
+        // Update registry layer
+        {
+            let mut reg_map = HashMap::with_capacity(base_servers.len());
+            for server in base_servers {
+                reg_map.insert(server.id.clone(), server);
             }
-            Err(e) => error!("Failed to load user spaces: {}", e),
+            *self.registry_servers.write().await = reg_map;
         }
 
-        // 4. Update Cache
-        let mut lock = self.servers.write().await;
-        *lock = merged_servers;
+        // 3. Load Private Library layer (overrides Registry, reusable across Spaces)
+        match self.private_library.list().await {
+            Ok(private_servers) => {
+                info!("Loaded {} private library servers", private_servers.len());
+                let mut priv_map = HashMap::with_capacity(private_servers.len());
+                for server in private_servers {
+                    priv_map.insert(server.id.clone(), server);
+                }
+                *self.private_servers.write().await = priv_map;
+            }
+            Err(e) => error!("Failed to load private library: {}", e),
+        }
 
-        // 5. Update refresh timestamp ONLY if we got a bundle
+        // 4. Load per-Space user configs into their own isolated map (never overwriting
+        //    the global Registry/Private Library catalog).
+        self.reload_user_spaces().await;
+
+        // 5. Rebuild merged global catalog (`Registry` overridden by `PrivateLibrary`)
+        self.rebuild_catalog().await;
+
+        // 6. Update refresh timestamp ONLY if we got a bundle
         // This ensures we retry on next request if both API and disk cache failed
         if got_bundle {
             let mut last_refresh = self.last_refresh.write().await;
@@ -460,28 +489,81 @@ impl ServerDiscoveryService {
         Ok(())
     }
 
-    /// Reload only user spaces (called when bundle is unchanged via 304)
-    async fn reload_user_spaces(&self) {
-        // Get current servers (registry servers from cache)
-        let mut servers = self.servers.read().await.clone();
+    /// Rebuild the merged global catalog from the Registry and Private Library layers.
+    async fn rebuild_catalog(&self) {
+        let reg = self.registry_servers.read().await;
+        let priv_lib = self.private_servers.read().await;
 
-        // Remove existing user space servers (they might have changed)
-        servers.retain(|_, s| !matches!(s.source, ServerSource::UserSpace { .. }));
+        let mut merged = HashMap::with_capacity(reg.len() + priv_lib.len());
+        for (id, server) in reg.iter() {
+            merged.insert(id.clone(), server.clone());
+        }
+        for (id, server) in priv_lib.iter() {
+            merged.insert(id.clone(), server.clone());
+        }
+        *self.servers.write().await = merged;
+    }
 
-        // Load fresh user spaces
+    /// Reload private library and rebuild the merged catalog (restoring any
+    /// previously shadowed Registry entries when a Private Library entry is deleted).
+    pub async fn reload_private_library(&self) {
+        match self.private_library.list().await {
+            Ok(private_servers) => {
+                info!("Reloaded {} private library servers", private_servers.len());
+                let mut priv_map = HashMap::with_capacity(private_servers.len());
+                for server in private_servers {
+                    priv_map.insert(server.id.clone(), server);
+                }
+                *self.private_servers.write().await = priv_map;
+            }
+            Err(e) => error!("Failed to reload private library: {}", e),
+        }
+
+        self.rebuild_catalog().await;
+    }
+
+    /// Reload per-Space user configs into `user_space_servers` without mutating
+    /// the global Registry / Private Library catalog.
+    pub async fn reload_user_spaces(&self) {
         match self.load_user_spaces().await {
             Ok(user_servers) => {
                 info!("Reloaded {} user-configured servers", user_servers.len());
+                let mut map = HashMap::with_capacity(user_servers.len());
                 for server in user_servers {
-                    servers.insert(server.id.clone(), server);
+                    if let ServerSource::UserSpace { ref space_id, .. } = server.source {
+                        map.insert((space_id.clone(), server.id.clone()), server);
+                    }
                 }
+                *self.user_space_servers.write().await = map;
             }
             Err(e) => error!("Failed to reload user spaces: {}", e),
         }
+    }
 
-        // Update cache
-        let mut lock = self.servers.write().await;
-        *lock = servers;
+    /// Read all user-space custom server definitions from `<spaces_dir>/*.json`.
+    pub async fn list_user_space_definitions(&self) -> anyhow::Result<Vec<ServerDefinition>> {
+        let defs = self.load_user_spaces().await?;
+        let mut map = HashMap::with_capacity(defs.len());
+        for server in &defs {
+            if let ServerSource::UserSpace { ref space_id, .. } = server.source {
+                map.insert((space_id.clone(), server.id.clone()), server.clone());
+            }
+        }
+        *self.user_space_servers.write().await = map;
+        Ok(defs)
+    }
+
+    /// Look up a Space-local custom server definition without leaking across Spaces.
+    pub async fn get_user_space_definition(
+        &self,
+        space_id: &str,
+        server_id: &str,
+    ) -> Option<ServerDefinition> {
+        self.user_space_servers
+            .read()
+            .await
+            .get(&(space_id.to_string(), server_id.to_string()))
+            .cloned()
     }
 
     async fn load_user_spaces(&self) -> anyhow::Result<Vec<ServerDefinition>> {
@@ -774,5 +856,87 @@ mod tests {
             service.refresh().await.unwrap();
             assert_eq!(ids(&service).await, ["verified"]);
         }
+    }
+
+    #[tokio::test]
+    async fn detaching_to_user_space_never_hides_private_library_and_deleting_restores_registry() {
+        use crate::domain::{HostingType, TransportConfig, TransportMetadata};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (pair, public) = key_pair();
+        let registry = MockRegistry::start().await;
+        let (body, signature) = signed(&pair, &bundle_data("shared-id"));
+        registry.serve(|s| {
+            s.body = body;
+            s.signature = Some(signature);
+        });
+
+        let service = service_with(dir.path(), &registry.url, vec![public]);
+        service.refresh().await.unwrap();
+        assert!(matches!(
+            service.get("shared-id").await.unwrap().source,
+            ServerSource::Registry { .. }
+        ));
+
+        // 1. Saving a Private Library server with the same ID shadows Registry.
+        let priv_def = ServerDefinition {
+            id: "shared-id".to_string(),
+            name: "Private Override".to_string(),
+            description: None,
+            alias: None,
+            auth: None,
+            icon: None,
+            transport: TransportConfig::Stdio {
+                command: "echo".to_string(),
+                args: vec!["private".to_string()],
+                env: HashMap::new(),
+                metadata: TransportMetadata::default(),
+            },
+            categories: vec![],
+            publisher: None,
+            source: ServerSource::PrivateLibrary,
+            badges: vec![],
+            hosting_type: HostingType::Local,
+            license: None,
+            license_url: None,
+            installation: None,
+            capabilities: None,
+            sponsored: None,
+            media: None,
+            changelog_url: None,
+        };
+        service.private_library().save(priv_def).await.unwrap();
+        service.reload_private_library().await;
+        assert_eq!(
+            service.get("shared-id").await.unwrap().source,
+            ServerSource::PrivateLibrary
+        );
+
+        // 2. Writing a Space-local override for Space B must NOT overwrite or hide
+        //    the global Private Library entry in `list()` / `get()`.
+        let spaces_dir = dir.path().join("spaces");
+        std::fs::create_dir_all(&spaces_dir).unwrap();
+        std::fs::write(
+            spaces_dir.join("space-b.json"),
+            r#"{"mcpServers":{"shared-id":{"command":"echo","args":["space-b"]}}}"#,
+        )
+        .unwrap();
+        service.reload_user_spaces().await;
+        let global = service.get("shared-id").await.unwrap();
+        assert_eq!(global.source, ServerSource::PrivateLibrary);
+        assert_eq!(global.name, "Private Override");
+        assert!(service
+            .get_user_space_definition("space-b", "shared-id")
+            .await
+            .is_some());
+
+        // 3. Deleting the Private Library entry immediately restores the shadowed
+        //    Registry server without needing a full bundle re-fetch.
+        assert!(service.private_library().delete("shared-id").await.unwrap());
+        service.reload_private_library().await;
+        assert!(matches!(
+            service.get("shared-id").await.unwrap().source,
+            ServerSource::Registry { .. }
+        ));
     }
 }

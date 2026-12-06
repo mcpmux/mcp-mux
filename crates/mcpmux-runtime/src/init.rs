@@ -203,6 +203,9 @@ impl RuntimeBuilder {
                 tracing::warn!(error = %e, "[runtime] could not restrict database file permissions");
             }
         }
+        if let Err(e) = crate::private_dir::restrict_file(&data_dir.join("private-library.json")) {
+            tracing::warn!(error = %e, "[runtime] could not restrict private-library.json permissions");
+        }
 
         let repositories = Repositories::new(database.clone(), encryptor.clone());
 

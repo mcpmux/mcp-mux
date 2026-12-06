@@ -217,10 +217,12 @@ fn apply_state_dir_env(
         return;
     };
 
+    let safe_space = mcpmux_core::ServerLogManager::sanitize_server_id(&installed.space_id);
+    let safe_server = mcpmux_core::ServerLogManager::sanitize_server_id(&installed.server_id);
     let state_dir = base_state_dir
         .join("stdio")
-        .join(&installed.space_id)
-        .join(&installed.server_id);
+        .join(safe_space)
+        .join(safe_server);
 
     resolved_env.insert(
         MCP_STATE_DIR_ENV.to_string(),

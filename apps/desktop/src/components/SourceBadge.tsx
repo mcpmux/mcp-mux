@@ -32,6 +32,16 @@ export function SourceBadge({ source, className = '' }: SourceBadgeProps) {
         </span>
       );
 
+    case 'private_library':
+      return (
+        <span
+          className={`inline-flex items-center px-2 py-0.5 rounded text-xs font-medium bg-purple-100 text-purple-800 dark:bg-purple-900 dark:text-purple-200 ${className}`}
+          title="Installed from your Private Library"
+        >
+          Private
+        </span>
+      );
+
     case 'user_config':
       return (
         <span
@@ -70,6 +80,7 @@ export function getUninstallLabel(source: InstallationSource | undefined): strin
       return 'Remove from Config';
     case 'manual_entry':
       return 'Remove';
+    case 'private_library':
     case 'registry':
     default:
       return 'Uninstall';
@@ -85,6 +96,9 @@ export function getUninstallConfirmMessage(
 ): string {
   if (source?.type === 'user_config') {
     return `This will remove "${serverName}" from your config file. You can re-add it by editing the config file.`;
+  }
+  if (source?.type === 'private_library') {
+    return `Are you sure you want to uninstall "${serverName}" from this Space? Your Private Library definition will remain intact.`;
   }
   return `Are you sure you want to uninstall "${serverName}"? You can reinstall it from the registry.`;
 }

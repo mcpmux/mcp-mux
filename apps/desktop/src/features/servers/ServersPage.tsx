@@ -22,6 +22,7 @@ import {
   Compass,
   ArrowRight,
   ArrowDownAZ,
+  Key,
 } from 'lucide-react';
 import { PageHeader } from '@mcpmux/ui';
 import { ServerActionMenu } from './ServerActionMenu';
@@ -34,6 +35,14 @@ import type {
 } from '../../types/registry';
 import type { ServerFeature } from '@/lib/api/serverFeatures';
 import { listServerFeaturesByServer } from '@/lib/api/serverFeatures';
+import { getGatewayStatus } from '@/lib/api/gateway';
+import { discoverServers, listInstalledServers } from '@/lib/api/registry';
+import {
+  findPriorCredential,
+  fillEmptyCredentialValues,
+  getPriorCredentialValues,
+  type PriorCredentialSummary,
+} from '@/lib/api/credentials';
 import type { ConnectionStatus, ServerStatusResponse } from '@/lib/api/serverManager';
 import { getServerStatuses as fetchServerStatuses } from '@/lib/api/serverManager';
 import { useViewSpace, useNavigateTo } from '@/stores';
@@ -43,6 +52,7 @@ import { useGatewayEvents, useDomainEvents } from '@/hooks/useDomainEvents';
 import type { GatewayChangedPayload, ServerChangedPayload } from '@/hooks/useDomainEvents';
 import type { FeaturesUpdatedEvent } from '@/lib/api/serverManager';
 import { ServerLogViewer } from '@/components/ServerLogViewer';
+import { ServerIcon } from '@/components/ServerIcon';
 import { ConfigEditorModal } from '@/components/ConfigEditorModal';
 import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
 import { SourceBadge } from '@/components/SourceBadge';
@@ -187,6 +197,7 @@ export function ServersPage() {
     argsAppend: [],
     extraHeaders: {},
   });
+  const [priorCredential, setPriorCredential] = useState<PriorCredentialSummary | null>(null);
 
   // Features state
   const [serverFeatures, setServerFeatures] = useState<Record<string, ServerFeature[]>>({});
@@ -312,8 +323,12 @@ export function ServersPage() {
         return;
       }
 
-      // Reload server list when a server is installed or uninstalled
-      if (payload.action === 'installed' || payload.action === 'uninstalled') {
+      // Reload server list when a server is installed, uninstalled, or updated
+      if (
+        payload.action === 'installed' ||
+        payload.action === 'uninstalled' ||
+        payload.action === 'config_updated'
+      ) {
         console.log('[ServersPage] Server lifecycle event:', payload.action, payload.server_id);
         loadData();
       }
@@ -331,9 +346,9 @@ export function ServersPage() {
       // Use allSettled so we can show installed servers even if registry is offline
       const [installedResult, gatewayResult, definitionsResult, statusesResult] =
         await Promise.allSettled([
-          import('@/lib/api/registry').then((m) => m.listInstalledServers(viewSpace?.id)),
-          import('@/lib/api/gateway').then((m) => m.getGatewayStatus(viewSpace?.id)),
-          import('@/lib/api/registry').then((m) => m.discoverServers()),
+          listInstalledServers(viewSpace?.id),
+          getGatewayStatus(viewSpace?.id),
+          discoverServers(),
           viewSpace?.id
             ? fetchServerStatuses(viewSpace.id)
             : Promise.resolve({} as Record<string, ServerStatusResponse>),
@@ -360,14 +375,21 @@ export function ServersPage() {
       let mergedServers: ServerViewModel[];
 
       if (definitions.length > 0) {
-        // Normal case: merge definitions with states
-        const allMerged = mergeDefinitionsWithStates(definitions, installed);
+        // Space-local `user_config` servers own their own cached_definition and must
+        // never be overwritten by global Registry/Private Library catalog entries.
+        const spaceLocalInstalled = installed.filter((s) => s.source?.type === 'user_config');
+        const catalogBackedInstalled = installed.filter((s) => s.source?.type !== 'user_config');
+
+        const allMerged = mergeDefinitionsWithStates(definitions, catalogBackedInstalled);
         mergedServers = allMerged.filter((s) => s.is_installed);
 
-        // Handle installed servers not present in registry definitions
-        // (e.g., registry changed, using different registry, or servers installed from user config)
+        // Handle catalog-backed installed servers not present in definitions
+        // plus all Space-local user_config servers using their own cached definitions.
         const matchedServerIds = new Set(mergedServers.map((s) => s.id));
-        const unmatchedInstalled = installed.filter((s) => !matchedServerIds.has(s.server_id));
+        const unmatchedInstalled = [
+          ...catalogBackedInstalled.filter((s) => !matchedServerIds.has(s.server_id)),
+          ...spaceLocalInstalled,
+        ];
         if (unmatchedInstalled.length > 0) {
           const offlineViewModels = unmatchedInstalled.map((state) =>
             createOfflineServerViewModel(state)
@@ -690,6 +712,7 @@ export function ServersPage() {
         argsAppend: [],
         extraHeaders: {},
       });
+      setPriorCredential(null);
 
       // Only enable if requested (from Enable flow)
       if (shouldEnable && !server.enabled) {
@@ -737,6 +760,93 @@ export function ServersPage() {
       argsAppend: [],
       extraHeaders: {},
     });
+    setPriorCredential(null);
+  };
+
+  // Check for reusable credentials from other spaces when config modal opens (Issue #227)
+  useEffect(() => {
+    if (!configModal.open || !configModal.server || !viewSpace?.id) {
+      setPriorCredential(null);
+      return;
+    }
+
+    const server = configModal.server;
+    const serverInputs = server.transport.metadata?.inputs ?? [];
+    if (serverInputs.length === 0) {
+      setPriorCredential(null);
+      return;
+    }
+
+    // Only look for prior credentials covering input fields that are currently empty
+    const emptyInputIds = serverInputs
+      .filter((input: InputDefinition) => !configModal.inputValues[input.id]?.trim())
+      .map((input: InputDefinition) => input.id);
+
+    if (emptyInputIds.length === 0) {
+      setPriorCredential(null);
+      return;
+    }
+
+    let active = true;
+    findPriorCredential(viewSpace.id, server.id, emptyInputIds)
+      .then((summary) => {
+        if (!active) return;
+        const hasOverlap =
+          summary !== null &&
+          summary.available_keys.some((key) => emptyInputIds.includes(key));
+        setPriorCredential(hasOverlap ? summary : null);
+      })
+      .catch((err) => {
+        console.warn('[ServersPage] Failed to look for prior credentials:', err);
+      });
+
+    return () => {
+      active = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [configModal.open, configModal.server?.id, viewSpace?.id]);
+
+  // Handle clicking "Use" on prior credential nudge
+  const handleUsePriorCredential = async () => {
+    if (!priorCredential || !configModal.server) return;
+    const serverInputs = configModal.server.transport.metadata?.inputs ?? [];
+    const declaredInputIds = serverInputs.map((input: InputDefinition) => input.id);
+    const emptyInputIds = declaredInputIds.filter(
+      (id) => !configModal.inputValues[id]?.trim()
+    );
+    if (emptyInputIds.length === 0) {
+      setPriorCredential(null);
+      return;
+    }
+
+    try {
+      const priorValues = await getPriorCredentialValues(
+        priorCredential.source_space_id,
+        configModal.server.id,
+        emptyInputIds
+      );
+      const nextValues = fillEmptyCredentialValues(
+        configModal.inputValues,
+        priorValues,
+        declaredInputIds
+      );
+      const filledCount = emptyInputIds.filter((id) => Boolean(nextValues[id]?.trim())).length;
+
+      setConfigModal((prev) => ({
+        ...prev,
+        inputValues: fillEmptyCredentialValues(prev.inputValues, priorValues, declaredInputIds),
+      }));
+      setPriorCredential(null);
+
+      if (filledCount > 0) {
+        showToast(
+          `Applied credentials from Space "${priorCredential.source_space_name}"`,
+          'success'
+        );
+      }
+    } catch (err) {
+      showToast(`Failed to reuse credential: ${err}`, 'error');
+    }
   };
 
   // Cancel OAuth flow - uses new ServerManager v2
@@ -795,6 +905,58 @@ export function ServersPage() {
       await uninstallServer(server.id, viewSpace?.id ?? '');
       await loadData();
       showToast(`${server.name} ${actionLabel.toLowerCase()}ed`, 'success');
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handleCustomizeForSpace = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`customize-${server.id}`);
+    try {
+      const { detachServerToSpaceConfig } = await import('@/lib/api/privateLibrary');
+      await detachServerToSpaceConfig(viewSpace.id, server.id);
+      await loadData();
+      showToast(
+        `${server.name} detached to this Space's config file (future library updates will not overwrite it)`,
+        'info'
+      );
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handlePromoteToLibrary = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`promote-${server.id}`);
+    try {
+      const { importSpaceCustomServer } = await import('@/lib/api/privateLibrary');
+      const definition: ServerDefinition = {
+        id: server.id,
+        name: server.name,
+        description: server.description,
+        alias: server.alias,
+        auth: server.auth,
+        icon: server.icon,
+        transport: server.transport,
+        categories: server.categories?.length ? server.categories : ['private'],
+        publisher: server.publisher,
+        source: { type: 'PrivateLibrary' },
+        hosting_type: server.hosting_type,
+      };
+      await importSpaceCustomServer({
+        spaceId: viewSpace.id,
+        originalServerId: server.id,
+        definition,
+        linkSpace: true,
+        propagate: false,
+      });
+      await loadData();
+      showToast(`${server.name} saved to My Library and linked to this Space`, 'success');
     } catch (e) {
       showToast(String(e), 'error');
     } finally {
@@ -1049,19 +1211,7 @@ export function ServersPage() {
                       )}
 
                       <div className="flex items-center justify-center text-3xl">
-                        {server.icon?.startsWith('http') ? (
-                          <img
-                            src={server.icon}
-                            alt=""
-                            className="h-8 w-8 object-contain"
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                              e.currentTarget.parentElement!.append(document.createTextNode('📦'));
-                            }}
-                          />
-                        ) : (
-                          server.icon || '📦'
-                        )}
+                        <ServerIcon icon={server.icon} className="h-8 w-8 object-contain" />
                       </div>
                       <div>
                         <div className="font-medium">{server.name}</div>
@@ -1320,6 +1470,17 @@ export function ServersPage() {
                         onViewDefinition={() =>
                           setDefinitionServer({ id: server.id, name: server.name })
                         }
+                        onCustomizeForSpace={
+                          server.installation_source?.type === 'private_library' ||
+                          server.installation_source?.type === 'registry'
+                            ? () => handleCustomizeForSpace(server)
+                            : undefined
+                        }
+                        onPromoteToLibrary={
+                          server.installation_source?.type === 'user_config'
+                            ? () => handlePromoteToLibrary(server)
+                            : undefined
+                        }
                         onUninstall={() => handleUninstall(server)}
                       />
                     </div>
@@ -1474,6 +1635,42 @@ export function ServersPage() {
 
             {/* Scrollable body — the footer below stays pinned (#163) */}
             <div className="flex-1 space-y-4 overflow-y-auto px-6 pb-4">
+              {/* Prior Credential Reuse Nudge (Issue #227) */}
+              {priorCredential &&
+                priorCredential.available_keys.some(
+                  (key) => !configModal.inputValues[key]?.trim()
+                ) && (
+                <div
+                  className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
+                  data-testid="prior-credential-nudge"
+                >
+                  <div className="flex min-w-0 items-center gap-2.5">
+                    <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
+                    <span className="truncate">
+                      You have credentials in{' '}
+                      <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
+                    </span>
+                  </div>
+                  <div className="flex shrink-0 items-center gap-2">
+                    <button
+                      type="button"
+                      onClick={handleUsePriorCredential}
+                      className="btn btn-sm btn-primary"
+                      data-testid="prior-credential-use-btn"
+                    >
+                      Use
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPriorCredential(null)}
+                      className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
+                      data-testid="prior-credential-dismiss-btn"
+                    >
+                      Not now
+                    </button>
+                  </div>
+                </div>
+              )}
               {(configModal.server.transport.metadata?.inputs ?? []).map(
                 (input: InputDefinition) => {
                   const obtainUrl = input.obtain_url || input.obtain?.url;

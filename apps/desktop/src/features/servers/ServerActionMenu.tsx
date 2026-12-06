@@ -11,7 +11,17 @@
  */
 
 import { useState, useRef, useEffect } from 'react';
-import { MoreVertical, Settings, RefreshCw, RotateCcw, FileText, Code, Trash2 } from 'lucide-react';
+import {
+  MoreVertical,
+  Settings,
+  RefreshCw,
+  RotateCcw,
+  FileText,
+  Code,
+  Trash2,
+  FileJson,
+  Lock,
+} from 'lucide-react';
 
 export interface ServerActionMenuProps {
   serverId: string;
@@ -25,6 +35,8 @@ export interface ServerActionMenuProps {
   onReconnect: () => void;
   onViewLogs: () => void;
   onViewDefinition: () => void;
+  onCustomizeForSpace?: () => void;
+  onPromoteToLibrary?: () => void;
   onUninstall: () => void;
 }
 
@@ -40,6 +52,8 @@ export function ServerActionMenu({
   onReconnect,
   onViewLogs,
   onViewDefinition,
+  onCustomizeForSpace,
+  onPromoteToLibrary,
   onUninstall,
 }: ServerActionMenuProps) {
   const [isOpen, setIsOpen] = useState(false);
@@ -162,6 +176,30 @@ export function ServerActionMenu({
             <Code className="h-4 w-4 text-[rgb(var(--muted))]" />
             View Definition
           </button>
+
+          {onCustomizeForSpace && (
+            <button
+              onClick={() => handleAction(onCustomizeForSpace)}
+              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              role="menuitem"
+              data-testid={`customize-space-${serverId}`}
+            >
+              <FileJson className="h-4 w-4 text-[rgb(var(--muted))]" />
+              Customize in Space
+            </button>
+          )}
+
+          {onPromoteToLibrary && (
+            <button
+              onClick={() => handleAction(onPromoteToLibrary)}
+              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              role="menuitem"
+              data-testid={`promote-library-${serverId}`}
+            >
+              <Lock className="h-4 w-4 text-purple-500" />
+              Save to My Library
+            </button>
+          )}
 
           {/* Separator */}
           <div className="my-1 border-t border-[rgb(var(--border-subtle))]" />

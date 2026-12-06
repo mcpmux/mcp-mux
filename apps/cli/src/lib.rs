@@ -3,17 +3,18 @@
 pub mod args;
 pub mod client;
 
+use std::collections::HashMap;
 use std::io::IsTerminal;
 use std::process::ExitCode;
 
 use anyhow::{bail, Result};
-use mcpmux_control::Method;
+use mcpmux_control::{Method, ServersCreateParams};
 use serde_json::{json, Value};
 
 use args::{
     BaseDirsCommand, Cli, ClientsCommand, Command, ConfigCommand, DaemonCommand,
-    FeatureSetsCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand, SpacesCommand,
-    WorkspaceCommand, WorkspacesCommand,
+    FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
+    SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
 use client::ControlClient;
 
@@ -90,6 +91,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::FeatureSets { command } => run_feature_sets(&mut client, &cli, command).await?,
         Command::Servers { command } => run_servers(&mut client, &cli, command).await?,
         Command::Registry { command } => run_registry(&mut client, &cli, command).await?,
+        Command::Library { command } => run_library(&mut client, &cli, command).await?,
         Command::Workspaces { command } => run_workspaces(&mut client, &cli, command).await?,
         Command::Clients { command } => run_clients(&mut client, &cli, command).await?,
         Command::Config { command } => run_config(&mut client, &cli, command).await?,
@@ -302,6 +304,26 @@ async fn run_servers(
                 .await?;
             emit(&cli.output, &value, render_installed_ref)
         }
+        ServersCommand::Create(args) => {
+            let params = build_servers_create_params(
+                &args.server_id,
+                args.space.as_deref(),
+                args.file.as_deref(),
+                args.name.as_deref(),
+                args.description.as_deref(),
+                args.alias.as_deref(),
+                args.icon.as_deref(),
+                args.command.as_deref(),
+                &args.args,
+                &args.env,
+                args.url.as_deref(),
+                &args.headers,
+                &args.inputs,
+                args.enable,
+            )?;
+            let value = client.call(Method::ServersCreate, params).await?;
+            emit(&cli.output, &value, render_installed_ref)
+        }
         ServersCommand::Configure {
             server_id,
             space,
@@ -397,6 +419,105 @@ async fn run_registry(
                 )
                 .await?;
             emit(&cli.output, &value, render_registry)
+        }
+    }
+}
+
+async fn run_library(
+    client: &mut ControlClient,
+    cli: &Cli,
+    command: &LibraryCommand,
+) -> Result<()> {
+    match command {
+        LibraryCommand::List => {
+            let value = client.call(Method::LibraryList, json!({})).await?;
+            emit(&cli.output, &value, render_library)
+        }
+        LibraryCommand::Save { file, no_propagate } => {
+            const MAX_LIBRARY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+            let meta = std::fs::metadata(file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            if meta.len() > MAX_LIBRARY_FILE_BYTES {
+                bail!(
+                    "{} exceeds maximum allowed size ({MAX_LIBRARY_FILE_BYTES} bytes)",
+                    file.display()
+                );
+            }
+            let raw = std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            let definition: Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", file.display()))?;
+
+            if !cli.yes {
+                let id = definition
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unnamed>");
+                let name = definition
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id);
+                let transport = definition.get("transport").unwrap_or(&definition);
+                let target = if let Some(cmd) = transport.get("command").and_then(|v| v.as_str()) {
+                    let args: Vec<&str> = transport
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default();
+                    let env_names: Vec<&str> = transport
+                        .get("env")
+                        .and_then(|v| v.as_object())
+                        .map(|m| m.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    format!(
+                        "stdio: {} {} (env keys: [{}])",
+                        cmd,
+                        args.join(" "),
+                        env_names.join(", ")
+                    )
+                } else if let Some(url) = transport.get("url").and_then(|v| v.as_str()) {
+                    let header_names: Vec<&str> = transport
+                        .get("headers")
+                        .and_then(|v| v.as_object())
+                        .map(|m| m.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    format!("http: {url} (headers: [{}])", header_names.join(", "))
+                } else {
+                    "unknown transport".to_string()
+                };
+                let preview = format!(
+                    "will save private server '{id}' ({name})\n  {target}\n  propagate to linked spaces: {}",
+                    !no_propagate
+                );
+                match cli.output {
+                    OutputMode::Human => println!("{preview}"),
+                    OutputMode::Json => eprintln!("{preview}"),
+                }
+            }
+            let action = if *no_propagate {
+                "save this server to the private library"
+            } else {
+                "save this server to the private library and reconnect linked enabled spaces"
+            };
+            confirm(cli, action)?;
+
+            let value = client
+                .call(
+                    Method::LibrarySave,
+                    json!({
+                        "definition": definition,
+                        "propagate": !no_propagate,
+                    }),
+                )
+                .await?;
+            emit(&cli.output, &value, render_library_saved)
+        }
+        LibraryCommand::Delete { server_id } => {
+            confirm(cli, &format!("delete private server {server_id}"))?;
+            let value = client
+                .call(Method::LibraryDelete, json!({ "server_id": server_id }))
+                .await?;
+            emit(&cli.output, &value, render_mutation)
         }
     }
 }
@@ -566,6 +687,152 @@ async fn run_config(client: &mut ControlClient, cli: &Cli, command: &ConfigComma
 /// operator's current directory.
 fn daemon_side_path(path: &std::path::Path) -> Result<std::path::PathBuf> {
     std::path::absolute(path).map_err(|e| anyhow::anyhow!("cannot resolve {}: {e}", path.display()))
+}
+
+fn parse_key_val(raw: &str, flag: &str) -> Result<(String, String)> {
+    let Some((key, value)) = raw.split_once('=') else {
+        bail!("{flag} must be KEY=VALUE, got '{raw}'");
+    };
+    if key.is_empty() {
+        bail!("{flag} key cannot be empty in '{raw}'");
+    }
+    Ok((key.to_string(), value.to_string()))
+}
+
+fn read_string_field(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => Ok(Some(s.clone())),
+        Some(_) => bail!("field '{key}' in server file must be a string"),
+    }
+}
+
+fn read_string_list(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Vec<String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| anyhow::anyhow!("field '{key}' entries must be strings"))
+            })
+            .collect(),
+        Some(_) => bail!("field '{key}' in server file must be an array of strings"),
+    }
+}
+
+fn read_string_map(
+    obj: &serde_json::Map<String, Value>,
+    key: &str,
+) -> Result<HashMap<String, String>> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(HashMap::new()),
+        Some(Value::Object(map)) => map
+            .iter()
+            .map(|(k, v)| {
+                v.as_str()
+                    .map(|s| (k.clone(), s.to_string()))
+                    .ok_or_else(|| anyhow::anyhow!("field '{key}.{k}' must be a string"))
+            })
+            .collect(),
+        Some(_) => bail!("field '{key}' in server file must be a JSON object"),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_servers_create_params(
+    server_id: &str,
+    space_id: Option<&str>,
+    file: Option<&std::path::Path>,
+    name: Option<&str>,
+    description: Option<&str>,
+    alias: Option<&str>,
+    icon: Option<&str>,
+    command: Option<&str>,
+    args: &[String],
+    env: &[String],
+    url: Option<&str>,
+    headers: &[String],
+    inputs: &[String],
+    enable: bool,
+) -> Result<ServersCreateParams> {
+    let mut params = ServersCreateParams {
+        server_id: server_id.to_string(),
+        space_id: space_id.map(str::to_string),
+        enable,
+        ..Default::default()
+    };
+
+    if let Some(file) = file {
+        let raw = std::fs::read_to_string(file)
+            .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+        let parsed: Value = serde_json::from_str(&raw)
+            .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", file.display()))?;
+        let obj = parsed
+            .as_object()
+            .ok_or_else(|| anyhow::anyhow!("{} must contain a JSON object", file.display()))?;
+        if obj.contains_key("mcpServers") {
+            bail!(
+                "{} looks like a full mcpServers document; use `mcpmux-cli config import` or pass a single server object",
+                file.display()
+            );
+        }
+        params.name = read_string_field(obj, "name")?;
+        params.description = read_string_field(obj, "description")?;
+        params.alias = read_string_field(obj, "alias")?;
+        params.icon = read_string_field(obj, "icon")?;
+        params.command = read_string_field(obj, "command")?;
+        params.args = read_string_list(obj, "args")?;
+        params.env = read_string_map(obj, "env")?;
+        params.url = read_string_field(obj, "url")?;
+        params.headers = read_string_map(obj, "headers")?;
+        params.inputs = read_string_map(obj, "inputs")?;
+    }
+
+    if let Some(name) = name {
+        params.name = Some(name.to_string());
+    }
+    if let Some(description) = description {
+        params.description = Some(description.to_string());
+    }
+    if let Some(alias) = alias {
+        params.alias = Some(alias.to_string());
+    }
+    if let Some(icon) = icon {
+        params.icon = Some(icon.to_string());
+    }
+    if let Some(command) = command {
+        params.command = Some(command.to_string());
+    }
+    if !args.is_empty() {
+        params.args = args.to_vec();
+    }
+    for item in env {
+        let (k, v) = parse_key_val(item, "--env")?;
+        params.env.insert(k, v);
+    }
+    if let Some(url) = url {
+        params.url = Some(url.to_string());
+    }
+    for item in headers {
+        let (k, v) = parse_key_val(item, "--header")?;
+        params.headers.insert(k, v);
+    }
+    for item in inputs {
+        let (k, v) = parse_key_val(item, "--input")?;
+        params.inputs.insert(k, v);
+    }
+
+    match (&params.command, &params.url) {
+        (Some(_), Some(_)) => bail!("specify either --command or --url, not both"),
+        (None, None) => bail!("specify either --command (stdio) or --url (http)"),
+        (Some(cmd), None) if cmd.trim().is_empty() => bail!("--command cannot be empty"),
+        (None, Some(u)) if u.trim().is_empty() => bail!("--url cannot be empty"),
+        _ => {}
+    }
+
+    Ok(params)
 }
 
 async fn run_workspace(
@@ -1103,6 +1370,39 @@ fn render_mutation(value: &Value) -> Result<()> {
     Ok(())
 }
 
+fn render_library(value: &Value) -> Result<()> {
+    for server in as_array(value) {
+        let transport = server
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        println!(
+            "{}  {}  ({})",
+            str_at(server, "id"),
+            str_at(server, "name"),
+            transport
+        );
+    }
+    Ok(())
+}
+
+fn render_library_saved(value: &Value) -> Result<()> {
+    let def = value.get("definition").unwrap_or(value);
+    let propagated = value
+        .get("propagated_spaces")
+        .map(as_array)
+        .unwrap_or_default()
+        .len();
+    println!(
+        "{}  {}  (propagated_spaces={})",
+        str_at(def, "id"),
+        str_at(def, "name"),
+        propagated
+    );
+    Ok(())
+}
+
 // =============================================================================
 // `daemon restart` — stop the running daemon and re-exec it with the same
 // arguments. Unix-only because we read /proc/<pid>/{exe,cmdline,environ}.
@@ -1421,5 +1721,158 @@ mod tests {
 
         let absolute = std::env::temp_dir().join("servers.json");
         assert_eq!(daemon_side_path(&absolute).unwrap(), absolute);
+    }
+
+    #[test]
+    fn servers_create_parses_stdio_and_http_flags() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "create",
+            "my-stdio",
+            "--command",
+            "npx",
+            "--arg",
+            "-y",
+            "--arg",
+            "@scope/pkg",
+            "--env",
+            "API_KEY=secret=val",
+            "--input",
+            "MODE=fast",
+            "--name",
+            "My Stdio",
+            "--alias",
+            "mystdio",
+            "--enable",
+        ])
+        .unwrap();
+
+        let Command::Servers {
+            command: ServersCommand::Create(create_args),
+        } = &cli.command
+        else {
+            panic!("expected ServersCommand::Create");
+        };
+
+        let params = build_servers_create_params(
+            &create_args.server_id,
+            create_args.space.as_deref(),
+            create_args.file.as_deref(),
+            create_args.name.as_deref(),
+            create_args.description.as_deref(),
+            create_args.alias.as_deref(),
+            create_args.icon.as_deref(),
+            create_args.command.as_deref(),
+            &create_args.args,
+            &create_args.env,
+            create_args.url.as_deref(),
+            &create_args.headers,
+            &create_args.inputs,
+            create_args.enable,
+        )
+        .unwrap();
+
+        assert_eq!(params.server_id, "my-stdio");
+        assert_eq!(params.command.as_deref(), Some("npx"));
+        assert_eq!(params.args, vec!["-y", "@scope/pkg"]);
+        assert_eq!(
+            params.env.get("API_KEY").map(String::as_str),
+            Some("secret=val")
+        );
+        assert_eq!(params.inputs.get("MODE").map(String::as_str), Some("fast"));
+        assert_eq!(params.name.as_deref(), Some("My Stdio"));
+        assert_eq!(params.alias.as_deref(), Some("mystdio"));
+        assert!(params.enable);
+    }
+
+    #[test]
+    fn servers_create_reads_file_and_rejects_mcp_servers_wrapper() {
+        let dir = std::env::temp_dir().join(format!("mcpmux-cli-create-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let entry_file = dir.join("entry.json");
+        std::fs::write(
+            &entry_file,
+            r#"{
+                "name": "Remote Server",
+                "url": "https://example.com/mcp",
+                "headers": { "Authorization": "Bearer file-tok" },
+                "inputs": { "TENANT": "acme" }
+            }"#,
+        )
+        .unwrap();
+
+        let params = build_servers_create_params(
+            "remote",
+            None,
+            Some(&entry_file),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &["X-Extra=1".to_string()],
+            &[],
+            false,
+        )
+        .unwrap();
+        assert_eq!(params.url.as_deref(), Some("https://example.com/mcp"));
+        assert_eq!(
+            params.headers.get("Authorization").map(String::as_str),
+            Some("Bearer file-tok")
+        );
+        assert_eq!(params.headers.get("X-Extra").map(String::as_str), Some("1"));
+        assert_eq!(
+            params.inputs.get("TENANT").map(String::as_str),
+            Some("acme")
+        );
+
+        let wrapper_file = dir.join("wrapper.json");
+        std::fs::write(&wrapper_file, r#"{"mcpServers":{"a":{"command":"echo"}}}"#).unwrap();
+        let err = build_servers_create_params(
+            "a",
+            None,
+            Some(&wrapper_file),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            &[],
+            None,
+            &[],
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("config import"), "{err}");
+
+        let both_err = build_servers_create_params(
+            "a",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            Some("echo"),
+            &[],
+            &[],
+            Some("https://example.com/mcp"),
+            &[],
+            &[],
+            false,
+        )
+        .unwrap_err();
+        assert!(both_err.to_string().contains("not both"), "{both_err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

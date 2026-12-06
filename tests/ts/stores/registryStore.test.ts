@@ -72,6 +72,7 @@ describe('registryStore', () => {
       displayServers: [],
       uiConfig: null,
       homeConfig: null,
+      sourceFilter: 'all',
       activeFilters: {},
       activeSort: 'recommended',
       searchQuery: '',
@@ -333,6 +334,32 @@ describe('registryStore', () => {
       useRegistryStore.getState().clearError();
 
       expect(useRegistryStore.getState().error).toBeNull();
+    });
+  });
+
+  describe('setSourceFilter', () => {
+    it('should filter servers by all, public, and private library sources', () => {
+      const publicServer = createTestServer('pub-1');
+      const privateServer = createTestServer('priv-1', {
+        source: { type: 'PrivateLibrary' },
+      });
+
+      useRegistryStore.setState({
+        servers: [publicServer, privateServer],
+        displayServers: [publicServer, privateServer],
+      });
+
+      useRegistryStore.getState().setSourceFilter('private');
+      expect(useRegistryStore.getState().displayServers.map((s) => s.id)).toEqual(['priv-1']);
+
+      useRegistryStore.getState().setSourceFilter('public');
+      expect(useRegistryStore.getState().displayServers.map((s) => s.id)).toEqual(['pub-1']);
+
+      useRegistryStore.getState().setSourceFilter('all');
+      expect(useRegistryStore.getState().displayServers.map((s) => s.id)).toEqual([
+        'pub-1',
+        'priv-1',
+      ]);
     });
   });
 });

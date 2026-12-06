@@ -16,12 +16,13 @@ use mcpmux_control::{
     ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse, DaemonStatus,
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
-    FeatureSetsUpdateParams, InstalledServerRef, LogsListParams, Method, PortResponse,
-    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope, ServersAddParams,
-    ServersAuthenticateParams, ServersConfigureParams, ServersFeaturesParams, ServersInspectParams,
-    ServersListParams, ServersRemoveParams, ServersTargetParams, SpacesCreateParams,
-    SpacesDeleteParams, SpacesGetParams, SpacesSetDefaultParams, WorkspaceConfigParams,
-    WorkspaceConfigResponse, WorkspacesBindParams, WorkspacesListParams, WorkspacesUnbindParams,
+    FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
+    LogsListParams, Method, PortResponse, PortSetParams, RegistryListParams, RegistrySearchParams,
+    RequestEnvelope, ServersAddParams, ServersAuthenticateParams, ServersConfigureParams,
+    ServersCreateParams, ServersFeaturesParams, ServersInspectParams, ServersListParams,
+    ServersRemoveParams, ServersTargetParams, SpacesCreateParams, SpacesDeleteParams,
+    SpacesGetParams, SpacesSetDefaultParams, WorkspaceConfigParams, WorkspaceConfigResponse,
+    WorkspacesBindParams, WorkspacesListParams, WorkspacesUnbindParams,
 };
 use mcpmux_core::{
     ConfigExporter, ConfigFormat, DomainEvent, EventSender, FeatureType, LogLevel, MemberMode,
@@ -253,7 +254,11 @@ pub async fn dispatch(
         Method::ServersFeatures => servers_features(state, params(request)?).await,
         Method::RegistryList => registry_list(state, params(request)?).await,
         Method::RegistrySearch => registry_search(state, params(request)?).await,
+        Method::LibraryList => library_list(state).await,
+        Method::LibrarySave => library_save(state, params(request)?).await,
+        Method::LibraryDelete => library_delete(state, params(request)?).await,
         Method::ServersAdd => servers_add(state, params(request)?).await,
+        Method::ServersCreate => servers_create(state, params(request)?).await,
         Method::ServersConfigure => servers_configure(state, params(request)?).await,
         Method::ServersEnable => servers_enable(state, params(request)?).await,
         Method::ServersDisable => servers_disable(state, params(request)?).await,
@@ -1230,6 +1235,7 @@ async fn registry_catalog(
             };
             let source = match &s.source {
                 mcpmux_core::ServerSource::UserSpace { .. } => "user_space",
+                mcpmux_core::ServerSource::PrivateLibrary => "private_library",
                 mcpmux_core::ServerSource::Bundled => "bundled",
                 mcpmux_core::ServerSource::Registry { .. } => "registry",
             };
@@ -1264,6 +1270,103 @@ async fn registry_search(
 ) -> Result<serde_json::Value, ApiError> {
     let catalog = registry_catalog(state, Some(&p.query), p.category.as_deref(), p.refresh).await?;
     Ok(serde_json::Value::Array(catalog))
+}
+
+async fn library_list(state: &ControlState) -> Result<serde_json::Value, ApiError> {
+    let servers = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .list()
+        .await?;
+    Ok(serde_json::to_value(servers).expect("ServerDefinition is serializable"))
+}
+
+async fn library_save(
+    state: &ControlState,
+    p: LibrarySaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let saved = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .save(p.definition)
+        .await
+        .map_err(|e| ApiError::invalid(e.to_string()))?;
+    state
+        .runtime
+        .server_discovery
+        .reload_private_library()
+        .await;
+
+    let mut propagated_spaces = Vec::new();
+    if p.propagate {
+        let updated = state
+            .server_app_service()
+            .propagate_private_definition(&saved)
+            .await?;
+        for installed in &updated {
+            propagated_spaces.push(installed.space_id.clone());
+            if installed.enabled {
+                if let Ok(space_uuid) = Uuid::parse_str(&installed.space_id) {
+                    let key = ServerKey::new(space_uuid, &installed.server_id);
+                    let _ = state.server_manager.cancel_auth(&key).await;
+                    state
+                        .pool_service
+                        .remove_instance(space_uuid, &installed.server_id);
+                    state.server_manager.set_connecting(&key).await;
+                    let transport = build_transport_config(
+                        &saved.transport,
+                        installed,
+                        Some(state.runtime.data_dir.as_path()),
+                    );
+                    let ctx =
+                        ConnectionContext::auto(space_uuid, installed.server_id.clone(), transport);
+                    match state.pool_service.connect_server(&ctx).await {
+                        ConnectionResult::Connected { features, .. } => {
+                            state.server_manager.set_connected(&key, features).await;
+                        }
+                        ConnectionResult::OAuthRequired { .. } => {
+                            state.server_manager.set_auth_required(&key, None).await;
+                            mark_unavailable(state, space_uuid, &installed.server_id).await;
+                        }
+                        ConnectionResult::Failed { error } => {
+                            state.server_manager.set_error(&key, error).await;
+                            mark_unavailable(state, space_uuid, &installed.server_id).await;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(json!({
+        "definition": saved,
+        "propagated_spaces": propagated_spaces,
+    }))
+}
+
+async fn library_delete(
+    state: &ControlState,
+    p: LibraryDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let deleted = state
+        .runtime
+        .server_discovery
+        .private_library()
+        .delete(&p.server_id)
+        .await?;
+    if deleted {
+        state
+            .runtime
+            .server_discovery
+            .reload_private_library()
+            .await;
+    }
+    Ok(json!({
+        "server_id": p.server_id,
+        "deleted": deleted,
+    }))
 }
 
 async fn servers_add(
@@ -1303,6 +1406,379 @@ async fn servers_add(
         space_id: installed.space_id,
         server_id: installed.server_id,
         enabled: installed.enabled,
+    })
+    .expect("InstalledServerRef is serializable"))
+}
+
+fn is_windows_reserved_name(id: &str) -> bool {
+    let stem = id.split('.').next().unwrap_or(id);
+    matches!(
+        stem,
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
+}
+
+fn validate_custom_server_params(p: &ServersCreateParams) -> Result<String, ApiError> {
+    let normalized_id = mcpmux_core::UserServerEntry::normalize_server_id(&p.server_id);
+    let valid_bounds = normalized_id
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric())
+        && normalized_id
+            .chars()
+            .last()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    if p.server_id.trim().is_empty()
+        || !valid_bounds
+        || normalized_id.contains("..")
+        || is_windows_reserved_name(&normalized_id)
+    {
+        return Err(ApiError::invalid(
+            "server_id must start and end with an alphanumeric character and must not contain '..' or a reserved device name",
+        ));
+    }
+
+    match (&p.command, &p.url) {
+        (Some(_), Some(_)) => {
+            return Err(ApiError::invalid(
+                "specify either command (stdio) or url (http), not both",
+            ));
+        }
+        (None, None) => {
+            return Err(ApiError::invalid(
+                "specify either command (stdio) or url (http)",
+            ));
+        }
+        (Some(command), None) => {
+            if command.trim().is_empty() {
+                return Err(ApiError::invalid("command cannot be empty"));
+            }
+            if !p.headers.is_empty() {
+                return Err(ApiError::invalid(
+                    "headers can only be used with an http url",
+                ));
+            }
+        }
+        (None, Some(raw_url)) => {
+            let trimmed = raw_url.trim();
+            if trimmed.is_empty() {
+                return Err(ApiError::invalid("url cannot be empty"));
+            }
+            if !trimmed.contains("${input:") {
+                let parsed = url::Url::parse(trimmed)
+                    .map_err(|e| ApiError::invalid(format!("invalid url '{trimmed}': {e}")))?;
+                if !matches!(parsed.scheme(), "http" | "https") {
+                    return Err(ApiError::invalid(format!(
+                        "url scheme must be http or https, got '{}'",
+                        parsed.scheme()
+                    )));
+                }
+            } else {
+                let lower = trimmed.to_ascii_lowercase();
+                if !(lower.starts_with("http://")
+                    || lower.starts_with("https://")
+                    || trimmed.starts_with("${input:"))
+                {
+                    return Err(ApiError::invalid("url must use http:// or https://"));
+                }
+            }
+            if !p.args.is_empty() || !p.env.is_empty() {
+                return Err(ApiError::invalid(
+                    "args and env can only be used with a stdio command",
+                ));
+            }
+        }
+    }
+
+    Ok(normalized_id)
+}
+
+fn space_file_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn write_space_file_atomically(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension(format!("json.tmp.{}", Uuid::new_v4()));
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        opts.open(&tmp)?
+    };
+    use std::io::Write;
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}
+
+async fn servers_create(
+    state: &ControlState,
+    p: ServersCreateParams,
+) -> Result<serde_json::Value, ApiError> {
+    let _space_guard = space_file_lock().lock().await;
+    let normalized_id = validate_custom_server_params(&p)?;
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+
+    if state
+        .runtime
+        .repositories
+        .installed_server
+        .get_by_server_id(&space.to_string(), &normalized_id)
+        .await?
+        .is_some()
+    {
+        return Err(ApiError::conflict(format!(
+            "server {normalized_id} is already installed in space {space}"
+        )));
+    }
+
+    let space_config =
+        mcpmux_core::get_space_config_path(&state.runtime.spaces_dir, &space.to_string())
+            .map_err(|e| ApiError::invalid(e.to_string()))?;
+
+    let (mut doc, backup) = if space_config.is_file() {
+        let raw = std::fs::read_to_string(&space_config).map_err(|e| {
+            ApiError::internal(format!("cannot read {}: {e}", space_config.display()))
+        })?;
+        let mut parsed: serde_json::Value = serde_json::from_str(&raw).map_err(|e| {
+            ApiError::internal(format!("{} is not valid JSON: {e}", space_config.display()))
+        })?;
+        let obj = parsed.as_object_mut().ok_or_else(|| {
+            ApiError::internal(format!(
+                "{} root must be a JSON object",
+                space_config.display()
+            ))
+        })?;
+        if !obj.contains_key("mcpServers") {
+            obj.insert("mcpServers".into(), json!({}));
+        }
+        let servers = obj
+            .get("mcpServers")
+            .and_then(|v| v.as_object())
+            .ok_or_else(|| {
+                ApiError::internal(format!(
+                    "{} has non-object mcpServers",
+                    space_config.display()
+                ))
+            })?;
+        if servers
+            .keys()
+            .any(|k| mcpmux_core::UserServerEntry::normalize_server_id(k) == normalized_id)
+        {
+            return Err(ApiError::conflict(format!(
+                "server {normalized_id} already exists in space {space}"
+            )));
+        }
+        let bak = space_config.with_extension(format!("json.mcpmux-tmp-bak.{}", Uuid::new_v4()));
+        std::fs::copy(&space_config, &bak)
+            .map_err(|e| ApiError::internal(format!("backup failed: {e}")))?;
+        (parsed, Some(bak))
+    } else {
+        (json!({ "mcpServers": {} }), None)
+    };
+
+    let mut entry = serde_json::Map::new();
+    let display_name = p.name.clone().or_else(|| {
+        if normalized_id != p.server_id {
+            Some(p.server_id.clone())
+        } else {
+            None
+        }
+    });
+    if let Some(name) = display_name.filter(|s| !s.trim().is_empty()) {
+        entry.insert("name".into(), json!(name.trim()));
+    }
+    if let Some(description) = p.description.filter(|s| !s.is_empty()) {
+        entry.insert("description".into(), json!(description));
+    }
+    if let Some(alias) = p.alias.filter(|s| !s.is_empty()) {
+        entry.insert("alias".into(), json!(alias));
+    }
+    if let Some(icon) = p.icon.filter(|s| !s.is_empty()) {
+        entry.insert("icon".into(), json!(icon));
+    }
+    if let Some(command) = p.command {
+        entry.insert("command".into(), json!(command.trim()));
+        if !p.args.is_empty() {
+            entry.insert("args".into(), json!(p.args));
+        }
+        if !p.env.is_empty() {
+            entry.insert("env".into(), json!(p.env));
+        }
+    } else if let Some(url) = p.url {
+        entry.insert("url".into(), json!(url.trim()));
+        if !p.headers.is_empty() {
+            entry.insert("headers".into(), json!(p.headers));
+        }
+    }
+
+    // Move literal env/header values of the new server into encrypted inputs
+    // before writing `<space_id>.json` so secrets never touch disk in clear.
+    let mut single_doc =
+        json!({ "mcpServers": { &normalized_id: serde_json::Value::Object(entry) } });
+    let moved = mcpmux_core::move_literal_values_to_inputs(&mut single_doc);
+    let sanitized_entry = single_doc["mcpServers"][&normalized_id].clone();
+
+    let mut combined_inputs = HashMap::new();
+    for m in &moved {
+        combined_inputs.extend(m.values.clone());
+    }
+    for (k, v) in p.inputs {
+        if combined_inputs.contains_key(&k) {
+            if let Some(ref bak) = backup {
+                let _ = std::fs::remove_file(bak);
+            }
+            return Err(ApiError::invalid(format!(
+                "input '{k}' conflicts with a literal env/header value; pass either a placeholder + --input or a literal value"
+            )));
+        }
+        combined_inputs.insert(k, v);
+    }
+
+    doc.get_mut("mcpServers")
+        .and_then(|v| v.as_object_mut())
+        .expect("mcpServers was validated as an object")
+        .insert(normalized_id.clone(), sanitized_entry);
+
+    let mut content =
+        serde_json::to_string_pretty(&doc).map_err(|e| ApiError::internal(e.to_string()))?;
+    content.push('\n');
+    if let Err(e) = write_space_file_atomically(&space_config, &content) {
+        if let Some(ref bak) = backup {
+            let _ = std::fs::remove_file(bak);
+        }
+        return Err(ApiError::internal(format!(
+            "cannot write {}: {e}",
+            space_config.display()
+        )));
+    }
+
+    let sync = mcpmux_core::application::UserSpaceSyncService::new(
+        state.runtime.repositories.installed_server.clone(),
+    );
+    if let Err(e) = sync.sync_from_file(&space.to_string(), &space_config).await {
+        undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
+        if let Some(ref bak) = backup {
+            let _ = std::fs::remove_file(bak);
+        }
+        return Err(ApiError::invalid(format!("{e:#}")));
+    }
+
+    let mut installed = match find_installed(state, space, &normalized_id).await {
+        Ok(server) => server,
+        Err(e) => {
+            undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
+            if let Some(ref bak) = backup {
+                let _ = std::fs::remove_file(bak);
+            }
+            return Err(e);
+        }
+    };
+
+    if !combined_inputs.is_empty() {
+        let mut inputs = installed.input_values.clone();
+        inputs.extend(combined_inputs);
+        match state
+            .server_app_service()
+            .update_config(space, &normalized_id, inputs, None, None, None)
+            .await
+        {
+            Ok(updated) => installed = updated,
+            Err(e) => {
+                undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
+                if let Some(ref bak) = backup {
+                    let _ = std::fs::remove_file(bak);
+                }
+                return Err(ApiError::internal(e.to_string()));
+            }
+        }
+    }
+
+    // Start disabled until explicitly connected below so a failed `--enable`
+    // doesn't leave an unconnected server marked `enabled = true`.
+    if let Err(e) = state
+        .runtime
+        .repositories
+        .installed_server
+        .set_enabled(&installed.id, false)
+        .await
+    {
+        undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
+        if let Some(ref bak) = backup {
+            let _ = std::fs::remove_file(bak);
+        }
+        return Err(ApiError::internal(e.to_string()));
+    }
+    installed.enabled = false;
+
+    // Clean up temporary rollback backup now that the Space file + DB state succeeded.
+    if let Some(ref bak) = backup {
+        let _ = std::fs::remove_file(bak);
+    }
+
+    state.runtime.server_discovery.reload_user_spaces().await;
+    state.emit(DomainEvent::ServerInstalled {
+        space_id: space,
+        server_id: normalized_id.clone(),
+        server_name: installed.display_name().to_string(),
+    });
+
+    if p.enable {
+        if let Err(err) = enable_and_connect_server(state, space, &installed).await {
+            let _ = state
+                .runtime
+                .repositories
+                .installed_server
+                .set_enabled(&installed.id, false)
+                .await;
+            return Err(err);
+        }
+    }
+
+    Ok(serde_json::to_value(InstalledServerRef {
+        id: installed.id.to_string(),
+        space_id: installed.space_id,
+        server_id: installed.server_id,
+        enabled: p.enable,
     })
     .expect("InstalledServerRef is serializable"))
 }
@@ -1357,14 +1833,16 @@ fn merge_settings(
     current
 }
 
-async fn servers_enable(
+async fn enable_and_connect_server(
     state: &ControlState,
-    p: ServersTargetParams,
-) -> Result<serde_json::Value, ApiError> {
-    let space = resolve_space(state, p.space_id.as_deref()).await?;
-    let installed = find_installed(state, space, &p.server_id).await?;
+    space: Uuid,
+    installed: &mcpmux_core::InstalledServer,
+) -> Result<ConnectionStatus, ApiError> {
     let definition = installed.get_definition().ok_or_else(|| {
-        ApiError::invalid(format!("server {} has no cached definition", p.server_id))
+        ApiError::invalid(format!(
+            "server {} has no cached definition",
+            installed.server_id
+        ))
     })?;
 
     state
@@ -1374,31 +1852,40 @@ async fn servers_enable(
         .set_enabled(&installed.id, true)
         .await?;
 
-    let key = ServerKey::new(space, p.server_id.clone());
+    let key = ServerKey::new(space, installed.server_id.clone());
     state.server_manager.set_connecting(&key).await;
 
     let transport = build_transport_config(
         &definition.transport,
-        &installed,
+        installed,
         Some(state.runtime.data_dir.as_path()),
     );
-    let ctx = ConnectionContext::auto(space, p.server_id.clone(), transport);
-    let status = match state.pool_service.connect_server(&ctx).await {
+    let ctx = ConnectionContext::auto(space, installed.server_id.clone(), transport);
+    match state.pool_service.connect_server(&ctx).await {
         ConnectionResult::Connected { features, .. } => {
             state.server_manager.set_connected(&key, features).await;
-            ConnectionStatus::Connected
+            Ok(ConnectionStatus::Connected)
         }
         ConnectionResult::OAuthRequired { .. } => {
             state.server_manager.set_auth_required(&key, None).await;
-            mark_unavailable(state, space, &p.server_id).await;
-            ConnectionStatus::AuthRequired
+            mark_unavailable(state, space, &installed.server_id).await;
+            Ok(ConnectionStatus::AuthRequired)
         }
         ConnectionResult::Failed { error } => {
             state.server_manager.set_error(&key, error.clone()).await;
-            mark_unavailable(state, space, &p.server_id).await;
-            return Err(ApiError::conflict(error));
+            mark_unavailable(state, space, &installed.server_id).await;
+            Err(ApiError::conflict(error))
         }
-    };
+    }
+}
+
+async fn servers_enable(
+    state: &ControlState,
+    p: ServersTargetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    let installed = find_installed(state, space, &p.server_id).await?;
+    let status = enable_and_connect_server(state, space, &installed).await?;
 
     Ok(json!({
         "id": installed.id,
@@ -1464,6 +1951,9 @@ async fn servers_remove(
         .server_app_service()
         .uninstall(space, &p.server_id)
         .await?;
+    if installed.is_from_user_config() {
+        state.runtime.server_discovery.reload_user_spaces().await;
+    }
 
     Ok(json!({
         "removed": p.server_id,
@@ -1813,6 +2303,14 @@ async fn auto_map_client(state: &ControlState, client_id: &str) -> anyhow::Resul
 // =============================================================================
 
 async fn logs_list(state: &ControlState, p: LogsListParams) -> Result<serde_json::Value, ApiError> {
+    if p.server_id.trim().is_empty()
+        || p.server_id.contains('/')
+        || p.server_id.contains('\\')
+        || p.server_id.contains("..")
+        || p.server_id.contains('\0')
+    {
+        return Err(ApiError::invalid("invalid server_id for log lookup"));
+    }
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let level = match p.level.as_deref() {
         Some(raw) => Some(
@@ -2508,5 +3006,89 @@ mod private_paths_tests {
         let check = check_private_paths(&data, &missing_logs, &data.join("mcpmux.db"));
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.message.contains("cannot check"), "{}", check.message);
+    }
+}
+
+#[cfg(test)]
+mod custom_server_validation_tests {
+    use super::validate_custom_server_params;
+    use mcpmux_control::ServersCreateParams;
+    use std::collections::HashMap;
+
+    #[test]
+    fn validates_stdio_and_http_transports() {
+        let stdio = ServersCreateParams {
+            server_id: "My Custom_Server".into(),
+            command: Some("npx".into()),
+            args: vec!["-y".into(), "pkg".into()],
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_custom_server_params(&stdio).unwrap(),
+            "mycustomserver"
+        );
+
+        let http = ServersCreateParams {
+            server_id: "remote-mcp".into(),
+            url: Some("https://example.com/${input:TENANT}/mcp".into()),
+            headers: HashMap::from([("Authorization".into(), "Bearer tok".into())]),
+            ..Default::default()
+        };
+        assert_eq!(validate_custom_server_params(&http).unwrap(), "remote-mcp");
+
+        let both = ServersCreateParams {
+            server_id: "bad".into(),
+            command: Some("echo".into()),
+            url: Some("https://example.com/mcp".into()),
+            ..Default::default()
+        };
+        assert!(validate_custom_server_params(&both).is_err());
+
+        let stdio_with_headers = ServersCreateParams {
+            server_id: "bad-headers".into(),
+            command: Some("echo".into()),
+            headers: HashMap::from([("X-Test".into(), "1".into())]),
+            ..Default::default()
+        };
+        assert!(validate_custom_server_params(&stdio_with_headers).is_err());
+
+        let bad_scheme = ServersCreateParams {
+            server_id: "bad-url".into(),
+            url: Some("ftp://example.com/mcp".into()),
+            ..Default::default()
+        };
+        assert!(validate_custom_server_params(&bad_scheme).is_err());
+
+        for bad_id in [
+            "..",
+            ".",
+            "../escape",
+            "con",
+            "NUL",
+            "com1",
+            "lpt9",
+            "-lead",
+            "trail-",
+        ] {
+            let p = ServersCreateParams {
+                server_id: bad_id.into(),
+                command: Some("echo".into()),
+                ..Default::default()
+            };
+            assert!(
+                validate_custom_server_params(&p).is_err(),
+                "expected server_id '{bad_id}' to be rejected"
+            );
+        }
+
+        let upper_scheme = ServersCreateParams {
+            server_id: "upper-url".into(),
+            url: Some("HTTPS://example.com/mcp".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_custom_server_params(&upper_scheme).unwrap(),
+            "upper-url"
+        );
     }
 }

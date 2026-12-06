@@ -181,10 +181,11 @@ impl SqliteInstalledServerRepository {
     }
 
     /// Serialize InstallationSource to database string format.
-    /// Format: "registry" | "user_config:/path/to/file.json" | "manual_entry"
+    /// Format: "registry" | "private_library" | "user_config:/path/to/file.json" | "manual_entry"
     fn serialize_source(source: &InstallationSource) -> String {
         match source {
             InstallationSource::Registry => "registry".to_string(),
+            InstallationSource::PrivateLibrary => "private_library".to_string(),
             InstallationSource::UserConfig { file_path } => {
                 format!("user_config:{}", file_path.display())
             }
@@ -196,6 +197,7 @@ impl SqliteInstalledServerRepository {
     fn parse_source(s: Option<String>) -> InstallationSource {
         match s.as_deref() {
             Some("registry") | None => InstallationSource::Registry,
+            Some("private_library") => InstallationSource::PrivateLibrary,
             Some("manual_entry") => InstallationSource::ManualEntry,
             Some(s) if s.starts_with("user_config:") => {
                 let path = s.strip_prefix("user_config:").unwrap_or("");
@@ -313,6 +315,22 @@ impl InstalledServerRepository for SqliteInstalledServerRepository {
 
         let rows: Vec<_> = stmt
             .query_map([space_id], Self::extract_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        Ok(self.build_servers(rows))
+    }
+
+    async fn list_by_server_id(&self, server_id: &str) -> Result<Vec<InstalledServer>> {
+        let db = self.db.lock().await;
+        let conn = db.connection();
+
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM installed_servers WHERE server_id = ?1 ORDER BY updated_at DESC",
+            Self::SELECT_COLUMNS
+        ))?;
+
+        let rows: Vec<_> = stmt
+            .query_map([server_id], Self::extract_row)?
             .collect::<Result<Vec<_>, _>>()?;
 
         Ok(self.build_servers(rows))

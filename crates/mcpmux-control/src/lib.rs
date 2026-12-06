@@ -2,9 +2,10 @@
 //! operator CLI (`mcpmux`).
 //!
 //! The CLI never writes the SQLite database directly. Every operation is a
-//! newline-delimited JSON request/response over a Unix domain socket owned by
-//! the daemon. This crate holds only the wire types and framing helpers so the
-//! daemon and the CLI cannot drift apart.
+//! newline-delimited JSON request/response over a local control endpoint owned
+//! by the daemon (Unix domain socket on Unix, Named Pipe on Windows). This
+//! crate holds only the wire types and framing helpers so the daemon and the
+//! CLI cannot drift apart.
 //!
 //! Wire format: one JSON object per line, terminated by `\n`.
 //!
@@ -16,6 +17,9 @@
 //!
 //! `events.subscribe` upgrades the connection to a one-way stream of
 //! [`EventEnvelope`] lines (no `request_id` correlation after the ack).
+
+#[cfg(windows)]
+pub mod windows_pipe;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
@@ -155,7 +159,11 @@ pub enum Method {
     ServersFeatures,
     RegistryList,
     RegistrySearch,
+    LibraryList,
+    LibrarySave,
+    LibraryDelete,
     ServersAdd,
+    ServersCreate,
     ServersConfigure,
     ServersEnable,
     ServersDisable,
@@ -206,7 +214,11 @@ impl Method {
             Self::ServersFeatures => "servers.features",
             Self::RegistryList => "registry.list",
             Self::RegistrySearch => "registry.search",
+            Self::LibraryList => "library.list",
+            Self::LibrarySave => "library.save",
+            Self::LibraryDelete => "library.delete",
             Self::ServersAdd => "servers.add",
+            Self::ServersCreate => "servers.create",
             Self::ServersConfigure => "servers.configure",
             Self::ServersEnable => "servers.enable",
             Self::ServersDisable => "servers.disable",
@@ -258,7 +270,11 @@ impl Method {
             "servers.features" => Self::ServersFeatures,
             "registry.list" => Self::RegistryList,
             "registry.search" => Self::RegistrySearch,
+            "library.list" => Self::LibraryList,
+            "library.save" => Self::LibrarySave,
+            "library.delete" => Self::LibraryDelete,
             "servers.add" => Self::ServersAdd,
+            "servers.create" => Self::ServersCreate,
             "servers.configure" => Self::ServersConfigure,
             "servers.enable" => Self::ServersEnable,
             "servers.disable" => Self::ServersDisable,
@@ -443,6 +459,27 @@ pub struct RegistrySearchParams {
     pub refresh: bool,
 }
 
+/// `library.list` takes no parameters.
+pub type LibraryListParams = Empty;
+
+/// `library.save` creates or updates a reusable Private Library definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibrarySaveParams {
+    pub definition: mcpmux_core::ServerDefinition,
+    #[serde(default = "default_true")]
+    pub propagate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `library.delete` removes a Private Library definition by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryDeleteParams {
+    pub server_id: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServersInspectParams {
     pub server_id: String,
@@ -472,6 +509,70 @@ pub struct ServersAddParams {
     /// install is refused if the current definition differs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_transport: Option<serde_json::Value>,
+}
+
+/// `servers.create` creates a custom (user-space) server in a Space, writing it
+/// into the Space's `<space_id>.json` file and syncing it into
+/// `installed_servers`. Literal `env` and `headers` values are moved into
+/// encrypted inputs.
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub struct ServersCreateParams {
+    /// Custom server key/id (normalized into an MCP-safe lowercase id).
+    pub server_id: String,
+    /// Target Space. When omitted the default Space is used.
+    #[serde(default)]
+    pub space_id: Option<String>,
+    /// Optional display name (defaults to `server_id`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional description.
+    #[serde(default)]
+    pub description: Option<String>,
+    /// Optional short tool-prefix alias.
+    #[serde(default)]
+    pub alias: Option<String>,
+    /// Optional icon (emoji or URL).
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Stdio command to execute (mutually exclusive with `url`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Stdio command arguments.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Stdio environment variables.
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    /// HTTP endpoint URL (mutually exclusive with `command`).
+    #[serde(default)]
+    pub url: Option<String>,
+    /// HTTP request headers.
+    #[serde(default)]
+    pub headers: std::collections::HashMap<String, String>,
+    /// Input values (for `${input:...}` placeholders).
+    #[serde(default)]
+    pub inputs: std::collections::HashMap<String, String>,
+    /// Enable and connect the server immediately after creating it.
+    #[serde(default)]
+    pub enable: bool,
+}
+
+impl std::fmt::Debug for ServersCreateParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServersCreateParams")
+            .field("server_id", &self.server_id)
+            .field("space_id", &self.space_id)
+            .field("name", &self.name)
+            .field("alias", &self.alias)
+            .field("command", &self.command)
+            .field("args_len", &self.args.len())
+            .field("env_keys", &self.env.keys().collect::<Vec<_>>())
+            .field("url", &self.url.as_ref().map(|_| "<redacted>"))
+            .field("header_keys", &self.headers.keys().collect::<Vec<_>>())
+            .field("input_keys", &self.inputs.keys().collect::<Vec<_>>())
+            .field("enable", &self.enable)
+            .finish()
+    }
 }
 
 /// `servers.configure` updates an installed server. Any omitted field is left
@@ -840,6 +941,7 @@ mod tests {
             Method::Status,
             Method::SpacesList,
             Method::ServersAdd,
+            Method::ServersCreate,
             Method::WorkspacesBind,
             Method::EventsSubscribe,
         ] {

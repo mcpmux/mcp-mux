@@ -22,6 +22,8 @@ import * as api from '../lib/api/registry';
 // State & Actions Types
 // ============================================
 
+export type RegistrySourceFilter = 'all' | 'public' | 'private';
+
 interface RegistryState {
   /** All servers (merged view) */
   servers: ServerViewModel[];
@@ -31,6 +33,8 @@ interface RegistryState {
   uiConfig: UiConfig | null;
   /** Home configuration from bundle (featured IDs) */
   homeConfig: HomeConfig | null;
+  /** Source filter tab (All / Public / My Library) */
+  sourceFilter: RegistrySourceFilter;
   /** Active filter values keyed by filter ID */
   activeFilters: Record<string, string>;
   /** Active sort option ID */
@@ -52,6 +56,8 @@ interface RegistryState {
 interface RegistryActions {
   /** Load all servers and UI config */
   loadRegistry: (spaceId?: string) => Promise<void>;
+  /** Set source filter tab */
+  setSourceFilter: (source: RegistrySourceFilter) => void;
   /** Set a filter value */
   setFilter: (filterId: string, optionId: string) => void;
   /** Set sort option */
@@ -88,6 +94,7 @@ export const useRegistryStore = create<RegistryState & RegistryActions>((set, ge
   displayServers: [],
   uiConfig: null,
   homeConfig: null,
+  sourceFilter: 'all',
   activeFilters: {},
   activeSort: 'recommended',
   searchQuery: '',
@@ -138,6 +145,11 @@ export const useRegistryStore = create<RegistryState & RegistryActions>((set, ge
     } catch (error) {
       set({ error: String(error), isLoading: false });
     }
+  },
+
+  setSourceFilter: (sourceFilter: RegistrySourceFilter) => {
+    set({ sourceFilter });
+    applyFiltersAndSort(get, set);
   },
 
   setFilter: (filterId: string, optionId: string) => {
@@ -259,9 +271,15 @@ type SetState = (partial: Partial<RegistryState>) => void;
 
 /** Apply all filters, search, and sorting to produce displayServers */
 function applyFiltersAndSort(get: GetState, set: SetState) {
-  const { servers, uiConfig, activeFilters, activeSort, searchQuery } = get();
+  const { servers, uiConfig, sourceFilter, activeFilters, activeSort, searchQuery } = get();
   
   let result = [...servers];
+
+  if (sourceFilter === 'private') {
+    result = result.filter(s => s.source.type === 'PrivateLibrary');
+  } else if (sourceFilter === 'public') {
+    result = result.filter(s => s.source.type !== 'PrivateLibrary');
+  }
   
   // 1. Apply search
   if (searchQuery) {

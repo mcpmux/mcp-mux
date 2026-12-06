@@ -29,10 +29,27 @@ impl ServerLogManager {
         }
     }
 
-    /// Sanitize server ID for filesystem (replace invalid chars)
-    /// Server IDs use colon (com.cloudflare:docs) but colons are invalid in Windows paths
-    fn sanitize_server_id(server_id: &str) -> String {
-        server_id.replace(':', "_")
+    /// Sanitize server ID into a single safe directory name under `logs/<space_id>/`.
+    /// Replaces path separators, colons, and traversal segments (`.` / `..`) so a
+    /// server ID can never escape its Space log directory or delete parent directories.
+    pub fn sanitize_server_id(server_id: &str) -> String {
+        let mut sanitized: String = server_id
+            .chars()
+            .map(|c| match c {
+                ':' | '/' | '\\' | '\0' => '_',
+                c if c.is_control() => '_',
+                c => c,
+            })
+            .collect();
+        while sanitized.contains("..") {
+            sanitized = sanitized.replace("..", "_");
+        }
+        let trimmed = sanitized.trim_matches('.');
+        if trimmed.is_empty() {
+            "_server".to_string()
+        } else {
+            trimmed.to_string()
+        }
     }
 
     /// Get or create a log writer for a server
@@ -679,5 +696,38 @@ mod tests {
         // Server dir and space dir should be cleaned up
         assert!(!server_dir.exists());
         assert!(!temp_dir.path().join("space1").exists());
+    }
+
+    #[test]
+    fn test_sanitize_server_id_prevents_traversal() {
+        assert_eq!(
+            ServerLogManager::sanitize_server_id("my-server_1.0"),
+            "my-server_1.0"
+        );
+        assert_eq!(ServerLogManager::sanitize_server_id(".."), "_");
+        assert_eq!(ServerLogManager::sanitize_server_id("."), "_server");
+        assert_eq!(ServerLogManager::sanitize_server_id(""), "_server");
+        assert_eq!(
+            ServerLogManager::sanitize_server_id("../escape"),
+            "__escape"
+        );
+        assert_eq!(
+            ServerLogManager::sanitize_server_id("..\\escape"),
+            "__escape"
+        );
+        assert_eq!(ServerLogManager::sanitize_server_id("a:b/c\\d"), "a_b_c_d");
+        for bad in [
+            "..",
+            ".",
+            "",
+            "../escape",
+            "..\\escape",
+            "foo..bar",
+            "/etc/passwd",
+        ] {
+            let safe = ServerLogManager::sanitize_server_id(bad);
+            assert!(!safe.is_empty() && safe != "." && safe != "..");
+            assert!(!safe.contains('/') && !safe.contains('\\') && !safe.contains(".."));
+        }
     }
 }

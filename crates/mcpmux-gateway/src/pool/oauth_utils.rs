@@ -7,7 +7,8 @@
 
 use mcpmux_core::{OutboundOAuthRegistration, StoredOAuthMetadata};
 use rmcp::transport::auth::{
-    AuthError, AuthorizationManager, AuthorizationMetadata, OAuthClientConfig,
+    AuthError, AuthorizationManager, AuthorizationMetadata, AuthorizationMetadataSource,
+    OAuthClientConfig,
 };
 use tracing::{debug, info, warn};
 use url::Url;
@@ -31,6 +32,16 @@ pub fn extract_origin(url: &str) -> Option<String> {
     Some(origin)
 }
 
+/// Accept authorization server metadata without an `issuer`, as rmcp 2 did.
+///
+/// rmcp 3 rejects it (RFC 8414 requires the field), which would lock out
+/// servers that could sign in before. An issuer that doesn't match the
+/// discovery URL is still rejected. Set on every manager that may discover
+/// metadata: sign-in, and restoring stored credentials without stored metadata.
+pub fn allow_missing_issuer(manager: &mut AuthorizationManager) {
+    manager.set_allow_missing_issuer(true);
+}
+
 /// Discover OAuth metadata with fallback to origin URL.
 ///
 /// This tries to discover metadata at the server URL first. If that fails with
@@ -41,16 +52,23 @@ pub async fn discover_metadata_with_fallback(
     manager: &mut AuthorizationManager,
     server_url: &str,
 ) -> Result<AuthorizationMetadata, AuthError> {
-    // First try the direct URL
-    match manager.discover_metadata().await {
-        Ok(metadata) => {
+    allow_missing_issuer(manager);
+
+    // First try the direct URL.
+    // rmcp 3's `resolve_metadata()` synthesizes guessed `{origin}/authorize`,
+    // `{origin}/token`, `{origin}/register` URLs (`LegacyEndpointFallback`)
+    // instead of returning `NoAuthorizationSupport` when no metadata is
+    // published. Treat that fallback as unsupported so we still try origin
+    // discovery and never pin or POST credentials to fabricated endpoints.
+    match manager.resolve_metadata().await {
+        Ok(res) if res.source != AuthorizationMetadataSource::LegacyEndpointFallback => {
             info!(
                 "[OAuth] Metadata discovered at endpoint: {}",
                 mcpmux_core::log_redact::url_for_log(server_url)
             );
-            Ok(metadata)
+            Ok(res.metadata)
         }
-        Err(AuthError::NoAuthorizationSupport) => {
+        Ok(_) | Err(AuthError::NoAuthorizationSupport) => {
             // Try origin URL as fallback
             let origin_url = extract_origin(server_url).ok_or(AuthError::NoAuthorizationSupport)?;
 
@@ -59,15 +77,19 @@ pub async fn discover_metadata_with_fallback(
                 origin_url
             );
 
-            let origin_manager = AuthorizationManager::new(&origin_url)
+            let mut origin_manager = AuthorizationManager::new(&origin_url)
                 .await
                 .map_err(|_| AuthError::NoAuthorizationSupport)?;
+            allow_missing_issuer(&mut origin_manager);
 
-            let metadata = origin_manager.discover_metadata().await?;
+            let origin_res = origin_manager.resolve_metadata().await?;
+            if origin_res.source == AuthorizationMetadataSource::LegacyEndpointFallback {
+                return Err(AuthError::NoAuthorizationSupport);
+            }
 
             info!("[OAuth] Metadata discovered at origin: {}", origin_url);
 
-            Ok(metadata)
+            Ok(origin_res.metadata)
         }
         Err(e) => Err(e),
     }
@@ -281,6 +303,8 @@ pub async fn initialize_from_store(
     manager: &mut AuthorizationManager,
     registration: Option<&OutboundOAuthRegistration>,
 ) -> Result<bool, AuthError> {
+    // Without stored metadata, rmcp discovers it here
+    allow_missing_issuer(manager);
     if !manager.initialize_from_store().await? {
         return Ok(false);
     }

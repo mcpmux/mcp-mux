@@ -308,10 +308,14 @@ pub async fn mcp_oauth_middleware(
 
     // Pin just before the request goes on, and take a new pin back if the
     // request fails: rmcp rejects made-up session ids, which must not fill
-    // the pin map.
-    let newly_pinned = match &pin {
-        Some((sid, ws)) => services.session_roots.set_pinned(sid, ws),
-        None => false,
+    // the pin map. Never pin on `server/discover` probes either.
+    let newly_pinned = if mcp_method.as_deref() == Some("server/discover") {
+        false
+    } else {
+        match &pin {
+            Some((sid, ws)) => services.session_roots.set_pinned(sid, ws),
+            None => false,
+        }
     };
 
     let response = next.run(request).await;

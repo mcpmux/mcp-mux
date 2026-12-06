@@ -12,7 +12,7 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use rmcp::{
     model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientInfo, Implementation,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, Implementation,
         ListToolsResult, Tool,
     },
     service::RunningService,
@@ -29,8 +29,6 @@ use tracing::{debug, error, info, warn};
 use process_wrap::tokio::{CommandWrap, CreationFlags, KillOnDrop};
 #[cfg(not(windows))]
 use rmcp::transport::ConfigureCommandExt;
-#[cfg(windows)]
-use windows::Win32::System::Threading::PROCESS_CREATION_FLAGS;
 
 /// Windows job-object containment for a spawned stdio server.
 ///
@@ -86,11 +84,15 @@ mod job_tree {
 
     impl ChildWrapper for JobTreeChild {
         fn inner(&self) -> &dyn ChildWrapper {
-            self.inner.inner()
+            self.inner.as_ref()
         }
 
         fn inner_mut(&mut self) -> &mut dyn ChildWrapper {
-            self.inner.inner_mut()
+            self.inner.as_mut()
+        }
+
+        fn process_handle(&self) -> Option<std::os::windows::io::BorrowedHandle<'_>> {
+            self.inner.process_handle()
         }
 
         fn into_inner(self: Box<Self>) -> Box<dyn ChildWrapper> {
@@ -119,8 +121,8 @@ mod job_tree {
             let job = unsafe { create_kill_on_close_job()? };
 
             let handle = inner
-                .inner_child()
-                .raw_handle()
+                .try_inner_child()
+                .and_then(|child| child.raw_handle())
                 .ok_or_else(|| io::Error::other("spawned child has no process handle"))?;
 
             let process = HANDLE(handle);
@@ -221,7 +223,7 @@ fn stdio_child_command(
     // CREATE_NO_WINDOW must be the only console-related flag: adding
     // CREATE_SUSPENDED (as process-wrap's JobObject does) brings the terminal
     // window back. The kill-on-close job is attached after spawn instead.
-    command.wrap(CreationFlags(PROCESS_CREATION_FLAGS(CREATE_NO_WINDOW)));
+    command.wrap(CreationFlags(CREATE_NO_WINDOW));
     command.wrap(KillOnDrop);
     command.wrap(job_tree::JobTree);
     command
@@ -230,7 +232,7 @@ fn stdio_child_command(
 /// Custom client handler for McpMux
 #[derive(Clone)]
 pub struct McpClientHandler {
-    info: ClientInfo,
+    info: ClientConfig,
 }
 
 impl McpClientHandler {
@@ -239,13 +241,13 @@ impl McpClientHandler {
             Implementation::new(format!("mcpmux-{}", server_id), env!("CARGO_PKG_VERSION"));
         client_info.title = Some("McpMux Gateway".to_string());
         Self {
-            info: ClientInfo::new(ClientCapabilities::default(), client_info),
+            info: ClientConfig::new(ClientCapabilities::default(), client_info),
         }
     }
 }
 
 impl ClientHandler for McpClientHandler {
-    fn get_info(&self) -> ClientInfo {
+    fn get_info(&self) -> ClientConfig {
         self.info.clone()
     }
 }

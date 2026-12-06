@@ -654,7 +654,10 @@ mod tests {
             format!("{}://callback", own.to_ascii_uppercase()),
         ] {
             assert!(!is_custom_scheme_redirect_uri(&uri), "{uri}");
-            assert!(validate_redirect_uris(&[uri.clone()]).is_err(), "{uri}");
+            assert!(
+                validate_redirect_uris(std::slice::from_ref(&uri)).is_err(),
+                "{uri}"
+            );
         }
 
         // Legitimate native-app schemes still pass, with or without an authority.

@@ -306,3 +306,62 @@ async fn saved_metadata_with_a_plain_http_token_endpoint_requires_sign_in() {
         "a refresh was attempted against the refused endpoint"
     );
 }
+
+#[tokio::test]
+async fn server_without_published_metadata_never_uses_fabricated_legacy_endpoints() {
+    // A server returning 404 for every /.well-known path must be treated as
+    // having no OAuth metadata rather than posting credentials or DCR to
+    // rmcp 3's synthesized LegacyEndpointFallback URLs ({origin}/register, /token).
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/token"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let space_id = Uuid::new_v4();
+    let server_id = "no-metadata";
+    let server_url = format!("{}/mcp", server.uri());
+
+    let init = OutboundOAuthManager::new()
+        .start_oauth_flow(
+            Arc::new(MockCredentialRepository::new()),
+            Arc::new(MockOutboundOAuthRepository::new()),
+            space_id,
+            server_id,
+            &server_url,
+        )
+        .await;
+    assert!(
+        init.is_err(),
+        "expected NoAuthorizationSupport error without calling /register, got {init:?}"
+    );
+
+    let registration = OutboundOAuthRegistration::new(
+        space_id,
+        server_id,
+        server_url.clone(),
+        "client-1",
+        "http://127.0.0.1:45819/oauth2redirect",
+    );
+    let refresh = OutboundOAuthManager::new()
+        .get_access_token(
+            Arc::new(expiring_credentials(space_id, server_id)),
+            Arc::new(MockOutboundOAuthRepository::new().with_registration(registration)),
+            space_id,
+            server_id,
+            &server_url,
+        )
+        .await;
+    assert!(
+        refresh.is_err(),
+        "refresh without published metadata must not post to fabricated /token: {refresh:?}"
+    );
+}

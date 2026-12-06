@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
-use mcpmux_core::domain::{Credential, CredentialType};
+use mcpmux_core::domain::Credential;
 use mcpmux_core::repository::{CredentialRepository, InstalledServerRepository, SpaceRepository};
 use mcpmux_core::service::{find_prior_credential, get_prior_credential_values};
 use mcpmux_storage::{
@@ -142,17 +142,17 @@ async fn test_find_prior_credential_ignores_empty_same_space_and_oauth_tokens() 
     server_repo.install(&work_server).await.unwrap();
 
     // 3. OAuth tokens stored in credential_repository must NEVER be exposed or matched
-    let oauth_access = Credential::new(
+    let oauth_access = Credential::access_token(
         work_space.id,
         "slack",
-        CredentialType::AccessToken,
         "ya29.oauth-secret-access-token",
+        None,
     );
-    let oauth_refresh = Credential::new(
+    let oauth_refresh = Credential::refresh_token(
         work_space.id,
         "slack",
-        CredentialType::RefreshToken,
         "1//oauth-secret-refresh-token",
+        None,
     );
     cred_repo.save(&oauth_access).await.unwrap();
     cred_repo.save(&oauth_refresh).await.unwrap();

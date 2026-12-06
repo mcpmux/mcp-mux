@@ -32,7 +32,7 @@ impl ServerLogManager {
     /// Sanitize server ID into a single safe directory name under `logs/<space_id>/`.
     /// Replaces path separators, colons, and traversal segments (`.` / `..`) so a
     /// server ID can never escape its Space log directory or delete parent directories.
-    fn sanitize_server_id(server_id: &str) -> String {
+    pub fn sanitize_server_id(server_id: &str) -> String {
         let mut sanitized: String = server_id
             .chars()
             .map(|c| match c {

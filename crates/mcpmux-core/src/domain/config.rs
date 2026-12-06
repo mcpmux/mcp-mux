@@ -156,7 +156,7 @@ impl UserServerEntry {
 
     /// Normalize an alias to be underscore-free
     /// Underscores are replaced with hyphens since underscore is the prefix_toolname delimiter
-    fn normalize_alias(alias: &str) -> String {
+    pub fn normalize_alias(alias: &str) -> String {
         alias
             .chars()
             .map(|c| {
@@ -172,7 +172,7 @@ impl UserServerEntry {
     fn resolve_transport_and_inputs(&self) -> (TransportConfig, Vec<InputDefinition>) {
         // Determine transport type from top-level fields
         // Standard MCP format: command/args/env for stdio, url/headers for http
-        let transport = if let Some(url) = &self.url {
+        let mut transport = if let Some(url) = &self.url {
             // HTTP transport (URL-based)
             TransportConfig::Http {
                 url: url.clone(),
@@ -197,80 +197,24 @@ impl UserServerEntry {
             }
         };
 
-        // 2. Gather explicit inputs
-        // Check metadata.inputs (Format A style)
-        let mut inputs_map: HashMap<String, InputDefinition> = self
-            .metadata
-            .as_ref()
-            .and_then(|m| m.inputs.as_ref())
-            .map(|inputs| inputs.iter().map(|i| (i.id.clone(), i.clone())).collect())
-            .unwrap_or_default();
-
-        // Check transport.metadata.inputs (Format B copy-paste style)
-        match &transport {
-            TransportConfig::Stdio { metadata, .. } | TransportConfig::Http { metadata, .. } => {
-                for input in &metadata.inputs {
-                    inputs_map.entry(input.id.clone()).or_insert(input.clone());
+        // Merge explicit metadata.inputs (Format A) before auto-discovering placeholders.
+        if let Some(explicit) = self.metadata.as_ref().and_then(|m| m.inputs.as_ref()) {
+            let mut seen: HashSet<String> = transport
+                .metadata()
+                .inputs
+                .iter()
+                .map(|i| i.id.clone())
+                .collect();
+            for input in explicit {
+                if seen.insert(input.id.clone()) {
+                    transport.metadata_mut().inputs.push(input.clone());
                 }
             }
         }
 
-        // 3. Auto-discover inputs from placeholders in command, args, and env
-        let mut discovered_ids = std::collections::HashSet::new();
-
-        // Scan command
-        if let TransportConfig::Stdio { command, .. } = &transport {
-            for cap in INPUT_REGEX.captures_iter(command) {
-                discovered_ids.insert(cap[1].to_string());
-            }
-        }
-
-        // Scan args
-        if let TransportConfig::Stdio { args, .. } = &transport {
-            for arg in args {
-                for cap in INPUT_REGEX.captures_iter(arg) {
-                    discovered_ids.insert(cap[1].to_string());
-                }
-            }
-        }
-
-        // Scan environment variables
-        if let TransportConfig::Stdio { env, .. } = &transport {
-            for value in env.values() {
-                for cap in INPUT_REGEX.captures_iter(value) {
-                    discovered_ids.insert(cap[1].to_string());
-                }
-            }
-        }
-
-        // Scan the URL and headers of HTTP servers
-        if let TransportConfig::Http { url, headers, .. } = &transport {
-            for value in std::iter::once(url).chain(headers.values()) {
-                for cap in INPUT_REGEX.captures_iter(value) {
-                    discovered_ids.insert(cap[1].to_string());
-                }
-            }
-        }
-
-        // Create InputDefinitions for discovered IDs (if not already defined)
-        for input_id in discovered_ids {
-            inputs_map
-                .entry(input_id.clone())
-                .or_insert_with(|| InputDefinition {
-                    id: input_id.clone(),
-                    label: input_id,
-                    r#type: "password".to_string(), // Default to secret
-                    required: true,
-                    secret: true,
-                    description: None,
-                    default: None,
-                    placeholder: None,
-                    obtain_url: None,
-                    obtain_instructions: None,
-                });
-        }
-
-        (transport, inputs_map.into_values().collect())
+        discover_transport_inputs(&mut transport);
+        let inputs = transport.metadata().inputs.clone();
+        (transport, inputs)
     }
 
     fn inject_inputs_into_transport(
@@ -285,6 +229,54 @@ impl UserServerEntry {
             }
         }
         transport
+    }
+}
+
+/// Auto-discover `${input:ID}` placeholders across a transport's command,
+/// args, env, URL, and headers, adding default secret `InputDefinition`s for
+/// any placeholder not already declared in `transport.metadata.inputs`.
+pub fn discover_transport_inputs(transport: &mut TransportConfig) {
+    let mut discovered_ids = HashSet::new();
+
+    match transport {
+        TransportConfig::Stdio {
+            command, args, env, ..
+        } => {
+            for value in std::iter::once(command.as_str())
+                .chain(args.iter().map(String::as_str))
+                .chain(env.values().map(String::as_str))
+            {
+                for cap in INPUT_REGEX.captures_iter(value) {
+                    discovered_ids.insert(cap[1].to_string());
+                }
+            }
+        }
+        TransportConfig::Http { url, headers, .. } => {
+            for value in std::iter::once(url.as_str()).chain(headers.values().map(String::as_str)) {
+                for cap in INPUT_REGEX.captures_iter(value) {
+                    discovered_ids.insert(cap[1].to_string());
+                }
+            }
+        }
+    }
+
+    let inputs = &mut transport.metadata_mut().inputs;
+    let existing: HashSet<String> = inputs.iter().map(|i| i.id.clone()).collect();
+    let mut missing: Vec<String> = discovered_ids.difference(&existing).cloned().collect();
+    missing.sort();
+    for input_id in missing {
+        inputs.push(InputDefinition {
+            id: input_id.clone(),
+            label: input_id,
+            r#type: "password".to_string(),
+            required: true,
+            secret: true,
+            description: None,
+            default: None,
+            placeholder: None,
+            obtain_url: None,
+            obtain_instructions: None,
+        });
     }
 }
 
@@ -353,6 +345,69 @@ pub fn move_literal_values_to_inputs(doc: &mut serde_json::Value) -> Vec<MovedIn
                 values,
             });
         }
+    }
+    moved
+}
+
+/// Replace literal `env` and `headers` values in a [`ServerDefinition`] with
+/// `${input:ID}` placeholders and return the extracted values so they can be
+/// stored encrypted in a Space's `input_values` instead of plaintext JSON.
+///
+/// Empty values and values that already reference `${input:...}` are left
+/// untouched. Newly created placeholders are added to `transport.metadata.inputs`
+/// as required secret inputs via [`discover_transport_inputs`].
+pub fn move_definition_literals_to_inputs(def: &mut ServerDefinition) -> BTreeMap<String, String> {
+    let mut taken: HashSet<String> = def
+        .transport
+        .metadata()
+        .inputs
+        .iter()
+        .map(|i| i.id.clone())
+        .collect();
+
+    match &def.transport {
+        TransportConfig::Stdio {
+            command, args, env, ..
+        } => {
+            for val in std::iter::once(command.as_str())
+                .chain(args.iter().map(String::as_str))
+                .chain(env.values().map(String::as_str))
+            {
+                for cap in INPUT_REGEX.captures_iter(val) {
+                    taken.insert(cap[1].to_string());
+                }
+            }
+        }
+        TransportConfig::Http { url, headers, .. } => {
+            for val in std::iter::once(url.as_str()).chain(headers.values().map(String::as_str)) {
+                for cap in INPUT_REGEX.captures_iter(val) {
+                    taken.insert(cap[1].to_string());
+                }
+            }
+        }
+    }
+
+    let mut moved = BTreeMap::new();
+    let map = match &mut def.transport {
+        TransportConfig::Stdio { env, .. } => env,
+        TransportConfig::Http { headers, .. } => headers,
+    };
+
+    let mut keys: Vec<String> = map.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        if let Some(value) = map.get_mut(&key) {
+            if value.is_empty() || value.contains("${input:") {
+                continue;
+            }
+            let id = unused_input_id(&key, &mut taken);
+            moved.insert(id.clone(), value.clone());
+            *value = format!("${{input:{id}}}");
+        }
+    }
+
+    if !moved.is_empty() {
+        discover_transport_inputs(&mut def.transport);
     }
     moved
 }

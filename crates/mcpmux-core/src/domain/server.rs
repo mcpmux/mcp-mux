@@ -93,7 +93,7 @@ impl ServerDefinition {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(tag = "type")]
 pub enum ServerSource {
     /// Loaded from a user-defined JSON file in the spaces directory
@@ -101,6 +101,8 @@ pub enum ServerSource {
         space_id: String,
         file_path: PathBuf,
     },
+    /// Loaded from the user's local private library (`private-library.json`)
+    PrivateLibrary,
     /// Loaded from the bundled registry.json (Legacy/Default)
     #[default]
     Bundled,
@@ -139,6 +141,14 @@ pub enum TransportConfig {
 impl TransportConfig {
     /// Get metadata reference for this transport
     pub fn metadata(&self) -> &TransportMetadata {
+        match self {
+            TransportConfig::Stdio { metadata, .. } => metadata,
+            TransportConfig::Http { metadata, .. } => metadata,
+        }
+    }
+
+    /// Get mutable metadata reference for this transport
+    pub fn metadata_mut(&mut self) -> &mut TransportMetadata {
         match self {
             TransportConfig::Stdio { metadata, .. } => metadata,
             TransportConfig::Http { metadata, .. } => metadata,

@@ -159,6 +159,9 @@ pub enum Method {
     ServersFeatures,
     RegistryList,
     RegistrySearch,
+    LibraryList,
+    LibrarySave,
+    LibraryDelete,
     ServersAdd,
     ServersCreate,
     ServersConfigure,
@@ -211,6 +214,9 @@ impl Method {
             Self::ServersFeatures => "servers.features",
             Self::RegistryList => "registry.list",
             Self::RegistrySearch => "registry.search",
+            Self::LibraryList => "library.list",
+            Self::LibrarySave => "library.save",
+            Self::LibraryDelete => "library.delete",
             Self::ServersAdd => "servers.add",
             Self::ServersCreate => "servers.create",
             Self::ServersConfigure => "servers.configure",
@@ -264,6 +270,9 @@ impl Method {
             "servers.features" => Self::ServersFeatures,
             "registry.list" => Self::RegistryList,
             "registry.search" => Self::RegistrySearch,
+            "library.list" => Self::LibraryList,
+            "library.save" => Self::LibrarySave,
+            "library.delete" => Self::LibraryDelete,
             "servers.add" => Self::ServersAdd,
             "servers.create" => Self::ServersCreate,
             "servers.configure" => Self::ServersConfigure,
@@ -448,6 +457,27 @@ pub struct RegistrySearchParams {
     pub category: Option<String>,
     #[serde(default)]
     pub refresh: bool,
+}
+
+/// `library.list` takes no parameters.
+pub type LibraryListParams = Empty;
+
+/// `library.save` creates or updates a reusable Private Library definition.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibrarySaveParams {
+    pub definition: mcpmux_core::ServerDefinition,
+    #[serde(default = "default_true")]
+    pub propagate: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// `library.delete` removes a Private Library definition by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LibraryDeleteParams {
+    pub server_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

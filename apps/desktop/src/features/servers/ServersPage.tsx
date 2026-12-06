@@ -52,6 +52,7 @@ import { useGatewayEvents, useDomainEvents } from '@/hooks/useDomainEvents';
 import type { GatewayChangedPayload, ServerChangedPayload } from '@/hooks/useDomainEvents';
 import type { FeaturesUpdatedEvent } from '@/lib/api/serverManager';
 import { ServerLogViewer } from '@/components/ServerLogViewer';
+import { ServerIcon } from '@/components/ServerIcon';
 import { ConfigEditorModal } from '@/components/ConfigEditorModal';
 import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
 import { SourceBadge } from '@/components/SourceBadge';
@@ -322,8 +323,12 @@ export function ServersPage() {
         return;
       }
 
-      // Reload server list when a server is installed or uninstalled
-      if (payload.action === 'installed' || payload.action === 'uninstalled') {
+      // Reload server list when a server is installed, uninstalled, or updated
+      if (
+        payload.action === 'installed' ||
+        payload.action === 'uninstalled' ||
+        payload.action === 'config_updated'
+      ) {
         console.log('[ServersPage] Server lifecycle event:', payload.action, payload.server_id);
         loadData();
       }
@@ -370,14 +375,21 @@ export function ServersPage() {
       let mergedServers: ServerViewModel[];
 
       if (definitions.length > 0) {
-        // Normal case: merge definitions with states
-        const allMerged = mergeDefinitionsWithStates(definitions, installed);
+        // Space-local `user_config` servers own their own cached_definition and must
+        // never be overwritten by global Registry/Private Library catalog entries.
+        const spaceLocalInstalled = installed.filter((s) => s.source?.type === 'user_config');
+        const catalogBackedInstalled = installed.filter((s) => s.source?.type !== 'user_config');
+
+        const allMerged = mergeDefinitionsWithStates(definitions, catalogBackedInstalled);
         mergedServers = allMerged.filter((s) => s.is_installed);
 
-        // Handle installed servers not present in registry definitions
-        // (e.g., registry changed, using different registry, or servers installed from user config)
+        // Handle catalog-backed installed servers not present in definitions
+        // plus all Space-local user_config servers using their own cached definitions.
         const matchedServerIds = new Set(mergedServers.map((s) => s.id));
-        const unmatchedInstalled = installed.filter((s) => !matchedServerIds.has(s.server_id));
+        const unmatchedInstalled = [
+          ...catalogBackedInstalled.filter((s) => !matchedServerIds.has(s.server_id)),
+          ...spaceLocalInstalled,
+        ];
         if (unmatchedInstalled.length > 0) {
           const offlineViewModels = unmatchedInstalled.map((state) =>
             createOfflineServerViewModel(state)
@@ -900,6 +912,58 @@ export function ServersPage() {
     }
   };
 
+  const handleCustomizeForSpace = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`customize-${server.id}`);
+    try {
+      const { detachServerToSpaceConfig } = await import('@/lib/api/privateLibrary');
+      await detachServerToSpaceConfig(viewSpace.id, server.id);
+      await loadData();
+      showToast(
+        `${server.name} detached to this Space's config file (future library updates will not overwrite it)`,
+        'info'
+      );
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
+  const handlePromoteToLibrary = async (server: ServerViewModel) => {
+    if (!viewSpace) return;
+    setActionLoading(`promote-${server.id}`);
+    try {
+      const { importSpaceCustomServer } = await import('@/lib/api/privateLibrary');
+      const definition: ServerDefinition = {
+        id: server.id,
+        name: server.name,
+        description: server.description,
+        alias: server.alias,
+        auth: server.auth,
+        icon: server.icon,
+        transport: server.transport,
+        categories: server.categories?.length ? server.categories : ['private'],
+        publisher: server.publisher,
+        source: { type: 'PrivateLibrary' },
+        hosting_type: server.hosting_type,
+      };
+      await importSpaceCustomServer({
+        spaceId: viewSpace.id,
+        originalServerId: server.id,
+        definition,
+        linkSpace: true,
+        propagate: false,
+      });
+      await loadData();
+      showToast(`${server.name} saved to My Library and linked to this Space`, 'success');
+    } catch (e) {
+      showToast(String(e), 'error');
+    } finally {
+      setActionLoading(null);
+    }
+  };
+
   const handleStartGateway = async () => {
     try {
       const outcome = await gatewayControl.start();
@@ -1147,19 +1211,7 @@ export function ServersPage() {
                       )}
 
                       <div className="flex items-center justify-center text-3xl">
-                        {server.icon?.startsWith('http') ? (
-                          <img
-                            src={server.icon}
-                            alt=""
-                            className="h-8 w-8 object-contain"
-                            onError={(e) => {
-                              e.currentTarget.style.display = 'none';
-                              e.currentTarget.parentElement!.append(document.createTextNode('📦'));
-                            }}
-                          />
-                        ) : (
-                          server.icon || '📦'
-                        )}
+                        <ServerIcon icon={server.icon} className="h-8 w-8 object-contain" />
                       </div>
                       <div>
                         <div className="font-medium">{server.name}</div>
@@ -1417,6 +1469,17 @@ export function ServersPage() {
                         onViewLogs={() => setLogViewerServer({ id: server.id, name: server.name })}
                         onViewDefinition={() =>
                           setDefinitionServer({ id: server.id, name: server.name })
+                        }
+                        onCustomizeForSpace={
+                          server.installation_source?.type === 'private_library' ||
+                          server.installation_source?.type === 'registry'
+                            ? () => handleCustomizeForSpace(server)
+                            : undefined
+                        }
+                        onPromoteToLibrary={
+                          server.installation_source?.type === 'user_config'
+                            ? () => handlePromoteToLibrary(server)
+                            : undefined
                         }
                         onUninstall={() => handleUninstall(server)}
                       />

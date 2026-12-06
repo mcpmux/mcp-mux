@@ -1000,3 +1000,230 @@ async fn sync_moves_servers_installed_into_the_wrong_space() {
         assert_eq!(found.is_some(), expected, "space {}", space.name);
     }
 }
+
+#[tokio::test]
+async fn private_library_install_propagates_updates_and_supports_detach() {
+    use mcpmux_core::application::ServerAppService;
+    use mcpmux_core::domain::{
+        HostingType, InstallationSource, ServerDefinition, ServerSource, TransportConfig,
+        TransportMetadata,
+    };
+    use mcpmux_core::event_bus::create_shared_event_bus;
+
+    let test_db = TestDatabase::new();
+    let db = Arc::new(Mutex::new(test_db.db));
+    let server_repo = Arc::new(SqliteInstalledServerRepository::new(
+        Arc::clone(&db),
+        test_encryptor(),
+    ));
+    let space_repo = SqliteSpaceRepository::new(db);
+
+    let space_a = fixtures::test_space("Client A");
+    let space_b = fixtures::test_space("Client B");
+    SpaceRepository::create(&space_repo, &space_a)
+        .await
+        .unwrap();
+    SpaceRepository::create(&space_repo, &space_b)
+        .await
+        .unwrap();
+
+    let event_bus = create_shared_event_bus();
+    let app_service = ServerAppService::new(server_repo.clone(), None, None, event_bus.sender());
+
+    let mut def = ServerDefinition {
+        id: "brevo-mcp".to_string(),
+        name: "Brevo MCP".to_string(),
+        description: Some("Private Brevo integration".to_string()),
+        alias: Some("brevo".to_string()),
+        auth: None,
+        icon: None,
+        transport: TransportConfig::Stdio {
+            command: "npx".to_string(),
+            args: vec!["-y".to_string(), "@acme/brevo@1.0".to_string()],
+            env: HashMap::from([("BREVO_KEY".to_string(), "${input:BREVO_KEY}".to_string())]),
+            metadata: TransportMetadata::default(),
+        },
+        categories: vec!["private".to_string()],
+        publisher: None,
+        source: ServerSource::PrivateLibrary,
+        badges: vec![],
+        hosting_type: HostingType::Local,
+        license: None,
+        license_url: None,
+        installation: None,
+        capabilities: None,
+        sponsored: None,
+        media: None,
+        changelog_url: None,
+    };
+
+    // Install the same private definition into both Spaces with isolated credentials.
+    let inst_a = app_service
+        .install(
+            space_a.id,
+            &def.id,
+            &def,
+            HashMap::from([("BREVO_KEY".to_string(), "key-client-a".to_string())]),
+        )
+        .await
+        .unwrap();
+    let inst_b = app_service
+        .install(
+            space_b.id,
+            &def.id,
+            &def,
+            HashMap::from([("BREVO_KEY".to_string(), "key-client-b".to_string())]),
+        )
+        .await
+        .unwrap();
+    assert_eq!(inst_a.source, InstallationSource::PrivateLibrary);
+    assert_eq!(inst_b.source, InstallationSource::PrivateLibrary);
+
+    // Update the Private Library definition and propagate to both Spaces.
+    def.name = "Brevo MCP v2".to_string();
+    def.transport = TransportConfig::Stdio {
+        command: "npx".to_string(),
+        args: vec!["-y".to_string(), "@acme/brevo@2.0".to_string()],
+        env: HashMap::from([("BREVO_KEY".to_string(), "${input:BREVO_KEY}".to_string())]),
+        metadata: TransportMetadata::default(),
+    };
+    let propagated = app_service
+        .propagate_private_definition(&def)
+        .await
+        .unwrap();
+    assert_eq!(propagated.len(), 2);
+
+    // Both Spaces receive v2 definition while preserving their own credentials.
+    for (space, expected_key) in [(&space_a, "key-client-a"), (&space_b, "key-client-b")] {
+        let loaded = app_service
+            .get(&space.id.to_string(), "brevo-mcp")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(loaded.server_name.as_deref(), Some("Brevo MCP v2"));
+        assert_eq!(
+            loaded.input_values.get("BREVO_KEY").map(String::as_str),
+            Some(expected_key)
+        );
+        let TransportConfig::Stdio { args, .. } = loaded.get_definition().unwrap().transport else {
+            panic!("expected stdio");
+        };
+        assert_eq!(args, vec!["-y", "@acme/brevo@2.0"]);
+    }
+
+    // Detach Space B to its own space config file; Space B no longer receives library updates.
+    let spaces_dir = tempfile::tempdir().unwrap();
+    let detached = app_service
+        .detach_to_user_config(space_b.id, "brevo-mcp", spaces_dir.path())
+        .await
+        .unwrap();
+    assert!(matches!(
+        detached.source,
+        InstallationSource::UserConfig { .. }
+    ));
+    assert!(spaces_dir
+        .path()
+        .join(format!("{}.json", space_b.id))
+        .is_file());
+
+    def.name = "Brevo MCP v3".to_string();
+    let propagated_v3 = app_service
+        .propagate_private_definition(&def)
+        .await
+        .unwrap();
+    assert_eq!(propagated_v3.len(), 1);
+    assert_eq!(propagated_v3[0].space_id, space_a.id.to_string());
+
+    let loaded_a = app_service
+        .get(&space_a.id.to_string(), "brevo-mcp")
+        .await
+        .unwrap()
+        .unwrap();
+    let loaded_b = app_service
+        .get(&space_b.id.to_string(), "brevo-mcp")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(loaded_a.server_name.as_deref(), Some("Brevo MCP v3"));
+    assert_eq!(loaded_b.server_name.as_deref(), Some("Brevo MCP v2"));
+
+    // Promote Space B back into Private Library: extracts literal secrets into
+    // Space B's encrypted input_values, updates SQLite before removing the entry
+    // from <space_b>.json, preserves existing credentials, and resumes propagation.
+    def.name = "Brevo MCP v4".to_string();
+    def.icon = Some("data:image/png;base64,iVBORw0KGgo=".to_string());
+    let mut def_with_literal = def.clone();
+    if let TransportConfig::Stdio { ref mut env, .. } = def_with_literal.transport {
+        env.insert(
+            "EXTRA_SECRET".to_string(),
+            "space-b-only-secret".to_string(),
+        );
+    }
+    let extracted = mcpmux_core::move_definition_literals_to_inputs(&mut def_with_literal);
+    assert_eq!(
+        extracted.get("EXTRA_SECRET").map(String::as_str),
+        Some("space-b-only-secret")
+    );
+    let promoted = app_service
+        .promote_user_config_to_private_library(
+            space_b.id,
+            "brevo-mcp",
+            &def_with_literal,
+            &extracted,
+            spaces_dir.path(),
+        )
+        .await
+        .unwrap()
+        .expect("promoted server row");
+    assert_eq!(promoted.source, InstallationSource::PrivateLibrary);
+    assert_eq!(
+        promoted.input_values.get("BREVO_KEY").map(String::as_str),
+        Some("key-client-b")
+    );
+    assert_eq!(
+        promoted
+            .input_values
+            .get("EXTRA_SECRET")
+            .map(String::as_str),
+        Some("space-b-only-secret")
+    );
+    assert!(
+        !promoted
+            .cached_definition
+            .as_deref()
+            .unwrap_or("")
+            .contains("space-b-only-secret"),
+        "cached_definition must hold placeholder, never plaintext secret"
+    );
+
+    let space_b_json =
+        std::fs::read_to_string(spaces_dir.path().join(format!("{}.json", space_b.id))).unwrap();
+    let space_b_doc: serde_json::Value = serde_json::from_str(&space_b_json).unwrap();
+    assert!(space_b_doc["mcpServers"]["brevo-mcp"].is_null());
+
+    // Detaching an ID containing '/' must be refused so UserSpaceSyncService
+    // cannot normalize it differently and wipe credentials.
+    let mut slash_def = def.clone();
+    slash_def.id = "io.github/slash-server".to_string();
+    slash_def.source = ServerSource::Registry {
+        url: "https://registry.test".to_string(),
+        name: "Test".to_string(),
+    };
+    app_service
+        .install(space_a.id, &slash_def.id, &slash_def, HashMap::new())
+        .await
+        .unwrap();
+    assert!(
+        app_service
+            .detach_to_user_config(space_a.id, &slash_def.id, spaces_dir.path())
+            .await
+            .is_err(),
+        "detaching a '/'-bearing registry ID must fail safely instead of wiping credentials"
+    );
+
+    let propagated_v4 = app_service
+        .propagate_private_definition(&def)
+        .await
+        .unwrap();
+    assert_eq!(propagated_v4.len(), 2);
+}

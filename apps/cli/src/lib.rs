@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use args::{
     BaseDirsCommand, Cli, ClientsCommand, Command, ConfigCommand, DaemonCommand,
-    FeatureSetsCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand, SpacesCommand,
-    WorkspaceCommand, WorkspacesCommand,
+    FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
+    SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
 use client::ControlClient;
 
@@ -91,6 +91,7 @@ pub async fn run(cli: Cli) -> Result<ExitCode> {
         Command::FeatureSets { command } => run_feature_sets(&mut client, &cli, command).await?,
         Command::Servers { command } => run_servers(&mut client, &cli, command).await?,
         Command::Registry { command } => run_registry(&mut client, &cli, command).await?,
+        Command::Library { command } => run_library(&mut client, &cli, command).await?,
         Command::Workspaces { command } => run_workspaces(&mut client, &cli, command).await?,
         Command::Clients { command } => run_clients(&mut client, &cli, command).await?,
         Command::Config { command } => run_config(&mut client, &cli, command).await?,
@@ -418,6 +419,105 @@ async fn run_registry(
                 )
                 .await?;
             emit(&cli.output, &value, render_registry)
+        }
+    }
+}
+
+async fn run_library(
+    client: &mut ControlClient,
+    cli: &Cli,
+    command: &LibraryCommand,
+) -> Result<()> {
+    match command {
+        LibraryCommand::List => {
+            let value = client.call(Method::LibraryList, json!({})).await?;
+            emit(&cli.output, &value, render_library)
+        }
+        LibraryCommand::Save { file, no_propagate } => {
+            const MAX_LIBRARY_FILE_BYTES: u64 = 4 * 1024 * 1024;
+            let meta = std::fs::metadata(file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            if meta.len() > MAX_LIBRARY_FILE_BYTES {
+                bail!(
+                    "{} exceeds maximum allowed size ({MAX_LIBRARY_FILE_BYTES} bytes)",
+                    file.display()
+                );
+            }
+            let raw = std::fs::read_to_string(file)
+                .map_err(|e| anyhow::anyhow!("cannot read {}: {e}", file.display()))?;
+            let definition: Value = serde_json::from_str(&raw)
+                .map_err(|e| anyhow::anyhow!("{} is not valid JSON: {e}", file.display()))?;
+
+            if !cli.yes {
+                let id = definition
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("<unnamed>");
+                let name = definition
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(id);
+                let transport = definition.get("transport").unwrap_or(&definition);
+                let target = if let Some(cmd) = transport.get("command").and_then(|v| v.as_str()) {
+                    let args: Vec<&str> = transport
+                        .get("args")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| arr.iter().filter_map(|x| x.as_str()).collect())
+                        .unwrap_or_default();
+                    let env_names: Vec<&str> = transport
+                        .get("env")
+                        .and_then(|v| v.as_object())
+                        .map(|m| m.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    format!(
+                        "stdio: {} {} (env keys: [{}])",
+                        cmd,
+                        args.join(" "),
+                        env_names.join(", ")
+                    )
+                } else if let Some(url) = transport.get("url").and_then(|v| v.as_str()) {
+                    let header_names: Vec<&str> = transport
+                        .get("headers")
+                        .and_then(|v| v.as_object())
+                        .map(|m| m.keys().map(String::as_str).collect())
+                        .unwrap_or_default();
+                    format!("http: {url} (headers: [{}])", header_names.join(", "))
+                } else {
+                    "unknown transport".to_string()
+                };
+                let preview = format!(
+                    "will save private server '{id}' ({name})\n  {target}\n  propagate to linked spaces: {}",
+                    !no_propagate
+                );
+                match cli.output {
+                    OutputMode::Human => println!("{preview}"),
+                    OutputMode::Json => eprintln!("{preview}"),
+                }
+            }
+            let action = if *no_propagate {
+                "save this server to the private library"
+            } else {
+                "save this server to the private library and reconnect linked enabled spaces"
+            };
+            confirm(cli, action)?;
+
+            let value = client
+                .call(
+                    Method::LibrarySave,
+                    json!({
+                        "definition": definition,
+                        "propagate": !no_propagate,
+                    }),
+                )
+                .await?;
+            emit(&cli.output, &value, render_library_saved)
+        }
+        LibraryCommand::Delete { server_id } => {
+            confirm(cli, &format!("delete private server {server_id}"))?;
+            let value = client
+                .call(Method::LibraryDelete, json!({ "server_id": server_id }))
+                .await?;
+            emit(&cli.output, &value, render_mutation)
         }
     }
 }
@@ -1267,6 +1367,39 @@ fn render_registry(value: &Value) -> Result<()> {
 
 fn render_mutation(value: &Value) -> Result<()> {
     println!("{}", serde_json::to_string(value)?);
+    Ok(())
+}
+
+fn render_library(value: &Value) -> Result<()> {
+    for server in as_array(value) {
+        let transport = server
+            .get("transport")
+            .and_then(|t| t.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        println!(
+            "{}  {}  ({})",
+            str_at(server, "id"),
+            str_at(server, "name"),
+            transport
+        );
+    }
+    Ok(())
+}
+
+fn render_library_saved(value: &Value) -> Result<()> {
+    let def = value.get("definition").unwrap_or(value);
+    let propagated = value
+        .get("propagated_spaces")
+        .map(as_array)
+        .unwrap_or_default()
+        .len();
+    println!(
+        "{}  {}  (propagated_spaces={})",
+        str_at(def, "id"),
+        str_at(def, "name"),
+        propagated
+    );
     Ok(())
 }
 

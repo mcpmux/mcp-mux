@@ -93,6 +93,11 @@ pub enum Command {
         #[command(subcommand)]
         command: RegistryCommand,
     },
+    /// Manage the local Private Library of reusable server definitions.
+    Library {
+        #[command(subcommand)]
+        command: LibraryCommand,
+    },
     /// Manage workspace bindings.
     Workspaces {
         #[command(subcommand)]
@@ -261,6 +266,23 @@ pub enum RegistryCommand {
         #[arg(long)]
         refresh: bool,
     },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum LibraryCommand {
+    /// List definitions in the local Private Library.
+    List,
+    /// Save (create or update) a Private Library definition from a JSON file.
+    Save {
+        /// Path to a ServerDefinition JSON file.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+        /// Do not propagate updates to Spaces already installed from this definition.
+        #[arg(long)]
+        no_propagate: bool,
+    },
+    /// Delete a definition from the Private Library.
+    Delete { server_id: String },
 }
 
 #[derive(Debug, Clone, Subcommand)]

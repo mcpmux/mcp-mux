@@ -5,15 +5,18 @@
  */
 
 import { useEffect, useState } from 'react';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, FolderInput, Lock, Plus } from 'lucide-react';
 import { useToast, ToastContainer } from '@mcpmux/ui';
-import { useRegistryStore } from '../../stores/registryStore';
-import type { ServerViewModel } from '../../types/registry';
+import { useRegistryStore, type RegistrySourceFilter } from '../../stores/registryStore';
+import type { ServerDefinition, ServerViewModel } from '../../types/registry';
 import { ServerCard } from './ServerCard';
 import { ServerDetailModal } from './ServerDetailModal';
+import { PrivateServerModal } from '@/components/PrivateServerModal';
+import { ImportCustomServersModal } from '@/components/ImportCustomServersModal';
 import { useViewSpace, useNavigateTo } from '@/stores';
 import { capture } from '@/lib/analytics';
 import { RequestServerCTA, ContributeMenu } from '@/components/Contribute';
+import { copyPrivateShareJson } from '@/lib/privateShare';
 
 export function RegistryPage() {
   const {
@@ -21,6 +24,7 @@ export function RegistryPage() {
     displayServers,
     uiConfig,
     activeFilters,
+    sourceFilter,
     activeSort,
     searchQuery,
     isLoading,
@@ -28,6 +32,7 @@ export function RegistryPage() {
     selectedServer,
     isOffline,
     loadRegistry,
+    setSourceFilter,
     setFilter,
     setSort,
     search,
@@ -40,14 +45,21 @@ export function RegistryPage() {
   } = useRegistryStore();
 
   const [localSearch, setLocalSearch] = useState('');
+  const [editingPrivateServer, setEditingPrivateServer] = useState<
+    ServerDefinition | null | 'new'
+  >(null);
+  const [showImportCustomModal, setShowImportCustomModal] = useState(false);
   const viewSpace = useViewSpace();
   const navigateTo = useNavigateTo();
   const { toasts, success, error: showToastError, dismiss } = useToast();
 
+  const privateCount = servers.filter((s) => s.source.type === 'PrivateLibrary').length;
+
   const itemsPerPage = uiConfig?.items_per_page ?? 24;
 
-  // Create a key that changes when filters/search/sort change to reset pagination
+  // Create a key that changes when filters/search/sort/source tab change to reset pagination
   const paginationKey = JSON.stringify({
+    source: sourceFilter,
     filters: activeFilters,
     sort: activeSort,
     search: searchQuery,
@@ -149,6 +161,30 @@ export function RegistryPage() {
     }
   };
 
+  const handleSharePrivate = async (server: ServerViewModel): Promise<boolean> => {
+    try {
+      const { scrubbed } = await copyPrivateShareJson(server);
+      if (scrubbed.length > 0) {
+        success(
+          'Copied scrubbed share JSON',
+          `Replaced literal secret(s) (${scrubbed.join(', ')}) with \${input:...} placeholders before copying.`,
+          { duration: 7000 }
+        );
+      } else {
+        success(
+          'Copied share JSON',
+          `Copied "${server.name}" — teammates can paste it via Add Private Server → Paste JSON.`,
+          { duration: 5000 }
+        );
+      }
+      return true;
+    } catch (e) {
+      const reason = e instanceof Error ? e.message : String(e);
+      showToastError('Copy failed', reason);
+      return false;
+    }
+  };
+
   // Check if any filters are active
   const hasActiveFilters = Object.values(activeFilters).some((v) => v && v !== 'all');
 
@@ -168,19 +204,71 @@ export function RegistryPage() {
               </span>
             )}
           </div>
-          {/* Always-reachable contribute menu — users don't have to trigger
-              an empty search to find the request / bug / feature links. */}
-          <ContributeMenu variant="ghost" size="sm" />
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => setShowImportCustomModal(true)}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--border))] px-3 py-1.5 text-sm font-medium transition-colors hover:bg-[rgb(var(--surface-hover))]"
+              data-testid="import-custom-servers-btn"
+              title="Import custom servers already configured in your Spaces into My Library"
+            >
+              <FolderInput className="h-4 w-4" />
+              Import from Spaces
+            </button>
+            <button
+              type="button"
+              onClick={() => setEditingPrivateServer('new')}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-[rgb(var(--primary))] px-3 py-1.5 text-sm font-medium text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))]"
+              data-testid="add-private-server-btn"
+            >
+              <Plus className="h-4 w-4" />
+              Add Private Server
+            </button>
+            {/* Always-reachable contribute menu — users don't have to trigger
+                an empty search to find the request / bug / feature links. */}
+            <ContributeMenu variant="ghost" size="sm" />
+          </div>
         </div>
         <p className="text-sm text-[rgb(var(--muted))]">
           {isOffline
-            ? 'Showing cached servers (no internet connection)'
-            : 'Browse the registry and add new tools to this Space in one click'}
+            ? 'Showing cached and private library servers (no internet connection)'
+            : 'Browse public registry and your private library to add tools to this Space in one click'}
         </p>
       </div>
 
       {/* Search and Filters */}
       <div className="space-y-4 border-b border-[rgb(var(--border-subtle))] p-4">
+        {/* Source Tabs */}
+        <div className="flex flex-wrap items-center gap-2" role="tablist" aria-label="Catalog source">
+          {(
+            [
+              { id: 'all', label: `All (${servers.length})` },
+              { id: 'public', label: `Public Registry (${servers.length - privateCount})` },
+              { id: 'private', label: `My Library (${privateCount})`, icon: Lock },
+            ] as { id: RegistrySourceFilter; label: string; icon?: typeof Lock }[]
+          ).map((tab) => {
+            const Icon = tab.icon;
+            const active = sourceFilter === tab.id;
+            return (
+              <button
+                key={tab.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                onClick={() => setSourceFilter(tab.id)}
+                data-testid={`source-tab-${tab.id}`}
+                className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                  active
+                    ? 'bg-[rgb(var(--primary))]/15 text-[rgb(var(--primary))] ring-1 ring-[rgb(var(--primary))]/30'
+                    : 'bg-[rgb(var(--surface-hover))] text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))]'
+                }`}
+              >
+                {Icon && <Icon className="h-3.5 w-3.5" />}
+                {tab.label}
+              </button>
+            );
+          })}
+        </div>
         {/* Search */}
         <div className="relative">
           <svg
@@ -266,21 +354,43 @@ export function RegistryPage() {
           </div>
         ) : displayServers.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center px-8 text-[rgb(var(--muted))]">
-            <svg className="mb-4 h-16 w-16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-              <path
-                strokeLinecap="round"
-                strokeLinejoin="round"
-                strokeWidth={1}
-                d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
-              />
-            </svg>
-            <p className="text-lg">No servers found</p>
-            <p className="mb-6 text-sm">Try adjusting your search or filters</p>
-            {/* Empty-search CTA — push the user toward requesting or
-                contributing the missing server rather than just giving up. */}
-            <div className="w-full max-w-xl">
-              <RequestServerCTA searchTerm={searchQuery || undefined} />
-            </div>
+            {sourceFilter === 'private' && privateCount === 0 && !searchQuery && !hasActiveFilters ? (
+              <>
+                <Lock className="mb-4 h-12 w-12 text-purple-500/70" />
+                <p className="text-lg text-[rgb(var(--foreground))]">Your Private Library is empty</p>
+                <p className="mb-6 max-w-md text-center text-sm">
+                  Define private or in-development MCP servers once here, then install them across
+                  any Space with isolated credentials.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setEditingPrivateServer('new')}
+                  className="inline-flex items-center gap-2 rounded-lg bg-[rgb(var(--primary))] px-4 py-2 text-sm font-medium text-[rgb(var(--primary-foreground))] hover:bg-[rgb(var(--primary-hover))]"
+                  data-testid="empty-add-private-btn"
+                >
+                  <Plus className="h-4 w-4" />
+                  Create Private Server
+                </button>
+              </>
+            ) : (
+              <>
+                <svg className="mb-4 h-16 w-16" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth={1}
+                    d="M9.172 16.172a4 4 0 015.656 0M9 10h.01M15 10h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z"
+                  />
+                </svg>
+                <p className="text-lg">No servers found</p>
+                <p className="mb-6 text-sm">Try adjusting your search or filters</p>
+                {/* Empty-search CTA — push the user toward requesting or
+                    contributing the missing server rather than just giving up. */}
+                <div className="w-full max-w-xl">
+                  <RequestServerCTA searchTerm={searchQuery || undefined} />
+                </div>
+              </>
+            )}
           </div>
         ) : (
           <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -290,6 +400,8 @@ export function RegistryPage() {
                 server={server}
                 onUninstall={handleUninstall}
                 onViewDetails={selectServer}
+                onEditPrivate={(s) => setEditingPrivateServer(s)}
+                onSharePrivate={handleSharePrivate}
                 isLoading={isLoading}
               />
             ))}
@@ -360,7 +472,37 @@ export function RegistryPage() {
           onClose={() => selectServer(null)}
           onInstall={handleInstall}
           onUninstall={handleUninstall}
+          onEditPrivate={(s) => {
+            selectServer(null);
+            setEditingPrivateServer(s);
+          }}
           isLoading={isLoading}
+        />
+      )}
+
+      {/* Private Library Create / Edit Modal */}
+      {editingPrivateServer !== null && (
+        <PrivateServerModal
+          initialServer={editingPrivateServer === 'new' ? null : editingPrivateServer}
+          onClose={() => setEditingPrivateServer(null)}
+          onSaved={async (message) => {
+            setEditingPrivateServer(null);
+            await loadRegistry(viewSpace?.id);
+            success('Private Library updated', message);
+          }}
+        />
+      )}
+
+      {/* Import Existing Custom Servers from Spaces */}
+      {showImportCustomModal && (
+        <ImportCustomServersModal
+          onClose={() => setShowImportCustomModal(false)}
+          onImported={async (message) => {
+            setShowImportCustomModal(false);
+            setSourceFilter('private');
+            await loadRegistry(viewSpace?.id);
+            success('Private Library updated', message);
+          }}
         />
       )}
     </div>

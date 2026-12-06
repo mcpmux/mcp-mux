@@ -36,9 +36,13 @@ pub async fn refresh_registry(state: State<'_, AppState>) -> Result<u32, String>
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
-    // Auto-install user-configured servers
-    let servers = state.server_discovery.list().await;
-    let count = auto_install_user_servers(&state, &servers).await?;
+    // Auto-install user-configured servers from Space JSON files
+    let user_servers = state
+        .server_discovery
+        .list_user_space_definitions()
+        .await
+        .map_err(|e| format!("Failed to read user space configs: {}", e))?;
+    let count = auto_install_user_servers(&state, &user_servers).await?;
 
     tracing::info!(
         "[refresh_registry] Refresh complete, {} new servers auto-installed",

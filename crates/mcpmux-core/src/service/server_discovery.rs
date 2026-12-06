@@ -460,8 +460,9 @@ impl ServerDiscoveryService {
         Ok(())
     }
 
-    /// Reload only user spaces (called when bundle is unchanged via 304)
-    async fn reload_user_spaces(&self) {
+    /// Reload only user spaces (called when bundle is unchanged via 304 or a
+    /// user-space config file changes)
+    pub async fn reload_user_spaces(&self) {
         // Get current servers (registry servers from cache)
         let mut servers = self.servers.read().await.clone();
 

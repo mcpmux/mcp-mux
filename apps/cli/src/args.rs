@@ -6,7 +6,7 @@
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Output mode. `human` is the default; `json` is stable for scripts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -287,6 +287,8 @@ pub enum ServersCommand {
         #[arg(long, value_name = "SPACE")]
         space: Option<String>,
     },
+    /// Create a custom server in a Space.
+    Create(Box<ServersCreateArgs>),
     /// Update an installed server's inputs, env, args, or headers.
     Configure {
         server_id: String,
@@ -322,6 +324,52 @@ pub enum ServersCommand {
         #[arg(long, value_name = "SPACE")]
         space: Option<String>,
     },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServersCreateArgs {
+    /// Server id (normalized to an MCP-safe lowercase id).
+    pub server_id: String,
+    #[arg(long, value_name = "SPACE")]
+    pub space: Option<String>,
+    /// JSON file with a single server object (`command`/`args`/`env` or
+    /// `url`/`headers`, plus optional `name`, `description`, `alias`,
+    /// `icon`, `inputs`).
+    #[arg(long, value_name = "FILE")]
+    pub file: Option<PathBuf>,
+    /// Display name (defaults to the server id).
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Server description.
+    #[arg(long)]
+    pub description: Option<String>,
+    /// Short tool-prefix alias.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Icon emoji or URL.
+    #[arg(long)]
+    pub icon: Option<String>,
+    /// Stdio command to run (mutually exclusive with `--url`).
+    #[arg(long, value_name = "CMD")]
+    pub command: Option<String>,
+    /// Command argument; repeatable (`--arg -y --arg pkg`).
+    #[arg(long = "arg", value_name = "ARG", allow_hyphen_values = true)]
+    pub args: Vec<String>,
+    /// Environment variable (`KEY=VALUE`); repeatable.
+    #[arg(long = "env", value_name = "KEY=VALUE")]
+    pub env: Vec<String>,
+    /// HTTP endpoint URL (mutually exclusive with `--command`).
+    #[arg(long, value_name = "URL")]
+    pub url: Option<String>,
+    /// HTTP header (`KEY=VALUE`); repeatable.
+    #[arg(long = "header", value_name = "KEY=VALUE")]
+    pub headers: Vec<String>,
+    /// Input value (`ID=VALUE`); repeatable.
+    #[arg(long = "input", value_name = "ID=VALUE")]
+    pub inputs: Vec<String>,
+    /// Enable and connect the server immediately after creating it.
+    #[arg(long)]
+    pub enable: bool,
 }
 
 #[derive(Debug, Clone, Subcommand)]

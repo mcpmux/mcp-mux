@@ -1,7 +1,6 @@
 //! `mcpmux-cli` operator CLI implementation.
 
 pub mod args;
-pub mod client;
 
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -9,6 +8,7 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Result};
 use mcpmux_control::{Method, ServersCreateParams};
+use mcpmux_control_client::ControlClient;
 use serde_json::{json, Value};
 
 use args::{
@@ -16,7 +16,6 @@ use args::{
     FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
     SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
-use client::ControlClient;
 
 /// Run the CLI, returning the process exit code.
 pub async fn run(cli: Cli) -> Result<ExitCode> {

@@ -1,4 +1,22 @@
-//! Control-socket / Named Pipe client for the CLI.
+//! Async client for the McpMux daemon control protocol.
+//!
+//! This is the client half of [`mcpmux_control`], extracted from the operator
+//! CLI so that any front-end can drive a running `mcpmuxd` instead of opening
+//! the SQLite database directly.
+//!
+//! The desktop app uses this to *attach* to a daemon that already owns the
+//! data directory. That matters because the daemon holds an exclusive lock on
+//! the data directory and keeps live gateway state (stdio pools, in-flight
+//! OAuth, compiled FeatureSets) in memory: two processes writing the same
+//! database would diverge from that in-memory state. With the daemon as the
+//! single writer, the desktop app is just another client — it reads and
+//! writes through the same protocol the CLI uses, and receives the same
+//! `DomainEvent` stream, so a change made in either place shows up in the
+//! other.
+//!
+//! Transport is a Unix domain socket on Unix and a Named Pipe on Windows,
+//! matching the daemon's own endpoint. The daemon authenticates the peer by
+//! UID; this client refuses to talk to an endpoint served by another user.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -10,6 +28,11 @@ use mcpmux_control::{
 };
 use serde::Serialize;
 use tokio::io::BufReader;
+
+pub mod repositories;
+pub mod shared;
+
+pub use shared::SharedControlClient;
 
 #[cfg(unix)]
 use tokio::net::unix::{OwnedReadHalf, OwnedWriteHalf};
@@ -36,20 +59,6 @@ fn check_peer_uid(path: &Path, peer_uid: u32, own_uid: u32) -> Result<()> {
     Ok(())
 }
 
-/// Connected control-socket or Named Pipe client.
-pub struct ControlClient {
-    #[cfg(unix)]
-    reader: BufReader<OwnedReadHalf>,
-    #[cfg(unix)]
-    writer: OwnedWriteHalf,
-    #[cfg(windows)]
-    reader: BufReader<ReadHalf<NamedPipeClient>>,
-    #[cfg(windows)]
-    writer: WriteHalf<NamedPipeClient>,
-    /// Pid of the process serving the endpoint, when the OS reports it.
-    peer_pid: Option<i32>,
-}
-
 /// Open the control pipe, retrying while every server instance is momentarily
 /// busy (`ERROR_PIPE_BUSY`, os error 231). That state is transient by design on
 /// Windows: the daemon creates a fresh instance right after accepting a client.
@@ -68,6 +77,20 @@ async fn open_pipe_with_retry(path: &str) -> std::io::Result<NamedPipeClient> {
             Err(e) => return Err(e),
         }
     }
+}
+
+/// Connected control-socket or Named Pipe client.
+pub struct ControlClient {
+    #[cfg(unix)]
+    reader: BufReader<OwnedReadHalf>,
+    #[cfg(unix)]
+    writer: OwnedWriteHalf,
+    #[cfg(windows)]
+    reader: BufReader<ReadHalf<NamedPipeClient>>,
+    #[cfg(windows)]
+    writer: WriteHalf<NamedPipeClient>,
+    /// Pid of the process serving the endpoint, when the OS reports it.
+    peer_pid: Option<i32>,
 }
 
 impl ControlClient {
@@ -186,6 +209,24 @@ impl ControlClient {
         }
 
         Ok(response.data.unwrap_or(serde_json::Value::Null))
+    }
+
+    /// Send one request and decode the response into `T`.
+    ///
+    /// Convenience wrapper over [`Self::call`] for the common case where the
+    /// daemon returns a single typed value.
+    pub async fn call_typed<T: serde::de::DeserializeOwned>(
+        &mut self,
+        method: Method,
+        params: impl Serialize,
+    ) -> Result<T> {
+        let value = self.call(method, params).await?;
+        serde_json::from_value(value).with_context(|| {
+            format!(
+                "daemon returned an unexpected shape for {}",
+                method.as_str()
+            )
+        })
     }
 
     /// Subscribe to the daemon event stream, invoking `on_event` for each

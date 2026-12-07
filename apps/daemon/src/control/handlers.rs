@@ -11,23 +11,34 @@ use std::sync::Arc;
 
 use mcpmux_control::{
     codes, AuthUrlResponse, BaseDirsAddParams, BaseDirsListParams, BaseDirsRemoveParams,
+    BuiltinConfigGetParams, BuiltinConfigSetServerParams, BuiltinConfigSetToolParams,
     ClientsCreateParams, ClientsDeleteParams, ClientsListParams, ConfigExportParams,
     ConfigExportResponse, ConfigExportSpaceParams, ConfigExportSpaceResponse, ConfigImportParams,
-    ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse, DaemonStatus,
+    ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse,
+    CredentialProfilesDeleteParams, CredentialProfilesGetParams, CredentialProfilesListParams,
+    CredentialProfilesRenameParams, CredentialProfilesSaveParams,
+    CredentialProfilesUsageCountParams, CredentialWire, CredentialWireList,
+    CredentialsClearTokensParams, CredentialsDeleteAllParams, CredentialsDeleteParams,
+    CredentialsGetParams, CredentialsListParams, CredentialsSaveParams, DaemonStatus,
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
     FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
-    LogsListParams, Method, PortResponse, PortSetParams, RegistryListParams, RegistrySearchParams,
-    RequestEnvelope, ServersAddParams, ServersAuthenticateParams, ServersConfigureParams,
-    ServersCreateParams, ServersFeaturesParams, ServersInspectParams, ServersListParams,
-    ServersRemoveParams, ServersTargetParams, SpacesCreateParams, SpacesDeleteParams,
-    SpacesGetParams, SpacesSetDefaultParams, WorkspaceConfigParams, WorkspaceConfigResponse,
-    WorkspacesBindParams, WorkspacesListParams, WorkspacesUnbindParams,
+    LogsListParams, Method, OutboundOauthDeleteParams, OutboundOauthGetParams,
+    OutboundOauthListParams, OutboundOauthSaveParams, OutboundOauthWire, PortResponse,
+    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope,
+    ServerFeaturesDeleteParams, ServerFeaturesUpsertParams, ServersAddParams,
+    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams, ServersFeaturesParams,
+    ServersGetFeatureParams, ServersGetParams, ServersInspectParams, ServersListFullParams,
+    ServersListParams, ServersRemoveParams, ServersSaveParams, ServersTargetParams,
+    SettingsDeleteParams, SettingsGetParams, SettingsListParams, SettingsSetParams,
+    SpacesCreateParams, SpacesDeleteParams, SpacesGetParams, SpacesSetDefaultParams,
+    SpacesUpdateParams, WorkspaceConfigParams, WorkspaceConfigResponse, WorkspacesBindParams,
+    WorkspacesListParams, WorkspacesUnbindParams,
 };
 use mcpmux_core::{
-    ConfigExporter, ConfigFormat, DomainEvent, EventSender, FeatureType, LogLevel, MemberMode,
-    PermissionAppService, ResolvedServer, ResolvedTransport, ServerAppService, ServerDefinition,
-    TransportConfig, WorkspaceBinding,
+    ConfigExporter, ConfigFormat, Credential, CredentialType, DomainEvent, EventSender,
+    FeatureType, LogLevel, MemberMode, PermissionAppService, ResolvedServer, ResolvedTransport,
+    ServerAppService, ServerDefinition, TransportConfig, WorkspaceBinding,
 };
 use mcpmux_gateway::pool::transport::resolution::{
     combine_profile_inputs, resolve_linked_profile, resolve_transport_config,
@@ -240,6 +251,7 @@ pub async fn dispatch(
         Method::SpacesCreate => spaces_create(state, params(request)?).await,
         Method::SpacesDelete => spaces_delete(state, params(request)?).await,
         Method::SpacesSetDefault => spaces_set_default(state, params(request)?).await,
+        Method::SpacesUpdate => spaces_update(state, params(request)?).await,
         Method::BaseDirsList => base_dirs_list(state, params(request)?).await,
         Method::BaseDirsAdd => base_dirs_add(state, params(request)?).await,
         Method::BaseDirsRemove => base_dirs_remove(state, params(request)?).await,
@@ -253,6 +265,8 @@ pub async fn dispatch(
             feature_sets_remove_member(state, params(request)?).await
         }
         Method::ServersList => servers_list(state, params(request)?).await,
+        Method::ServersListFull => servers_list_full(state, params(request)?).await,
+        Method::ServersGet => servers_get(state, params(request)?).await,
         Method::ServersInspect => servers_inspect(state, params(request)?).await,
         Method::ServersFeatures => servers_features(state, params(request)?).await,
         Method::RegistryList => registry_list(state, params(request)?).await,
@@ -266,6 +280,7 @@ pub async fn dispatch(
         Method::ServersEnable => servers_enable(state, params(request)?).await,
         Method::ServersDisable => servers_disable(state, params(request)?).await,
         Method::ServersRemove => servers_remove(state, params(request)?).await,
+        Method::ServersSave => servers_save(state, params(request)?).await,
         Method::ServersAuthenticate => servers_authenticate(state, params(request)?).await,
         Method::WorkspacesList => workspaces_list(state, params(request)?).await,
         Method::WorkspacesBind => workspaces_bind(state, params(request)?).await,
@@ -282,6 +297,38 @@ pub async fn dispatch(
         Method::PortGet => port_get(state).await,
         Method::PortSet => port_set(state, params(request)?).await,
         Method::PortClear => port_clear(state).await,
+        Method::SettingsGet => settings_get(state, params(request)?).await,
+        Method::SettingsSet => settings_set(state, params(request)?).await,
+        Method::SettingsDelete => settings_delete(state, params(request)?).await,
+        Method::SettingsList => settings_list(state, params(request)?).await,
+        Method::CredentialsList => credentials_list(state, params(request)?).await,
+        Method::CredentialsGet => credentials_get(state, params(request)?).await,
+        Method::CredentialsSave => credentials_save(state, params(request)?).await,
+        Method::CredentialsDelete => credentials_delete(state, params(request)?).await,
+        Method::CredentialsDeleteAll => credentials_delete_all(state, params(request)?).await,
+        Method::CredentialsClearTokens => credentials_clear_tokens(state, params(request)?).await,
+        Method::CredentialProfilesList => credential_profiles_list(state, params(request)?).await,
+        Method::CredentialProfilesGet => credential_profiles_get(state, params(request)?).await,
+        Method::CredentialProfilesSave => credential_profiles_save(state, params(request)?).await,
+        Method::CredentialProfilesRename => {
+            credential_profiles_rename(state, params(request)?).await
+        }
+        Method::CredentialProfilesDelete => {
+            credential_profiles_delete(state, params(request)?).await
+        }
+        Method::CredentialProfilesUsageCount => {
+            credential_profiles_usage_count(state, params(request)?).await
+        }
+        Method::BuiltinConfigGet => builtin_config_get(state, params(request)?).await,
+        Method::BuiltinConfigSetServer => builtin_config_set_server(state, params(request)?).await,
+        Method::BuiltinConfigSetTool => builtin_config_set_tool(state, params(request)?).await,
+        Method::ServerFeaturesUpsert => server_features_upsert(state, params(request)?).await,
+        Method::ServerFeaturesDelete => server_features_delete(state, params(request)?).await,
+        Method::ServersGetFeature => servers_get_feature(state, params(request)?).await,
+        Method::OutboundOauthList => outbound_oauth_list(state, params(request)?).await,
+        Method::OutboundOauthGet => outbound_oauth_get(state, params(request)?).await,
+        Method::OutboundOauthSave => outbound_oauth_save(state, params(request)?).await,
+        Method::OutboundOauthDelete => outbound_oauth_delete(state, params(request)?).await,
         Method::EventsSubscribe => Err(ApiError::internal(
             "events.subscribe must be handled by the connection loop",
         )),
@@ -752,6 +799,44 @@ async fn spaces_set_default(
         .await
         .map_err(|e| ApiError::not_found(e.to_string()))?;
     Ok(json!({"default_space_id": p.space_id}))
+}
+
+/// Update a Space's display fields.
+///
+/// `SpaceService::rename` only covers the name; the desktop also edits the
+/// icon and the description, so this goes through the repository to apply a
+/// partial update and returns the whole updated Space.
+async fn spaces_update(
+    state: &ControlState,
+    p: SpacesUpdateParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = Uuid::parse_str(&p.space_id).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let repo = &state.runtime.repositories.space;
+    let mut space = repo
+        .get(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("space {} not found", p.space_id)))?;
+
+    if let Some(name) = p.name {
+        space.name = name;
+    }
+    if let Some(icon) = p.icon {
+        space.icon = icon;
+    }
+    if let Some(description) = p.description {
+        space.description = description;
+    }
+    space.updated_at = chrono::Utc::now();
+
+    repo.update(&space)
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+
+    state.emit(DomainEvent::SpaceUpdated {
+        space_id: space.id,
+        name: space.name.clone(),
+    });
+    Ok(serde_json::to_value(space).expect("Space is serializable"))
 }
 
 // =============================================================================
@@ -2018,6 +2103,87 @@ async fn servers_remove(
     }))
 }
 
+/// `servers.list-full` returns the complete rows, including configured input
+/// values.
+///
+/// `servers.list` stays redacted on purpose: it is the method an operator CLI
+/// prints, and it never echoes secret values. The desktop app attached to the
+/// daemon is a different audience — it renders the configured inputs of a
+/// server the user owns, over a peer-authenticated local socket — so it needs
+/// the values back.
+async fn servers_list_full(
+    state: &ControlState,
+    p: ServersListFullParams,
+) -> Result<serde_json::Value, ApiError> {
+    let rows = match &p.space_id {
+        Some(raw) => {
+            let space = resolve_space(state, Some(raw)).await?;
+            state
+                .runtime
+                .repositories
+                .installed_server
+                .list_for_space(&space.to_string())
+                .await?
+        }
+        None => state.runtime.repositories.installed_server.list().await?,
+    };
+
+    Ok(serde_json::to_value(rows).expect("InstalledServer is serializable"))
+}
+
+/// `servers.get` returns one complete row by its id.
+async fn servers_get(
+    state: &ControlState,
+    p: ServersGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = Uuid::parse_str(&p.id).map_err(|e| ApiError::invalid(e.to_string()))?;
+    let server = state
+        .runtime
+        .repositories
+        .installed_server
+        .get(&id)
+        .await?
+        .ok_or_else(|| ApiError::not_found(format!("installed server {} not found", p.id)))?;
+    Ok(serde_json::to_value(server).expect("InstalledServer is serializable"))
+}
+
+/// `servers.save` creates or replaces one row.
+///
+/// The daemon owns the write path: it goes through the repository so the
+/// same validation, credential-profile guard and event emission apply as for
+/// every other write, no matter whether the caller is the CLI or the desktop.
+async fn servers_save(
+    state: &ControlState,
+    p: ServersSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.installed_server;
+    let existing = repo.get(&p.server.id).await?;
+
+    match existing {
+        Some(_) => repo
+            .update(&p.server)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?,
+        None => repo
+            .install(&p.server)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?,
+    }
+
+    let space_id = Uuid::parse_str(&p.server.space_id)
+        .map_err(|e| ApiError::invalid(format!("invalid space id: {e}")))?;
+    state.emit(DomainEvent::ServerConfigUpdated {
+        space_id,
+        server_id: p.server.server_id.clone(),
+    });
+
+    Ok(json!({
+        "id": p.server.id,
+        "space_id": p.server.space_id,
+        "server_id": p.server.server_id,
+    }))
+}
+
 async fn servers_authenticate(
     state: &ControlState,
     p: ServersAuthenticateParams,
@@ -2949,6 +3115,560 @@ async fn port_clear(state: &ControlState) -> Result<serde_json::Value, ApiError>
         default_port: mcpmux_core::DEFAULT_GATEWAY_PORT,
     })
     .expect("PortResponse is serializable"))
+}
+
+// =============================================================================
+// Application settings
+// =============================================================================
+
+/// Read one application setting by key.
+async fn settings_get(
+    state: &ControlState,
+    p: SettingsGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.app_settings;
+    let value = repo
+        .get(&p.key)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"key": p.key, "value": value}))
+}
+
+/// Write one application setting.
+async fn settings_set(
+    state: &ControlState,
+    p: SettingsSetParams,
+) -> Result<serde_json::Value, ApiError> {
+    state
+        .runtime
+        .repositories
+        .app_settings
+        .set(&p.key, &p.value)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"key": p.key}))
+}
+
+/// Remove one application setting.
+async fn settings_delete(
+    state: &ControlState,
+    p: SettingsDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    state
+        .runtime
+        .repositories
+        .app_settings
+        .delete(&p.key)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"key": p.key}))
+}
+
+/// List the application settings, optionally filtered by a key prefix.
+async fn settings_list(
+    state: &ControlState,
+    p: SettingsListParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.app_settings;
+    let entries = match p.prefix.as_deref() {
+        Some(prefix) => repo
+            .list_by_prefix(prefix)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => repo
+            .list()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+    };
+    Ok(json!(entries))
+}
+
+// =============================================================================
+// Credentials and credential profiles
+// =============================================================================
+
+/// Parse a credential type coming from the wire.
+fn parse_credential_type(raw: &str) -> Result<CredentialType, ApiError> {
+    CredentialType::parse(raw)
+        .ok_or_else(|| ApiError::invalid(format!("unknown credential type '{raw}'")))
+}
+
+/// Parse a UUID coming from the wire.
+fn parse_uuid_param(raw: &str, what: &str) -> Result<Uuid, ApiError> {
+    Uuid::parse_str(raw).map_err(|e| ApiError::invalid(format!("invalid {what} '{raw}': {e}")))
+}
+
+/// Convert a domain credential into its wire form.
+fn credential_to_wire(credential: &Credential) -> CredentialWire {
+    CredentialWire {
+        space_id: credential.space_id.to_string(),
+        server_id: credential.server_id.clone(),
+        credential_type: credential.credential_type.as_str().to_string(),
+        value: credential.value.clone(),
+        expires_at: credential.expires_at,
+        token_type: credential.token_type.clone(),
+        scope: credential.scope.clone(),
+        created_at: Some(credential.created_at),
+        updated_at: Some(credential.updated_at),
+        last_used: credential.last_used,
+    }
+}
+
+/// List the credentials of a Space, or of one (Space, server) pair.
+async fn credentials_list(
+    state: &ControlState,
+    p: CredentialsListParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.credential;
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let rows = match p.server_id.as_deref() {
+        Some(server_id) => repo
+            .get_all(&space_id, server_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => repo
+            .list_for_space(&space_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+    };
+    let credentials: Vec<CredentialWire> = rows.iter().map(credential_to_wire).collect();
+    Ok(serde_json::to_value(CredentialWireList { credentials })
+        .expect("CredentialWire is serializable"))
+}
+
+/// Read one credential.
+async fn credentials_get(
+    state: &ControlState,
+    p: CredentialsGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let credential_type = parse_credential_type(&p.credential_type)?;
+    let credential = state
+        .runtime
+        .repositories
+        .credential
+        .get(&space_id, &p.server_id, &credential_type)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({
+        "credential": credential.as_ref().map(credential_to_wire),
+    }))
+}
+
+/// Write one credential.
+async fn credentials_save(
+    state: &ControlState,
+    p: CredentialsSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.credential.space_id, "space id")?;
+    let credential_type = parse_credential_type(&p.credential.credential_type)?;
+    let now = chrono::Utc::now();
+    let credential = Credential {
+        space_id,
+        server_id: p.credential.server_id.clone(),
+        credential_type,
+        value: p.credential.value.clone(),
+        expires_at: p.credential.expires_at,
+        token_type: p.credential.token_type.clone(),
+        scope: p.credential.scope.clone(),
+        created_at: p.credential.created_at.unwrap_or(now),
+        updated_at: p.credential.updated_at.unwrap_or(now),
+        last_used: p.credential.last_used,
+    };
+    state
+        .runtime
+        .repositories
+        .credential
+        .save(&credential)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"saved": true}))
+}
+
+/// Remove one credential by type.
+async fn credentials_delete(
+    state: &ControlState,
+    p: CredentialsDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let credential_type = parse_credential_type(&p.credential_type)?;
+    state
+        .runtime
+        .repositories
+        .credential
+        .delete(&space_id, &p.server_id, &credential_type)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"deleted": true}))
+}
+
+/// Remove every credential of a (Space, server) pair.
+async fn credentials_delete_all(
+    state: &ControlState,
+    p: CredentialsDeleteAllParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    state
+        .runtime
+        .repositories
+        .credential
+        .delete_all(&space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"deleted": true}))
+}
+
+/// Drop the OAuth tokens but keep the client registration.
+async fn credentials_clear_tokens(
+    state: &ControlState,
+    p: CredentialsClearTokensParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let cleared = state
+        .runtime
+        .repositories
+        .credential
+        .clear_tokens(&space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"cleared": cleared}))
+}
+
+/// List the credential profiles, optionally filtered by server id.
+///
+/// The listing returns summaries, never the secret values: a profile listing
+/// is what an operator prints, and it must not leak secrets.
+async fn credential_profiles_list(
+    state: &ControlState,
+    p: CredentialProfilesListParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.credential_profile;
+    let summaries = match p.server_id.as_deref() {
+        Some(server_id) => repo
+            .list_summaries_for_server(server_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+        None => repo
+            .list_summaries()
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?,
+    };
+    Ok(serde_json::to_value(summaries).expect("CredentialProfileSummary is serializable"))
+}
+
+/// Read one credential profile, including its values.
+async fn credential_profiles_get(
+    state: &ControlState,
+    p: CredentialProfilesGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "credential profile id")?;
+    let profile = state
+        .runtime
+        .repositories
+        .credential_profile
+        .get(&id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"profile": profile}))
+}
+
+/// Write one credential profile.
+async fn credential_profiles_save(
+    state: &ControlState,
+    p: CredentialProfilesSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    state
+        .runtime
+        .repositories
+        .credential_profile
+        .save(&p.profile)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"saved": true}))
+}
+
+/// Rename a credential profile without touching its values.
+async fn credential_profiles_rename(
+    state: &ControlState,
+    p: CredentialProfilesRenameParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "credential profile id")?;
+    let renamed = state
+        .runtime
+        .repositories
+        .credential_profile
+        .rename(&id, &p.name, chrono::Utc::now())
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"renamed": renamed}))
+}
+
+/// Remove a credential profile.
+async fn credential_profiles_delete(
+    state: &ControlState,
+    p: CredentialProfilesDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "credential profile id")?;
+    state
+        .runtime
+        .repositories
+        .credential_profile
+        .delete(&id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"deleted": true}))
+}
+
+/// Count the installed servers that link to a credential profile.
+async fn credential_profiles_usage_count(
+    state: &ControlState,
+    p: CredentialProfilesUsageCountParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "credential profile id")?;
+    let count = state
+        .runtime
+        .repositories
+        .credential_profile
+        .count_usages(&id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"count": count}))
+}
+
+// =============================================================================
+// Built-in server configuration
+// =============================================================================
+
+/// Read the built-in server configuration of a Space.
+async fn builtin_config_get(
+    state: &ControlState,
+    p: BuiltinConfigGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.space_builtin_config;
+    let server_enabled_override = repo
+        .server_enabled_override(&p.space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let disabled_tools = repo
+        .disabled_tools(&p.space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({
+        "server_enabled_override": server_enabled_override,
+        "disabled_tools": disabled_tools,
+    }))
+}
+
+/// Enable or disable a built-in server in a Space.
+async fn builtin_config_set_server(
+    state: &ControlState,
+    p: BuiltinConfigSetServerParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    state
+        .runtime
+        .repositories
+        .space_builtin_config
+        .set_server_enabled(&p.space_id, &p.server_id, p.enabled)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    state.emit(DomainEvent::BuiltinServerConfigChanged { space_id });
+    Ok(json!({"space_id": p.space_id, "server_id": p.server_id, "enabled": p.enabled}))
+}
+
+/// Enable or disable one tool of a built-in server.
+async fn builtin_config_set_tool(
+    state: &ControlState,
+    p: BuiltinConfigSetToolParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    state
+        .runtime
+        .repositories
+        .space_builtin_config
+        .set_tool_enabled(&p.space_id, &p.server_id, &p.tool_name, p.enabled)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    state.emit(DomainEvent::BuiltinServerConfigChanged { space_id });
+    Ok(json!({
+        "space_id": p.space_id,
+        "server_id": p.server_id,
+        "tool_name": p.tool_name,
+        "enabled": p.enabled,
+    }))
+}
+
+// =============================================================================
+// Server features
+// =============================================================================
+
+/// Store one discovered feature.
+async fn server_features_upsert(
+    state: &ControlState,
+    p: ServerFeaturesUpsertParams,
+) -> Result<serde_json::Value, ApiError> {
+    state
+        .runtime
+        .repositories
+        .server_feature_core
+        .upsert(&p.feature)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"upserted": p.feature.id}))
+}
+
+/// Remove one stored feature.
+async fn server_features_delete(
+    state: &ControlState,
+    p: ServerFeaturesDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "feature id")?;
+    state
+        .runtime
+        .repositories
+        .server_feature_core
+        .delete(&id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"deleted": p.id}))
+}
+
+/// Read one stored feature by id.
+async fn servers_get_feature(
+    state: &ControlState,
+    p: ServersGetFeatureParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "feature id")?;
+    let feature = state
+        .runtime
+        .repositories
+        .server_feature_core
+        .get(&id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    match feature {
+        Some(feature) => Ok(serde_json::to_value(feature).expect("ServerFeature is serializable")),
+        None => Ok(serde_json::Value::Null),
+    }
+}
+
+// =============================================================================
+// Outbound OAuth registrations
+// =============================================================================
+
+/// Convert a registration into its wire form.
+fn outbound_oauth_to_wire(
+    registration: &mcpmux_core::domain::OutboundOAuthRegistration,
+) -> OutboundOauthWire {
+    OutboundOauthWire {
+        id: registration.id.to_string(),
+        space_id: registration.space_id.to_string(),
+        server_id: registration.server_id.clone(),
+        server_url: registration.server_url.clone(),
+        client_id: registration.client_id.clone(),
+        client_secret: registration.client_secret.clone(),
+        client_secret_expires_at: registration.client_secret_expires_at,
+        token_endpoint_auth_method: registration.token_endpoint_auth_method.clone(),
+        redirect_uri: registration.redirect_uri.clone(),
+        metadata: registration
+            .metadata
+            .as_ref()
+            .map(|m| serde_json::to_value(m).unwrap_or(serde_json::Value::Null)),
+        created_at: Some(registration.created_at),
+        updated_at: Some(registration.updated_at),
+    }
+}
+
+/// List the outbound OAuth registrations of a Space.
+async fn outbound_oauth_list(
+    state: &ControlState,
+    p: OutboundOauthListParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let rows = state
+        .runtime
+        .repositories
+        .backend_oauth
+        .list_for_space(&space_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    let registrations: Vec<OutboundOauthWire> = rows.iter().map(outbound_oauth_to_wire).collect();
+    Ok(json!(registrations))
+}
+
+/// Read one outbound OAuth registration.
+async fn outbound_oauth_get(
+    state: &ControlState,
+    p: OutboundOauthGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    let registration = state
+        .runtime
+        .repositories
+        .backend_oauth
+        .get(&space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({
+        "registration": registration.as_ref().map(outbound_oauth_to_wire),
+    }))
+}
+
+/// Write one outbound OAuth registration.
+async fn outbound_oauth_save(
+    state: &ControlState,
+    p: OutboundOauthSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    use mcpmux_core::domain::OutboundOAuthRegistration;
+
+    let id = parse_uuid_param(&p.registration.id, "registration id")?;
+    let space_id = parse_uuid_param(&p.registration.space_id, "space id")?;
+    let now = chrono::Utc::now();
+    let metadata = match p.registration.metadata.clone() {
+        Some(serde_json::Value::Null) | None => None,
+        Some(value) => Some(
+            serde_json::from_value(value)
+                .map_err(|e| ApiError::invalid(format!("invalid OAuth metadata: {e}")))?,
+        ),
+    };
+    let registration = OutboundOAuthRegistration {
+        id,
+        space_id,
+        server_id: p.registration.server_id.clone(),
+        server_url: p.registration.server_url.clone(),
+        client_id: p.registration.client_id.clone(),
+        client_secret: p.registration.client_secret.clone(),
+        client_secret_expires_at: p.registration.client_secret_expires_at,
+        token_endpoint_auth_method: p.registration.token_endpoint_auth_method.clone(),
+        redirect_uri: p.registration.redirect_uri.clone(),
+        metadata,
+        created_at: p.registration.created_at.unwrap_or(now),
+        updated_at: p.registration.updated_at.unwrap_or(now),
+    };
+    state
+        .runtime
+        .repositories
+        .backend_oauth
+        .save(&registration)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"saved": true}))
+}
+
+/// Remove one outbound OAuth registration.
+async fn outbound_oauth_delete(
+    state: &ControlState,
+    p: OutboundOauthDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space_id = parse_uuid_param(&p.space_id, "space id")?;
+    state
+        .runtime
+        .repositories
+        .backend_oauth
+        .delete(&space_id, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    Ok(json!({"deleted": true}))
 }
 
 #[cfg(test)]

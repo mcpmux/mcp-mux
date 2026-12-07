@@ -5,6 +5,7 @@ members = [
     "apps/daemon",
     "apps/desktop/src-tauri",
     "crates/mcpmux-control",
+    "crates/mcpmux-control-client",
     "crates/mcpmux-core",
     "crates/mcpmux-gateway",
     "crates/mcpmux-mcp",
@@ -88,6 +89,7 @@ http-body-util = "0.1"
 
 # Internal crates (path-only for workspace)
 mcpmux-control = { path = "crates/mcpmux-control" }
+mcpmux-control-client = { path = "crates/mcpmux-control-client" }
 mcpmux-core = { path = "crates/mcpmux-core" }
 mcpmux-gateway = { path = "crates/mcpmux-gateway" }
 mcpmux-mcp = { path = "crates/mcpmux-mcp" }

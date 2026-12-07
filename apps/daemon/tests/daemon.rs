@@ -1442,3 +1442,338 @@ async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
     }
     let _ = child.wait();
 }
+
+/// The desktop in attached mode drives the daemon over the control protocol
+/// instead of opening the database. These are the methods it depends on:
+/// the settings, credentials, credential profiles, spaces and feature
+/// reads/writes, plus the outbound OAuth registrations.
+#[tokio::test]
+async fn attached_desktop_methods_are_served_by_the_daemon() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    // ── settings ──────────────────────────────────────────────────────────
+    let set = call(
+        &socket,
+        &request_with(
+            "s1",
+            "settings.set",
+            serde_json::json!({"key": "e2e.key", "value": "e2e-value"}),
+        ),
+    )
+    .await;
+    assert!(set.ok, "settings.set failed: {:?}", set.error);
+
+    let got = call(
+        &socket,
+        &request_with("s2", "settings.get", serde_json::json!({"key": "e2e.key"})),
+    )
+    .await;
+    assert!(got.ok, "settings.get failed: {:?}", got.error);
+    assert_eq!(got.data.unwrap()["value"], "e2e-value");
+
+    let listed = call(&socket, &request("s3", "settings.list")).await;
+    assert!(listed.ok, "settings.list failed: {:?}", listed.error);
+    // `list()` returns `Vec<(String, String)>`, so each entry is a two-element
+    // array: `["key", "value"]`.
+    assert!(
+        listed
+            .data
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s[0] == "e2e.key" && s[1] == "e2e-value"),
+        "the saved setting is missing from settings.list"
+    );
+
+    let deleted = call(
+        &socket,
+        &request_with(
+            "s4",
+            "settings.delete",
+            serde_json::json!({"key": "e2e.key"}),
+        ),
+    )
+    .await;
+    assert!(deleted.ok, "settings.delete failed: {:?}", deleted.error);
+
+    let gone = call(
+        &socket,
+        &request_with("s5", "settings.get", serde_json::json!({"key": "e2e.key"})),
+    )
+    .await;
+    assert!(gone.ok, "settings.get failed: {:?}", gone.error);
+    assert!(
+        gone.data.unwrap()["value"].is_null(),
+        "the setting should be gone after settings.delete"
+    );
+
+    // ── spaces ───────────────────────────────────────────────────────────
+    let spaces = call(&socket, &request("p1", "spaces.list")).await;
+    assert!(spaces.ok, "spaces.list failed: {:?}", spaces.error);
+    let space_id = spaces.data.unwrap()[0]["id"].as_str().unwrap().to_string();
+
+    let updated = call(
+        &socket,
+        &request_with(
+            "p2",
+            "spaces.update",
+            serde_json::json!({"space_id": space_id, "name": "Renamed"}),
+        ),
+    )
+    .await;
+    assert!(updated.ok, "spaces.update failed: {:?}", updated.error);
+
+    let spaces_after = call(&socket, &request("p3", "spaces.list")).await;
+    let renamed = spaces_after
+        .data
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == space_id.as_str())
+        .cloned()
+        .unwrap();
+    assert_eq!(renamed["name"], "Renamed");
+
+    // ── credentials and credential profiles ──────────────────────────────
+    let profile_id = "22222222-2222-2222-2222-222222222222";
+    let profile = call(
+        &socket,
+        &request_with(
+            "c1",
+            "credential-profiles.save",
+            serde_json::json!({
+                "profile": {
+                    "id": profile_id,
+                    "name": "e2e-profile",
+                    "server_id": "com.example.e2e",
+                    "server_name": "E2E",
+                    "values": {"api_key": "secret-value"},
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z",
+                }
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        profile.ok,
+        "credential-profiles.save failed: {:?}",
+        profile.error
+    );
+
+    let profiles = call(&socket, &request("c2", "credential-profiles.list")).await;
+    assert!(
+        profiles.ok,
+        "credential-profiles.list failed: {:?}",
+        profiles.error
+    );
+    assert!(
+        profiles
+            .data
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["id"] == profile_id),
+        "the saved profile is missing from credential-profiles.list"
+    );
+
+    let renamed_profile = call(
+        &socket,
+        &request_with(
+            "c3",
+            "credential-profiles.rename",
+            serde_json::json!({"id": profile_id, "name": "e2e-renamed"}),
+        ),
+    )
+    .await;
+    assert!(
+        renamed_profile.ok,
+        "credential-profiles.rename failed: {:?}",
+        renamed_profile.error
+    );
+
+    // The desktop shows the configured value of a credential, so the
+    // profile read must carry it (the operator CLI redacts it on purpose,
+    // but the attached GUI renders the input the operator typed).
+    let profile_get = call(
+        &socket,
+        &request_with(
+            "c4",
+            "credential-profiles.get",
+            serde_json::json!({"id": profile_id}),
+        ),
+    )
+    .await;
+    assert!(
+        profile_get.ok,
+        "credential-profiles.get failed: {:?}",
+        profile_get.error
+    );
+    let profile_data = profile_get.data.unwrap();
+    let profile_row = profile_data.get("profile").unwrap_or(&profile_data);
+    assert_eq!(profile_row["values"]["api_key"], "secret-value");
+
+    // ── servers (full view) ──────────────────────────────────────────────
+    let full = call(
+        &socket,
+        &request_with("v1", "servers.list-full", serde_json::json!({})),
+    )
+    .await;
+    assert!(full.ok, "servers.list-full failed: {:?}", full.error);
+    assert!(full.data.unwrap().is_array());
+
+    // ── outbound OAuth registrations ─────────────────────────────────────
+    let oauth_list = call(
+        &socket,
+        &request_with(
+            "o1",
+            "outbound-oauth.list",
+            serde_json::json!({"space_id": space_id}),
+        ),
+    )
+    .await;
+    assert!(
+        oauth_list.ok,
+        "outbound-oauth.list failed: {:?}",
+        oauth_list.error
+    );
+    assert!(oauth_list.data.unwrap().is_array());
+
+    let oauth_save = call(
+        &socket,
+        &request_with(
+            "o2",
+            "outbound-oauth.save",
+            serde_json::json!({
+                "registration": {
+                    "id": "11111111-1111-1111-1111-111111111111",
+                    "space_id": space_id,
+                    "server_id": "e2e-server",
+                    "server_url": "https://example.test",
+                    "client_id": "e2e-client",
+                    "client_secret": "e2e-secret",
+                }
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        oauth_save.ok,
+        "outbound-oauth.save failed: {:?}",
+        oauth_save.error
+    );
+
+    // The client secret is `skip_serializing` in the domain type, so the
+    // wire type carries it explicitly. If the daemon dropped it, the
+    // attached desktop could not refresh an expired token.
+    let oauth_get = call(
+        &socket,
+        &request_with(
+            "o3",
+            "outbound-oauth.get",
+            serde_json::json!({"space_id": space_id, "server_id": "e2e-server"}),
+        ),
+    )
+    .await;
+    assert!(
+        oauth_get.ok,
+        "outbound-oauth.get failed: {:?}",
+        oauth_get.error
+    );
+    let registration = oauth_get.data.unwrap()["registration"].clone();
+    assert_eq!(registration["client_secret"], "e2e-secret");
+
+    let oauth_delete = call(
+        &socket,
+        &request_with(
+            "o4",
+            "outbound-oauth.delete",
+            serde_json::json!({"space_id": space_id, "server_id": "e2e-server"}),
+        ),
+    )
+    .await;
+    assert!(
+        oauth_delete.ok,
+        "outbound-oauth.delete failed: {:?}",
+        oauth_delete.error
+    );
+
+    // ── builtin config ───────────────────────────────────────────────────
+    let builtin = call(
+        &socket,
+        &request_with(
+            "b1",
+            "builtin-config.get",
+            serde_json::json!({"space_id": space_id, "server_id": "com.example.e2e"}),
+        ),
+    )
+    .await;
+    assert!(builtin.ok, "builtin-config.get failed: {:?}", builtin.error);
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+/// The desktop in attached mode uses the socket-backed repository
+/// implementations from `mcpmux-control-client` instead of the SQLite ones.
+/// This exercises those implementations against a real daemon: the same code
+/// paths the GUI runs, with the daemon as the single writer.
+#[tokio::test]
+async fn attach_mode_repositories_match_local_behaviour() {
+    use mcpmux_control_client::SharedControlClient;
+    use mcpmux_control_client::repositories::{
+        Remote, RemoteAppSettingsRepository, RemoteSpaceRepository,
+    };
+    use mcpmux_core::repository::{AppSettingsRepository, SpaceRepository};
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    let client = SharedControlClient::connect(None, Some(socket.as_path()))
+        .await
+        .expect("connect to the daemon");
+    let remote = Remote::new(client);
+
+    // ── app settings ─────────────────────────────────────────────────────
+    let settings = RemoteAppSettingsRepository::new(remote.clone());
+    settings.set("attach.key", "attach-value").await.unwrap();
+    assert_eq!(
+        settings.get("attach.key").await.unwrap().as_deref(),
+        Some("attach-value")
+    );
+    let listed = settings.list().await.unwrap();
+    assert!(listed.iter().any(|(k, v)| k == "attach.key" && v == "attach-value"));
+    settings.delete("attach.key").await.unwrap();
+    assert!(settings.get("attach.key").await.unwrap().is_none());
+
+    // ── spaces, through the same SpaceService the GUI uses ───────────────
+    let space_repo = std::sync::Arc::new(RemoteSpaceRepository::new(remote.clone()));
+    let spaces = space_repo.list().await.unwrap();
+    assert!(!spaces.is_empty(), "the default space should exist");
+    let default_space = mcpmux_core::service::SpaceService::new(space_repo.clone());
+    let default = default_space.get_default().await.unwrap().unwrap();
+    assert_eq!(default.id.to_string(), spaces[0].id.to_string());
+
+    // A write through the remote repo is visible to a fresh read: the daemon
+    // is the single writer, so there is no cache to go stale.
+    let mut renamed = spaces[0].clone();
+    renamed.name = "Attached Rename".to_string();
+    space_repo.update(&renamed).await.unwrap();
+    let after = space_repo.get(&renamed.id).await.unwrap().unwrap();
+    assert_eq!(after.name, "Attached Rename");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}

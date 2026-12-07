@@ -2943,6 +2943,8 @@ dependencies = [
  "image",
  "keyring",
  "libc",
+ "mcpmux-control",
+ "mcpmux-control-client",
  "mcpmux-core",
  "mcpmux-gateway",
  "mcpmux-runtime",
@@ -2980,6 +2982,7 @@ dependencies = [
  "clap",
  "libc",
  "mcpmux-control",
+ "mcpmux-control-client",
  "mcpmux-gateway",
  "mcpmux-runtime",
  "serde",
@@ -2991,11 +2994,30 @@ dependencies = [
 name = "mcpmux-control"
 version = "0.7.0"
 dependencies = [
+ "chrono",
  "mcpmux-core",
  "serde",
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+]
+
+[[package]]
+name = "mcpmux-control-client"
+version = "0.7.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "libc",
+ "mcpmux-control",
+ "mcpmux-core",
+ "mcpmux-runtime",
+ "mcpmux-storage",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -3155,6 +3177,7 @@ dependencies = [
  "futures",
  "libc",
  "mcpmux-control",
+ "mcpmux-control-client",
  "mcpmux-core",
  "mcpmux-gateway",
  "mcpmux-runtime",

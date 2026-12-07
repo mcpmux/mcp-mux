@@ -1655,6 +1655,24 @@ pub async fn connect_server(
         None => get_default_space_id(&app_state).await?,
     };
 
+    // In the attached mode the daemon owns the pool, so it does the connect.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersEnable,
+                mcpmux_control::ServersTargetParams {
+                    server_id: server_id.clone(),
+                    space_id: Some(space_id_str.clone()),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let space_uuid = Uuid::parse_str(&space_id_str).map_err(|e| e.to_string())?;
 
     // Get the installed server from the database
@@ -1754,6 +1772,30 @@ pub async fn disconnect_server(
     );
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
+
+    // In the attached mode the daemon owns the pool.
+    if app_state.is_attached() {
+        if logout.unwrap_or(false) {
+            // Logging out means dropping the tokens too; the daemon owns them,
+            // so route it through a disable (which clears the connection) and
+            // let the daemon's own auth commands handle token state.
+            warn!("[Gateway] logout requested while attached; the daemon keeps token state");
+        }
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersDisconnect,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     // Get pool service
     let state = gateway_state.read().await;

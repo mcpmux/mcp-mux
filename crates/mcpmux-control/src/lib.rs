@@ -211,6 +211,8 @@ pub enum Method {
     ServerFeaturesUpsert,
     ServerFeaturesDelete,
     ServersGetFeature,
+    ServersStatus,
+    ServersDisconnect,
     OutboundOauthList,
     OutboundOauthGet,
     OutboundOauthSave,
@@ -298,6 +300,8 @@ pub const ALL_METHODS: &[Method] = &[
     Method::ServerFeaturesUpsert,
     Method::ServerFeaturesDelete,
     Method::ServersGetFeature,
+    Method::ServersStatus,
+    Method::ServersDisconnect,
     Method::OutboundOauthList,
     Method::OutboundOauthGet,
     Method::OutboundOauthSave,
@@ -383,6 +387,8 @@ impl Method {
             Self::ServerFeaturesUpsert => "server-features.upsert",
             Self::ServerFeaturesDelete => "server-features.delete",
             Self::ServersGetFeature => "servers.get-feature",
+            Self::ServersStatus => "servers.status",
+            Self::ServersDisconnect => "servers.disconnect",
             Self::OutboundOauthList => "outbound-oauth.list",
             Self::OutboundOauthGet => "outbound-oauth.get",
             Self::OutboundOauthSave => "outbound-oauth.save",
@@ -469,6 +475,8 @@ impl Method {
             "server-features.upsert" => Self::ServerFeaturesUpsert,
             "server-features.delete" => Self::ServerFeaturesDelete,
             "servers.get-feature" => Self::ServersGetFeature,
+            "servers.status" => Self::ServersStatus,
+            "servers.disconnect" => Self::ServersDisconnect,
             "outbound-oauth.list" => Self::OutboundOauthList,
             "outbound-oauth.get" => Self::OutboundOauthGet,
             "outbound-oauth.save" => Self::OutboundOauthSave,
@@ -815,6 +823,23 @@ pub struct ServerFeaturesDeleteParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServersGetFeatureParams {
     pub id: String,
+}
+
+/// `servers.status` reports the runtime connection status of every server in a
+/// Space, as the daemon's server manager sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServersStatusParams {
+    /// Space to report. `None` selects the default Space.
+    #[serde(default)]
+    pub space_id: Option<String>,
+}
+
+/// `servers.disconnect` closes a server's connection without disabling it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersDisconnectParams {
+    #[serde(default)]
+    pub space_id: Option<String>,
+    pub server_id: String,
 }
 
 /// `outbound-oauth.list` lists the outbound OAuth registrations of a Space.

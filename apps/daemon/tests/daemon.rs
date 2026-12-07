@@ -1716,6 +1716,39 @@ async fn attached_desktop_methods_are_served_by_the_daemon() {
     .await;
     assert!(builtin.ok, "builtin-config.get failed: {:?}", builtin.error);
 
+    // ── runtime status and disconnect (the Connect button path) ──────────
+    let status = call(
+        &socket,
+        &request_with(
+            "r1",
+            "servers.status",
+            serde_json::json!({"space_id": space_id}),
+        ),
+    )
+    .await;
+    assert!(status.ok, "servers.status failed: {:?}", status.error);
+    assert!(
+        status.data.unwrap().is_object(),
+        "servers.status must return a map of server_id -> status"
+    );
+
+    // Disconnecting an unknown server is a harmless no-op, not an error:
+    // the UI may click it right after a server was removed.
+    let disconnected = call(
+        &socket,
+        &request_with(
+            "r2",
+            "servers.disconnect",
+            serde_json::json!({"space_id": space_id, "server_id": "not-installed"}),
+        ),
+    )
+    .await;
+    assert!(
+        disconnected.ok,
+        "servers.disconnect failed: {:?}",
+        disconnected.error
+    );
+
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }
@@ -1728,10 +1761,10 @@ async fn attached_desktop_methods_are_served_by_the_daemon() {
 /// paths the GUI runs, with the daemon as the single writer.
 #[tokio::test]
 async fn attach_mode_repositories_match_local_behaviour() {
-    use mcpmux_control_client::SharedControlClient;
     use mcpmux_control_client::repositories::{
         Remote, RemoteAppSettingsRepository, RemoteSpaceRepository,
     };
+    use mcpmux_control_client::SharedControlClient;
     use mcpmux_core::repository::{AppSettingsRepository, SpaceRepository};
 
     let data_dir = tempfile::tempdir().unwrap();
@@ -1752,7 +1785,9 @@ async fn attach_mode_repositories_match_local_behaviour() {
         Some("attach-value")
     );
     let listed = settings.list().await.unwrap();
-    assert!(listed.iter().any(|(k, v)| k == "attach.key" && v == "attach-value"));
+    assert!(listed
+        .iter()
+        .any(|(k, v)| k == "attach.key" && v == "attach-value"));
     settings.delete("attach.key").await.unwrap();
     assert!(settings.get("attach.key").await.unwrap().is_none());
 

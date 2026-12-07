@@ -27,13 +27,14 @@ use mcpmux_control::{
     OutboundOauthListParams, OutboundOauthSaveParams, OutboundOauthWire, PortResponse,
     PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope,
     ServerFeaturesDeleteParams, ServerFeaturesUpsertParams, ServersAddParams,
-    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams, ServersFeaturesParams,
-    ServersGetFeatureParams, ServersGetParams, ServersInspectParams, ServersListFullParams,
-    ServersListParams, ServersRemoveParams, ServersSaveParams, ServersTargetParams,
-    SettingsDeleteParams, SettingsGetParams, SettingsListParams, SettingsSetParams,
-    SpacesCreateParams, SpacesDeleteParams, SpacesGetParams, SpacesSetDefaultParams,
-    SpacesUpdateParams, WorkspaceConfigParams, WorkspaceConfigResponse, WorkspacesBindParams,
-    WorkspacesListParams, WorkspacesUnbindParams,
+    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams,
+    ServersDisconnectParams, ServersFeaturesParams, ServersGetFeatureParams, ServersGetParams,
+    ServersInspectParams, ServersListFullParams, ServersListParams, ServersRemoveParams,
+    ServersSaveParams, ServersStatusParams, ServersTargetParams, SettingsDeleteParams,
+    SettingsGetParams, SettingsListParams, SettingsSetParams, SpacesCreateParams,
+    SpacesDeleteParams, SpacesGetParams, SpacesSetDefaultParams, SpacesUpdateParams,
+    WorkspaceConfigParams, WorkspaceConfigResponse, WorkspacesBindParams, WorkspacesListParams,
+    WorkspacesUnbindParams,
 };
 use mcpmux_core::{
     ConfigExporter, ConfigFormat, Credential, CredentialType, DomainEvent, EventSender,
@@ -325,6 +326,8 @@ pub async fn dispatch(
         Method::ServerFeaturesUpsert => server_features_upsert(state, params(request)?).await,
         Method::ServerFeaturesDelete => server_features_delete(state, params(request)?).await,
         Method::ServersGetFeature => servers_get_feature(state, params(request)?).await,
+        Method::ServersStatus => servers_status(state, params(request)?).await,
+        Method::ServersDisconnect => servers_disconnect(state, params(request)?).await,
         Method::OutboundOauthList => outbound_oauth_list(state, params(request)?).await,
         Method::OutboundOauthGet => outbound_oauth_get(state, params(request)?).await,
         Method::OutboundOauthSave => outbound_oauth_save(state, params(request)?).await,
@@ -3550,6 +3553,53 @@ async fn servers_get_feature(
         Some(feature) => Ok(serde_json::to_value(feature).expect("ServerFeature is serializable")),
         None => Ok(serde_json::Value::Null),
     }
+}
+
+/// Report the runtime connection status of every server in a Space.
+///
+/// The daemon owns the server manager and the connection pool, so this is the
+/// only place that knows whether a server is connected right now. The desktop
+/// in attached mode renders exactly this map.
+async fn servers_status(
+    state: &ControlState,
+    p: ServersStatusParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    let statuses = state.server_manager.get_all_statuses(space).await;
+    let mut out = serde_json::Map::with_capacity(statuses.len());
+    for (server_id, (status, flow_id, has_connected, message)) in statuses {
+        out.insert(
+            server_id.clone(),
+            json!({
+                "server_id": server_id,
+                "status": status,
+                "flow_id": flow_id,
+                "has_connected_before": has_connected,
+                "message": message,
+            }),
+        );
+    }
+    Ok(serde_json::Value::Object(out))
+}
+
+/// Close a server's connection without disabling it.
+///
+/// Mirrors the desktop's `disconnect_server_v2`: the server stays enabled and
+/// will reconnect on the next gateway start, but its live connection and any
+/// pending OAuth flow are dropped now.
+async fn servers_disconnect(
+    state: &ControlState,
+    p: ServersDisconnectParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    state.pool_service.remove_instance(space, &p.server_id);
+    state
+        .pool_service
+        .oauth_manager()
+        .cancel_flow_for_space(space, &p.server_id);
+    let key = ServerKey::new(space, p.server_id.clone());
+    state.server_manager.set_disconnected(&key).await;
+    Ok(json!({"disconnected": true, "server_id": p.server_id}))
 }
 
 // =============================================================================

@@ -491,7 +491,10 @@ pub fn start_domain_event_bridge(
 }
 
 /// Map a DomainEvent to UI channel and payload
-fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Value) {
+///
+/// Shared by the local gateway bridge and the daemon event bridge, so the
+/// UI reacts the same way no matter which side produced the event.
+pub(crate) fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Value) {
     match event {
         // Space events
         DomainEvent::SpaceCreated {
@@ -882,13 +885,39 @@ fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Val
 /// [`mcpmux_runtime::Runtime::build_gateway_dependencies`]. Kept as a
 /// free function so the existing `start_gateway` command can pass it
 /// through unchanged.
+///
+/// Returns an error in the attached mode: the daemon owns the gateway, so
+/// the desktop has no database to build one from — and it must not build
+/// one, or two gateways would serve the same port.
 fn create_gateway_dependencies(
     app_state: &AppState,
     _app_handle: tauri::AppHandle,
 ) -> Result<mcpmux_gateway::GatewayDependencies, String> {
-    app_state
-        .runtime()
+    let runtime = app_state.runtime().ok_or_else(|| {
+        "the gateway is managed by the McpMux daemon; start or stop it with the daemon".to_string()
+    })?;
+    runtime
         .build_gateway_dependencies()
+        .map_err(|e| e.to_string())
+}
+
+/// Read the daemon's gateway status.
+///
+/// In the attached mode the daemon owns the gateway, so its port, URL and
+/// auth setting are the source of truth. The desktop reads them over the
+/// control protocol instead of starting a second gateway.
+pub(crate) async fn daemon_gateway_status(
+    app_state: &AppState,
+) -> Result<mcpmux_control::DaemonStatus, String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    client
+        .call_typed::<mcpmux_control::DaemonStatus>(
+            mcpmux_control::Method::Status,
+            serde_json::json!({}),
+        )
+        .await
         .map_err(|e| e.to_string())
 }
 
@@ -898,7 +927,20 @@ pub async fn get_gateway_status(
     space_id: Option<String>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     server_manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
+    app_state: State<'_, AppState>,
 ) -> Result<GatewayStatus, String> {
+    // In the attached mode the daemon runs the gateway, so its status is the
+    // source of truth. The desktop has no local gateway state to report.
+    if app_state.is_attached() {
+        let status = daemon_gateway_status(&app_state).await?;
+        return Ok(GatewayStatus {
+            running: true,
+            url: Some(status.gateway_url),
+            active_sessions: 0,
+            connected_backends: status.connected_servers as usize,
+        });
+    }
+
     let state = gateway_state.read().await;
 
     let active_sessions = if let Some(ref gw_state) = state.gateway_state {
@@ -963,6 +1005,16 @@ pub async fn start_gateway(
 ) -> Result<String, String> {
     let mut state = gateway_state.write().await;
 
+    // In the attached mode the daemon owns the gateway. Starting a second
+    // one here would fight it for the port and split the server registry
+    // the clients see.
+    if app_state.is_attached() {
+        return Err(
+            "the gateway is managed by the McpMux daemon; start or stop it with the daemon"
+                .to_string(),
+        );
+    }
+
     if state.running {
         return Err("Gateway is already running".to_string());
     }
@@ -974,13 +1026,13 @@ pub async fn start_gateway(
         // Persist first-run default so the Settings UI shows it explicitly.
         if matches!(source, PortSource::Default)
             && app_state
-                .gateway_port_service
+                .gateway_port_service()
                 .load_persisted_port()
                 .await
                 .is_none()
         {
             if let Err(e) = app_state
-                .gateway_port_service
+                .gateway_port_service()
                 .save_port(preferred_port)
                 .await
             {
@@ -1184,7 +1236,7 @@ pub async fn get_gateway_port_settings(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     app_state: State<'_, AppState>,
 ) -> Result<GatewayPortSettings, String> {
-    let configured_port = app_state.gateway_port_service.load_persisted_port().await;
+    let configured_port = app_state.gateway_port_service().load_persisted_port().await;
 
     let active_port = {
         let state = gateway_state.read().await;
@@ -1216,7 +1268,7 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
     }
 
     app_state
-        .gateway_port_service
+        .gateway_port_service()
         .save_port(port)
         .await
         .map_err(|e| e.to_string())?;
@@ -1231,7 +1283,7 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
 #[tauri::command]
 pub async fn reset_gateway_port(app_state: State<'_, AppState>) -> Result<(), String> {
     app_state
-        .gateway_port_service
+        .gateway_port_service()
         .clear_persisted_port()
         .await
         .map_err(|e| e.to_string())?;
@@ -1452,7 +1504,7 @@ async fn resolve_preferred_port(
     if let Some(p) = explicit_port {
         return (p, PortSource::Override);
     }
-    if let Some(p) = app_state.gateway_port_service.load_persisted_port().await {
+    if let Some(p) = app_state.gateway_port_service().load_persisted_port().await {
         return (p, PortSource::Configured);
     }
     (mcpmux_core::DEFAULT_GATEWAY_PORT, PortSource::Default)
@@ -1579,7 +1631,7 @@ pub async fn generate_gateway_config(
 /// Resolve the system's default space id (the `is_default` Space).
 async fn get_default_space_id(app_state: &AppState) -> Result<String, String> {
     let space = app_state
-        .space_service
+        .space_service()
         .get_default()
         .await
         .map_err(|e: anyhow::Error| e.to_string())?
@@ -1812,7 +1864,7 @@ pub async fn connect_all_enabled_servers(
 
     // Get all spaces
     let spaces = app_state
-        .space_service
+        .space_service()
         .list()
         .await
         .map_err(|e: anyhow::Error| e.to_string())?;

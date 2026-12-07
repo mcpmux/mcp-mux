@@ -146,13 +146,13 @@ pub async fn save_private_server(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<SavePrivateServerResult, String> {
     let saved = state
-        .server_discovery
+        .server_discovery()
         .private_library()
         .save(definition)
         .await
         .map_err(|e| e.to_string())?;
 
-    state.server_discovery.reload_private_library().await;
+    state.server_discovery().reload_private_library().await;
 
     let mut propagated_spaces = Vec::new();
     if propagate {
@@ -200,14 +200,14 @@ pub async fn delete_private_server(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let deleted = state
-        .server_discovery
+        .server_discovery()
         .private_library()
         .delete(&server_id)
         .await
         .map_err(|e| e.to_string())?;
 
     if deleted {
-        state.server_discovery.reload_private_library().await;
+        state.server_discovery().reload_private_library().await;
         if let Err(e) = app.emit(
             "private-library-changed",
             serde_json::json!({ "action": "deleted", "server_id": server_id }),
@@ -238,7 +238,7 @@ pub async fn detach_server_to_space_config(
             .map_err(|e| e.to_string())?
     };
 
-    state.server_discovery.reload_user_spaces().await;
+    state.server_discovery().reload_user_spaces().await;
     Ok(updated)
 }
 
@@ -247,7 +247,7 @@ pub async fn list_space_custom_servers(
     state: State<'_, AppState>,
 ) -> Result<Vec<SpaceCustomServerCandidate>, String> {
     let spaces = state
-        .space_service
+        .space_service()
         .list()
         .await
         .map_err(|e| e.to_string())?;
@@ -257,7 +257,7 @@ pub async fn list_space_custom_servers(
         .collect();
 
     let private_ids: HashSet<String> = state
-        .server_discovery
+        .server_discovery()
         .private_library()
         .list()
         .await
@@ -267,7 +267,7 @@ pub async fn list_space_custom_servers(
         .collect();
 
     let user_defs = state
-        .server_discovery
+        .server_discovery()
         .list_user_space_definitions()
         .await
         .map_err(|e| e.to_string())?;
@@ -345,7 +345,7 @@ pub async fn import_space_custom_server(
     let extracted_inputs = mcpmux_core::move_definition_literals_to_inputs(&mut definition);
 
     let saved = state
-        .server_discovery
+        .server_discovery()
         .private_library()
         .save(definition)
         .await
@@ -353,7 +353,7 @@ pub async fn import_space_custom_server(
 
     // Reload immediately after persisting so partial errors below cannot leave
     // discovery out of sync with disk.
-    state.server_discovery.reload_private_library().await;
+    state.server_discovery().reload_private_library().await;
 
     let mut linked_space_id = None;
     let mut propagated_spaces = Vec::new();
@@ -375,7 +375,7 @@ pub async fn import_space_custom_server(
                 .await
                 .map_err(|e| e.to_string())?
         };
-        state.server_discovery.reload_user_spaces().await;
+        state.server_discovery().reload_user_spaces().await;
         if let Some(installed) = linked {
             linked_space_id = Some(installed.space_id);
         }

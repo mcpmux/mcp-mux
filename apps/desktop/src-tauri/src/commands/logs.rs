@@ -75,7 +75,7 @@ pub async fn get_server_logs(
 
     // Get logs
     let logs = state
-        .server_log_manager
+        .server_log_manager()
         .read_logs(&space_id, &server_id, limit.unwrap_or(100), level)
         .await
         .map_err(|e| {
@@ -102,7 +102,7 @@ pub async fn clear_server_logs(
     check_server_id(&server_id)?;
 
     state
-        .server_log_manager
+        .server_log_manager()
         .clear_logs(&space_id, &server_id)
         .await
         .map_err(|e| {
@@ -127,7 +127,9 @@ pub async fn get_server_log_file(
     let space_id = parse_space_id(&space_id)?;
     check_server_id(&server_id)?;
 
-    let path = state.server_log_manager.get_log_file(&space_id, &server_id);
+    let path = state
+        .server_log_manager()
+        .get_log_file(&space_id, &server_id);
 
     Ok(path.to_string_lossy().to_string())
 }
@@ -152,7 +154,11 @@ pub async fn set_log_retention_days(days: u32, state: State<'_, AppState>) -> Re
 
     // Run cleanup immediately with the new setting if retention is enabled
     if days > 0 {
-        match state.server_log_manager.cleanup_logs_older_than(days).await {
+        match state
+            .server_log_manager()
+            .cleanup_logs_older_than(days)
+            .await
+        {
             Ok(n) if n > 0 => info!("[Logs] Cleaned up {} old log file(s)", n),
             Ok(_) => {}
             Err(e) => warn!("[Logs] Cleanup after setting change failed: {}", e),

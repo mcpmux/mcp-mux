@@ -25,7 +25,7 @@ use crate::tray;
 pub async fn list_spaces(state: State<'_, AppState>) -> Result<Vec<Space>, String> {
     tracing::info!("[list_spaces] Command invoked");
 
-    let spaces = state.space_service.list().await.map_err(|e| {
+    let spaces = state.space_service().list().await.map_err(|e| {
         tracing::error!("[list_spaces] Error: {}", e);
         e.to_string()
     })?;
@@ -43,7 +43,7 @@ pub async fn list_spaces(state: State<'_, AppState>) -> Result<Vec<Space>, Strin
 pub async fn get_space(id: String, state: State<'_, AppState>) -> Result<Option<Space>, String> {
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     state
-        .space_service
+        .space_service()
         .get(&uuid)
         .await
         .map_err(|e| e.to_string())
@@ -66,7 +66,7 @@ pub async fn create_space(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<Space, String> {
     let space = state
-        .space_service
+        .space_service()
         .create(name.clone(), icon.clone())
         .await
         .map_err(|e| e.to_string())?;
@@ -123,7 +123,7 @@ pub async fn rename_space(
     }
 
     let space = state
-        .space_service
+        .space_service()
         .rename(&uuid, name.to_string())
         .await
         .map_err(|e| e.to_string())?;
@@ -158,7 +158,7 @@ pub async fn delete_space(
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
 
     state
-        .space_service
+        .space_service()
         .delete(&uuid)
         .await
         .map_err(|e| e.to_string())?;

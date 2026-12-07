@@ -25,12 +25,12 @@ pub async fn install_server(
 
     // Refresh and lookup server definition from server discovery service
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| e.to_string())?;
     let definition = state
-        .server_discovery
+        .server_discovery()
         .get(&id)
         .await
         .ok_or("Server definition not found")?;

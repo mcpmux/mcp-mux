@@ -237,7 +237,7 @@ pub async fn find_prior_credential(
 ) -> Result<Option<PriorCredentialSummary>, String> {
     find_prior(
         &*state.installed_server_repository,
-        state.space_service.repository().as_ref(),
+        state.space_service().repository().as_ref(),
         &space_id,
         &server_id,
         input_ids.as_deref(),

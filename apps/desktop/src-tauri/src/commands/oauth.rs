@@ -1044,7 +1044,7 @@ async fn auto_map_api_key_client(
     let space_id = match locked_space_id {
         Some(s) => uuid::Uuid::parse_str(s).map_err(|e| e.to_string())?,
         None => {
-            app.space_service
+            app.space_service()
                 .get_default()
                 .await
                 .map_err(|e| e.to_string())?

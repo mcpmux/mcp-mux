@@ -1,23 +1,29 @@
 //! Application state shared between Tauri commands.
 //!
-//! Thin wrapper around [`mcpmux_runtime::Runtime`]. The runtime owns the
-//! data directory lock, SQLite database, encryption, repositories,
-//! discovery, log manager, event bus, and gateway bootstrap; this struct
-//! re-exposes those fields under the names the existing commands expect
-//! and holds the Tauri-only state (file-watcher handles, server-app
-//! service, etc.) that does not belong in the runtime.
+//! # Two backends
 //!
-//! [`AppState`] derefs to [`Runtime`] so every existing
-//! `app_state.<field>` access — `data_dir`, `encryptor`,
-//! `gateway_port_service`, `space_service`, `server_discovery`,
-//! `server_log_manager` — keeps working. Fields whose names on the
-//! runtime (`repositories.app_settings`, `repositories.installed_server`,
-//! …) differ from the legacy desktop names
-//! (`settings_repository`, `installed_server_repository`, …) are
-//! aliased below as Arc clones; nothing in the command layer needs to
-//! change in this PR.
+//! The desktop can run in one of two modes:
+//!
+//! * **local** — the app owns the data directory: it holds the lock, opens
+//!   the SQLite database and starts its own gateway. This is the default and
+//!   the historical behaviour.
+//! * **attached** — a `mcpmuxd` daemon already owns the data directory and
+//!   the app drives it over the control protocol. The daemon stays the single
+//!   writer, so both processes see the same data, the same gateway port and
+//!   the same live state, and a change made in one shows up in the other.
+//!
+//! The mode is chosen by [`AppState::attach`] (or [`AppState::new`] for the
+//! local one). The command layer does not branch on the mode: both modes
+//! expose the same repository traits and the same services, only the
+//! implementation behind them differs.
+//!
+//! The local backend wraps [`mcpmux_runtime::Runtime`], which owns the data
+//! directory lock, the SQLite database, encryption, the repository graph,
+//! discovery, the log manager, the event bus and the gateway bootstrap. The
+//! remote backend replaces the repositories with socket-backed ones and keeps
+//! the read-only caches (discovery, log manager) local, because they hold no
+//! database state.
 
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -27,17 +33,16 @@ use mcpmux_core::{
     SpaceBaseDirRepository, SpaceBuiltinConfigRepository, WorkspaceBindingRepository,
 };
 use mcpmux_runtime::Runtime;
-use mcpmux_storage::{Database, SqliteServerFeatureRepository};
 
 /// Global application state accessible from commands.
 pub struct AppState {
-    /// The shared runtime. Held by `Arc` so the lock + database + repos
-    /// outlive the bootstrap function and any future CLI can read them.
-    runtime: Arc<Runtime>,
+    /// Where the application state gets its data from.
+    backend: Backend,
 
     /// Aliases for fields renamed by the runtime extraction. See the
     /// module-level docs for the full mapping.
     pub settings_repository: Arc<dyn AppSettingsRepository>,
+    pub space_repository: Arc<dyn mcpmux_core::SpaceRepository>,
     pub installed_server_repository: Arc<dyn InstalledServerRepository>,
     pub credential_repository: Arc<dyn CredentialRepository>,
     pub credential_profile_repository: Arc<dyn CredentialProfileRepository>,
@@ -46,12 +51,44 @@ pub struct AppState {
     pub workspace_binding_repository: Arc<dyn WorkspaceBindingRepository>,
     pub space_base_dir_repository: Arc<dyn SpaceBaseDirRepository>,
     pub space_builtin_config_repository: Arc<dyn SpaceBuiltinConfigRepository>,
-    pub server_feature_repository: Arc<SqliteServerFeatureRepository>,
+    pub server_feature_repository: Arc<dyn mcpmux_storage::ServerFeatureRepository>,
     pub server_feature_repository_core: Arc<dyn ServerFeatureRepository>,
+    pub outbound_oauth_repository: Arc<dyn mcpmux_core::OutboundOAuthRepository>,
+}
+
+/// Where the application state gets its data from.
+enum Backend {
+    /// The app owns the data directory.
+    Local(Arc<Runtime>),
+    /// A daemon owns the data directory; the app drives it over the control
+    /// protocol.
+    Attached {
+        /// The control client for the daemon.
+        client: Arc<mcpmux_control_client::SharedControlClient>,
+        /// The data directory the daemon owns. The app reads the user-space
+        /// config files and the log files from it.
+        data_dir: PathBuf,
+        /// The Spaces configuration directory inside the data directory.
+        spaces_dir: PathBuf,
+        /// The services that do not need the database.
+        services: LocalServices,
+    },
+}
+
+/// The services that hold no database state.
+///
+/// They exist in both modes: in the local one they come from the runtime,
+/// in the attached one they are built from the daemon's data directory.
+struct LocalServices {
+    space_service: Option<mcpmux_core::service::SpaceService>,
+    gateway_port_service: Option<Arc<mcpmux_core::service::GatewayPortService>>,
+    server_discovery: Option<Arc<mcpmux_core::service::ServerDiscoveryService>>,
+    server_log_manager: Option<Arc<mcpmux_core::service::ServerLogManager>>,
+    event_bus: Option<mcpmux_core::SharedEventBus>,
 }
 
 impl AppState {
-    /// Build the application state for the given data directory.
+    /// Build the application state for the given data directory, owning it.
     ///
     /// Delegates to [`mcpmux_runtime::RuntimeBuilder`] for everything
     /// environment-neutral: lock acquisition, key provider, SQLite +
@@ -75,6 +112,7 @@ impl AppState {
 
         Ok(Self {
             settings_repository: runtime.repositories.app_settings.clone(),
+            space_repository: runtime.repositories.space.clone(),
             installed_server_repository: runtime.repositories.installed_server.clone(),
             credential_repository: runtime.repositories.credential.clone(),
             credential_profile_repository: runtime.repositories.credential_profile.clone(),
@@ -85,27 +123,183 @@ impl AppState {
             space_builtin_config_repository: runtime.repositories.space_builtin_config.clone(),
             server_feature_repository: runtime.repositories.server_feature.clone(),
             server_feature_repository_core: runtime.repositories.server_feature_core.clone(),
-            runtime,
+            outbound_oauth_repository: runtime.repositories.backend_oauth.clone(),
+            backend: Backend::Local(runtime),
         })
     }
 
-    /// Shared database handle. Used by the gateway bootstrap and the
-    /// desktop's OAuth flow; aliases the runtime's `database` field for
-    /// callers that read it as a method.
-    pub fn database(&self) -> Arc<tokio::sync::Mutex<Database>> {
-        self.runtime.database.clone()
+    /// Attach to a running daemon instead of owning the data directory.
+    ///
+    /// `data_dir` and `socket` are resolved the same way the CLI resolves
+    /// them: an explicit socket path wins, otherwise the socket is derived
+    /// from the data directory.
+    ///
+    /// The repositories built here all talk to the daemon over the control
+    /// protocol, so the daemon remains the only writer of the database.
+    pub fn attach(data_dir: Option<&Path>, socket: Option<&Path>) -> anyhow::Result<Self> {
+        let client = tauri::async_runtime::block_on(async {
+            mcpmux_control_client::SharedControlClient::connect(data_dir, socket).await
+        })?;
+
+        let remote = mcpmux_control_client::repositories::Remote::new(client.clone());
+
+        // The daemon owns the data directory. When the caller did not say
+        // which one, ask the daemon: the path is part of its own resolution
+        // and guessing it would point the app at the wrong place.
+        let resolved_data_dir = match data_dir {
+            Some(dir) => dir.to_path_buf(),
+            None => tauri::async_runtime::block_on(async {
+                client
+                    .call_typed::<serde_json::Value>(
+                        mcpmux_control::Method::Status,
+                        serde_json::json!({}),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v.get("data_dir")
+                            .and_then(|d| d.as_str())
+                            .map(PathBuf::from)
+                    })
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!("cannot determine the daemon's data directory; pass one explicitly")
+            })?,
+        };
+
+        let spaces_dir = resolved_data_dir.join("spaces");
+
+        // The read-only caches stay local: they hold no database state, and
+        // the app reads the same registry and the same log files the daemon
+        // writes.
+        let server_discovery = Arc::new(mcpmux_core::service::ServerDiscoveryService::new(
+            resolved_data_dir.clone(),
+            spaces_dir.clone(),
+        ));
+        let server_log_manager = Arc::new(mcpmux_core::service::ServerLogManager::new(
+            mcpmux_core::domain::LogConfig {
+                base_dir: resolved_data_dir.join("logs"),
+                ..Default::default()
+            },
+        ));
+
+        // The SpaceService and the settings service are plain wrappers over
+        // the repositories, so they work over the socket unchanged.
+        let space_repository: Arc<dyn mcpmux_core::SpaceRepository> = Arc::new(
+            mcpmux_control_client::repositories::RemoteSpaceRepository::new(remote.clone()),
+        );
+        let settings_repository: Arc<dyn AppSettingsRepository> = Arc::new(
+            mcpmux_control_client::repositories::RemoteAppSettingsRepository::new(remote.clone()),
+        );
+
+        let space_service = mcpmux_core::service::SpaceService::new(space_repository.clone());
+        let gateway_port_service = Arc::new(mcpmux_core::service::GatewayPortService::new(
+            settings_repository.clone(),
+        ));
+        let event_bus = mcpmux_core::create_shared_event_bus();
+
+        Ok(Self {
+            settings_repository: settings_repository.clone(),
+            space_repository: space_repository.clone(),
+            installed_server_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteInstalledServerRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            credential_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteCredentialRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            credential_profile_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteCredentialProfileRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            feature_set_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteFeatureSetRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            client_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteInboundMcpClientRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            workspace_binding_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteWorkspaceBindingRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            space_base_dir_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteSpaceBaseDirRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            space_builtin_config_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteSpaceBuiltinConfigRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            server_feature_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteStorageServerFeatureRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            server_feature_repository_core: Arc::new(
+                mcpmux_control_client::repositories::RemoteServerFeatureRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            outbound_oauth_repository: Arc::new(
+                mcpmux_control_client::repositories::RemoteOutboundOAuthRepository::new(
+                    remote.clone(),
+                ),
+            ),
+            backend: Backend::Attached {
+                client,
+                data_dir: resolved_data_dir,
+                spaces_dir,
+                services: LocalServices {
+                    space_service: Some(space_service),
+                    gateway_port_service: Some(gateway_port_service),
+                    server_discovery: Some(server_discovery),
+                    server_log_manager: Some(server_log_manager),
+                    event_bus: Some(event_bus),
+                },
+            },
+        })
+    }
+
+    /// Whether the app is attached to a running daemon.
+    pub fn is_attached(&self) -> bool {
+        matches!(self.backend, Backend::Attached { .. })
+    }
+
+    /// The control client of the attached daemon, when attached.
+    pub fn control_client(&self) -> Option<&Arc<mcpmux_control_client::SharedControlClient>> {
+        match &self.backend {
+            Backend::Attached { client, .. } => Some(client),
+            Backend::Local(_) => None,
+        }
     }
 
     /// Data directory root. Kept as a method (returning `&Path`) so
     /// callers that did `app_state.data_dir().to_path_buf()` keep working.
     pub fn data_dir(&self) -> &Path {
-        &self.runtime.data_dir
+        match &self.backend {
+            Backend::Local(runtime) => &runtime.data_dir,
+            Backend::Attached { data_dir, .. } => data_dir,
+        }
     }
 
     /// Spaces configuration directory. Same rationale as [`Self::data_dir`].
     #[allow(dead_code)]
     pub fn spaces_dir(&self) -> &Path {
-        &self.runtime.spaces_dir
+        match &self.backend {
+            Backend::Local(runtime) => &runtime.spaces_dir,
+            Backend::Attached { spaces_dir, .. } => spaces_dir,
+        }
     }
 
     /// Get the path to a specific space's config file.
@@ -114,22 +308,75 @@ impl AppState {
     /// IPC, so this is the path-traversal guard for every space-config
     /// command.
     pub fn space_config_path(&self, space_id: &str) -> Result<PathBuf, String> {
-        mcpmux_core::get_space_config_path(&self.runtime.spaces_dir, space_id)
+        mcpmux_core::get_space_config_path(self.spaces_dir(), space_id)
             .map_err(|e| format!("Invalid space id '{space_id}': {e}"))
     }
 
     /// Access the underlying runtime for the few callers that need it
     /// (gateway construction in `commands/gateway.rs`, event-bridge
     /// subscribers in Phase 2).
-    pub fn runtime(&self) -> &Arc<Runtime> {
-        &self.runtime
+    ///
+    /// Returns `None` in the attached mode: there is no runtime, because
+    /// there is no database and no lock.
+    pub fn runtime(&self) -> Option<&Arc<Runtime>> {
+        match &self.backend {
+            Backend::Local(runtime) => Some(runtime),
+            Backend::Attached { .. } => None,
+        }
     }
-}
 
-impl Deref for AppState {
-    type Target = Runtime;
+    /// The Space service.
+    pub fn space_service(&self) -> &mcpmux_core::service::SpaceService {
+        match &self.backend {
+            Backend::Local(runtime) => &runtime.space_service,
+            Backend::Attached { services, .. } => services
+                .space_service
+                .as_ref()
+                .expect("the attached backend always builds a SpaceService"),
+        }
+    }
 
-    fn deref(&self) -> &Runtime {
-        &self.runtime
+    /// The gateway port service.
+    pub fn gateway_port_service(&self) -> Arc<mcpmux_core::service::GatewayPortService> {
+        match &self.backend {
+            Backend::Local(runtime) => runtime.gateway_port_service.clone(),
+            Backend::Attached { services, .. } => services
+                .gateway_port_service
+                .clone()
+                .expect("the attached backend always builds a GatewayPortService"),
+        }
+    }
+
+    /// The server discovery service.
+    pub fn server_discovery(&self) -> Arc<mcpmux_core::service::ServerDiscoveryService> {
+        match &self.backend {
+            Backend::Local(runtime) => runtime.server_discovery.clone(),
+            Backend::Attached { services, .. } => services
+                .server_discovery
+                .clone()
+                .expect("the attached backend always builds a ServerDiscoveryService"),
+        }
+    }
+
+    /// The server log manager.
+    pub fn server_log_manager(&self) -> Arc<mcpmux_core::service::ServerLogManager> {
+        match &self.backend {
+            Backend::Local(runtime) => runtime.server_log_manager.clone(),
+            Backend::Attached { services, .. } => services
+                .server_log_manager
+                .clone()
+                .expect("the attached backend always builds a ServerLogManager"),
+        }
+    }
+
+    /// The shared event bus.
+    pub fn event_bus(&self) -> mcpmux_core::SharedEventBus {
+        match &self.backend {
+            Backend::Local(runtime) => runtime.event_bus.clone(),
+            Backend::Attached { services, .. } => services
+                .event_bus
+                .clone()
+                .expect("the attached backend always builds an event bus"),
+        }
     }
 }

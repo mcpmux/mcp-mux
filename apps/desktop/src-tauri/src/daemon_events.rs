@@ -1,0 +1,75 @@
+//! Bridge between the daemon's control-protocol event stream and the UI.
+//!
+//! In the attached mode the daemon owns the state, so it is also the one
+//! that emits the domain events. The desktop subscribes to that stream and
+//! forwards the events to the same frontend channels the local gateway uses,
+//! so the UI reacts identically no matter who made the change: the GUI
+//! itself, the CLI, or any other client of the daemon.
+//!
+//! This is what makes "do something in one place and see it in the other"
+//! work: a change made through `mcpmux-cli` reaches the daemon, the daemon
+//! broadcasts it, and the desktop re-renders.
+
+use std::sync::Arc;
+
+use mcpmux_control_client::SharedControlClient;
+use tauri::{AppHandle, Emitter};
+
+use crate::commands::gateway::map_domain_event_to_ui;
+
+/// Subscribe to the daemon's event stream and forward it to the UI.
+///
+/// The returned task reconnects on its own: the daemon closes the event
+/// connection when it restarts, and the desktop should pick the stream back
+/// up instead of going silent until the app is relaunched.
+pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedControlClient>) {
+    let app_handle = app_handle.clone();
+
+    tauri::async_runtime::spawn(async move {
+        // Reconnect delays: short enough to feel live, long enough not to
+        // spin when the daemon is down for good.
+        const BACKOFF_SECONDS: [u64; 4] = [1, 2, 5, 10];
+
+        let mut attempt = 0usize;
+
+        loop {
+            let handler = app_handle.clone();
+
+            let result = client
+                .subscribe(move |envelope| {
+                    let (channel, payload) = map_domain_event_to_ui(&envelope.event);
+                    if let Err(e) = handler.emit(channel, payload) {
+                        tracing::warn!(
+                            event = %envelope.event.type_name(),
+                            channel,
+                            error = %e,
+                            "[DaemonEvents] failed to emit event to the UI"
+                        );
+                    }
+                })
+                .await;
+
+            match result {
+                Ok(()) => {
+                    // The daemon closed the stream cleanly. Reconnect, and
+                    // reset the backoff: the outage is over. The short pause
+                    // keeps a daemon that accepts and drops immediately from
+                    // turning this into a hot loop.
+                    attempt = 0;
+                    tracing::info!("[DaemonEvents] stream ended — reconnecting");
+                    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                }
+                Err(e) => {
+                    let delay = BACKOFF_SECONDS[attempt.min(BACKOFF_SECONDS.len() - 1)];
+                    attempt += 1;
+                    tracing::warn!(
+                        error = %e,
+                        retry_in_seconds = delay,
+                        "[DaemonEvents] subscription failed — retrying"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                }
+            }
+        }
+    });
+}

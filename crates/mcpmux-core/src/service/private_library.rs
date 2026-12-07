@@ -716,11 +716,11 @@ mod tests {
             headers: HashMap::new(),
             metadata: TransportMetadata::default(),
         };
-        http_def.auth = Some(AuthConfig::Oauth);
+        http_def.auth = Some(AuthConfig::Oauth { instructions: None });
 
         let saved = svc.save(http_def).await.unwrap();
         assert_eq!(saved.hosting_type, HostingType::Remote);
-        assert!(matches!(saved.auth, Some(AuthConfig::Oauth)));
+        assert!(matches!(saved.auth, Some(AuthConfig::Oauth { .. })));
 
         for bad_url in [
             "ftp://invalid.test",

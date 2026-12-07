@@ -346,6 +346,69 @@ pub enum ServersCommand {
         #[arg(long, value_name = "SPACE")]
         space: Option<String>,
     },
+    /// Configure pre-registered OAuth client credentials or print the redirect URL.
+    #[command(name = "oauth-client")]
+    OAuthClient {
+        #[command(subcommand)]
+        command: OAuthClientCommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum OAuthClientCommand {
+    /// Print McpMux's OAuth Redirect URL(s) to register in an external OAuth app.
+    #[command(name = "redirect-url")]
+    RedirectUrl,
+    /// Show the OAuth client configuration for an installed server (never prints secret).
+    Get {
+        server_id: String,
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
+    },
+    /// Save pre-registered OAuth client credentials for an installed HTTP server.
+    ///
+    /// Client secrets are never accepted as CLI arguments so they stay out of
+    /// process lists and shell history; pass `--client-secret-stdin`,
+    /// `--client-secret-env`, or `--prompt-secret`.
+    Set {
+        server_id: String,
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
+        /// Pre-registered OAuth client_id.
+        #[arg(long, value_name = "ID")]
+        client_id: String,
+        /// Read the OAuth client_secret from stdin.
+        #[arg(long, conflicts_with_all = ["client_secret_env", "prompt_secret", "clear_secret"])]
+        client_secret_stdin: bool,
+        /// Read the OAuth client_secret from an environment variable
+        /// (defaults to MCPMUX_OAUTH_CLIENT_SECRET when no variable name is given).
+        #[arg(
+            long,
+            value_name = "VAR",
+            num_args = 0..=1,
+            default_missing_value = "MCPMUX_OAUTH_CLIENT_SECRET",
+            conflicts_with_all = ["client_secret_stdin", "prompt_secret", "clear_secret"]
+        )]
+        client_secret_env: Option<String>,
+        /// Prompt interactively for the OAuth client_secret without echoing input.
+        #[arg(long, conflicts_with_all = ["client_secret_stdin", "client_secret_env", "clear_secret"])]
+        prompt_secret: bool,
+        /// Clear any previously stored client_secret (switch to a public client).
+        #[arg(long, conflicts_with_all = ["client_secret_stdin", "client_secret_env", "prompt_secret"])]
+        clear_secret: bool,
+        /// Token endpoint auth method: auto|client_secret_post|client_secret_basic|none.
+        #[arg(long, value_name = "METHOD")]
+        auth_method: Option<String>,
+        /// Loopback redirect host: localhost (default) or 127.0.0.1.
+        #[arg(long, value_name = "HOST")]
+        redirect_host: Option<String>,
+    },
+    /// Remove pre-registered OAuth client credentials and revert to CIMD/DCR discovery.
+    Clear {
+        server_id: String,
+        #[arg(long, value_name = "SPACE")]
+        space: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Args)]

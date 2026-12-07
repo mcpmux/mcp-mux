@@ -229,7 +229,7 @@ impl StartupOrchestrator {
         // This prevents auto-connect from setting "Connected" status without user approval
         let requires_oauth = matches!(
             definition.auth,
-            Some(mcpmux_core::domain::AuthConfig::Oauth)
+            Some(mcpmux_core::domain::AuthConfig::Oauth { .. })
         );
 
         if requires_oauth && !server.oauth_connected {

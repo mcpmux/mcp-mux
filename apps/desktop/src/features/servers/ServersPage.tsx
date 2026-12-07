@@ -22,6 +22,7 @@ import {
   Compass,
   ArrowRight,
   ArrowDownAZ,
+  KeyRound,
   Key,
 } from 'lucide-react';
 import { PageHeader } from '@mcpmux/ui';
@@ -60,7 +61,13 @@ import { ServerLogViewer } from '@/components/ServerLogViewer';
 import { ServerIcon } from '@/components/ServerIcon';
 import { ConfigEditorModal } from '@/components/ConfigEditorModal';
 import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
+import { OAuthClientCredentialsModal } from '@/components/OAuthClientCredentialsModal';
 import { SourceBadge } from '@/components/SourceBadge';
+import {
+  isDcrNotSupportedError,
+  listSpaceOAuthClients,
+  type ServerOAuthClientInfo,
+} from '@/lib/api/oauthClient';
 
 // Helper to merge definitions with states (same as registryStore)
 function isInputSatisfied(
@@ -267,6 +274,13 @@ export function ServersPage() {
   // Config editor state
   const [editConfigSpace, setEditConfigSpace] = useState<{ id: string; name: string } | null>(null);
 
+  // Pre-registered outbound OAuth client metadata (per server in current space)
+  const [oauthClients, setOauthClients] = useState<Record<string, ServerOAuthClientInfo>>({});
+  const [oauthClientModal, setOauthClientModal] = useState<{
+    server: ServerViewModel;
+    dcrUnsupported?: boolean;
+  } | null>(null);
+
   const viewSpace = useViewSpace();
   const navigateTo = useNavigateTo();
 
@@ -420,16 +434,25 @@ export function ServersPage() {
       setIsLoading(true);
 
       // Use allSettled so we can show installed servers even if registry is offline
-      const [installedResult, gatewayResult, definitionsResult, statusesResult, profilesResult] =
-        await Promise.allSettled([
-          listInstalledServers(viewSpace?.id),
-          getGatewayStatus(viewSpace?.id),
-          discoverServers(),
-          viewSpace?.id
-            ? fetchServerStatuses(viewSpace.id)
-            : Promise.resolve({} as Record<string, ServerStatusResponse>),
-          listCredentialProfiles(),
-        ]);
+      const [
+        installedResult,
+        gatewayResult,
+        definitionsResult,
+        statusesResult,
+        profilesResult,
+        oauthClientsResult,
+      ] = await Promise.allSettled([
+        listInstalledServers(viewSpace?.id),
+        getGatewayStatus(viewSpace?.id),
+        discoverServers(),
+        viewSpace?.id
+          ? fetchServerStatuses(viewSpace.id)
+          : Promise.resolve({} as Record<string, ServerStatusResponse>),
+        listCredentialProfiles(),
+        viewSpace?.id
+          ? listSpaceOAuthClients(viewSpace.id)
+          : Promise.resolve({} as Record<string, ServerOAuthClientInfo>),
+      ]);
 
       // Extract values, using fallbacks for failures
       const installed = installedResult.status === 'fulfilled' ? installedResult.value : [];
@@ -443,6 +466,10 @@ export function ServersPage() {
       const profileKeysById = new Map<string, ReadonlySet<string>>(
         allProfiles.map((p) => [p.id, new Set(p.input_keys)])
       );
+      const spaceOAuthClients: Record<string, ServerOAuthClientInfo> =
+        oauthClientsResult.status === 'fulfilled' && oauthClientsResult.value
+          ? oauthClientsResult.value
+          : {};
 
       // Log if registry is offline but we have installed servers
       if (definitionsResult.status === 'rejected' && installed.length > 0) {
@@ -505,6 +532,7 @@ export function ServersPage() {
       }
 
       setInstalledServers(mergedServers);
+      setOauthClients(spaceOAuthClients);
       setGatewayRunning(gateway.running);
       setGatewayUrl(gateway.url);
     } catch (e) {
@@ -931,8 +959,7 @@ export function ServersPage() {
       .then((summary) => {
         if (!active) return;
         const hasOverlap =
-          summary !== null &&
-          summary.available_keys.some((key) => emptyInputIds.includes(key));
+          summary !== null && summary.available_keys.some((key) => emptyInputIds.includes(key));
         setPriorCredential(hasOverlap ? summary : null);
       })
       .catch((err) => {
@@ -950,9 +977,7 @@ export function ServersPage() {
     if (!priorCredential || !configModal.server) return;
     const serverInputs = configModal.server.transport.metadata?.inputs ?? [];
     const declaredInputIds = serverInputs.map((input: InputDefinition) => input.id);
-    const emptyInputIds = declaredInputIds.filter(
-      (id) => !configModal.inputValues[id]?.trim()
-    );
+    const emptyInputIds = declaredInputIds.filter((id) => !configModal.inputValues[id]?.trim());
     if (emptyInputIds.length === 0) {
       setPriorCredential(null);
       return;
@@ -1003,7 +1028,12 @@ export function ServersPage() {
     try {
       await startAuthV2(server.id);
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg)) {
+        setOauthClientModal({ server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1321,6 +1351,12 @@ export function ServersPage() {
             const isConnected = serverAction === 'running' || serverAction === 'connected_auto';
             const isAuthenticating = serverAction === 'authenticating';
             const runtimeMessage = serverStatuses[server.id]?.message;
+            const customOAuthClient = oauthClients?.[server.id]?.userConfigured
+              ? oauthClients[server.id]
+              : null;
+            const dcrUnsupported =
+              server.transport.type === 'http' &&
+              isDcrNotSupportedError(runtimeMessage || server.last_error);
 
             return (
               <div
@@ -1431,6 +1467,20 @@ export function ServersPage() {
                             </span>
                           )}
 
+                          {/* Pre-registered OAuth client indicator */}
+                          {customOAuthClient && (
+                            <button
+                              type="button"
+                              onClick={() => setOauthClientModal({ server })}
+                              className="inline-flex items-center gap-1 rounded-md bg-[rgb(var(--primary))]/15 px-2 py-0.5 text-xs font-medium text-[rgb(var(--primary))] transition-colors hover:bg-[rgb(var(--primary))]/25"
+                              title="Edit pre-registered OAuth client credentials"
+                              data-testid={`custom-oauth-badge-${server.id}`}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              Custom OAuth
+                            </button>
+                          )}
+
                           <span className="text-xs text-[rgb(var(--muted))]">
                             {server.transport.type}
                           </span>
@@ -1449,8 +1499,28 @@ export function ServersPage() {
 
                         {/* Show error indicator if in error state */}
                         {serverAction === 'error' && (
-                          <div className="mt-2 flex items-center gap-2 rounded-lg bg-[rgb(var(--error))]/10 px-3 py-2 text-xs text-[rgb(var(--error))]">
-                            <span className="font-medium">Connection error</span>
+                          <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-[rgb(var(--error))]/10 px-3 py-2 text-xs text-[rgb(var(--error))]">
+                            <span className="font-medium">
+                              {dcrUnsupported
+                                ? 'Requires pre-registered OAuth client'
+                                : 'Connection error'}
+                            </span>
+                            {dcrUnsupported && (
+                              <>
+                                <span className="text-[rgb(var(--muted))]">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOauthClientModal({ server, dcrUnsupported: true })
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-[rgb(var(--primary))] px-2 py-0.5 font-medium text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))]"
+                                  data-testid={`configure-oauth-client-btn-${server.id}`}
+                                >
+                                  <KeyRound className="h-3 w-3" />
+                                  Configure OAuth Client
+                                </button>
+                              </>
+                            )}
                             <span className="text-[rgb(var(--muted))]">·</span>
                             <button
                               onClick={() =>
@@ -1592,6 +1662,7 @@ export function ServersPage() {
                         serverId={server.id}
                         serverName={server.name}
                         hasInputs={(server.transport.metadata?.inputs ?? []).length > 0}
+                        isHttp={server.transport.type === 'http'}
                         isOAuth={
                           // OAuth is detected at runtime, not always in definition
                           server.auth?.type === 'oauth' ||
@@ -1603,6 +1674,7 @@ export function ServersPage() {
                           serverAction === 'running' || serverAction === 'connected_auto'
                         }
                         onConfigure={() => handleConfigureClick(server)}
+                        onConfigureOAuthClient={() => setOauthClientModal({ server })}
                         onRefresh={() => handleRefresh(server)}
                         onReconnect={() => handleReconnect(server)}
                         onViewLogs={() => setLogViewerServer({ id: server.id, name: server.name })}
@@ -1779,37 +1851,37 @@ export function ServersPage() {
                 priorCredential.available_keys.some(
                   (key) => !profileManagedKeys.has(key) && !configModal.inputValues[key]?.trim()
                 ) && (
-                <div
-                  className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
-                  data-testid="prior-credential-nudge"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
-                    <span className="truncate">
-                      You have credentials in{' '}
-                      <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
-                    </span>
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
+                    data-testid="prior-credential-nudge"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
+                      <span className="truncate">
+                        You have credentials in{' '}
+                        <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleUsePriorCredential}
+                        className="btn btn-sm btn-primary"
+                        data-testid="prior-credential-use-btn"
+                      >
+                        Use
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPriorCredential(null)}
+                        className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
+                        data-testid="prior-credential-dismiss-btn"
+                      >
+                        Not now
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleUsePriorCredential}
-                      className="btn btn-sm btn-primary"
-                      data-testid="prior-credential-use-btn"
-                    >
-                      Use
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPriorCredential(null)}
-                      className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
-                      data-testid="prior-credential-dismiss-btn"
-                    >
-                      Not now
-                    </button>
-                  </div>
-                </div>
-              )}
+                )}
 
               {/* Central Credential Profile Selection */}
               {availableProfiles.length > 0 && (
@@ -2316,6 +2388,44 @@ export function ServersPage() {
           onClose={() => setEditConfigSpace(null)}
           onSaved={() => {
             loadData(); // Reload servers after config save
+          }}
+        />
+      )}
+
+      {/* Pre-registered OAuth Client Credentials Modal */}
+      {oauthClientModal && viewSpace && (
+        <OAuthClientCredentialsModal
+          spaceId={viewSpace.id}
+          serverId={oauthClientModal.server.id}
+          serverName={oauthClientModal.server.name}
+          authInstructions={
+            oauthClientModal.server.auth && 'instructions' in oauthClientModal.server.auth
+              ? oauthClientModal.server.auth.instructions
+              : null
+          }
+          dcrUnsupported={oauthClientModal.dcrUnsupported}
+          canConnect={oauthClientModal.server.enabled && gatewayRunning}
+          onClose={() => setOauthClientModal(null)}
+          onSaved={async (info, shouldConnect) => {
+            const targetServer = oauthClientModal.server;
+            setOauthClientModal(null);
+            setOauthClients((prev) => ({ ...prev, [targetServer.id]: info }));
+            await loadData();
+            showToast('OAuth client credentials saved', 'success');
+            if (shouldConnect && gatewayRunning) {
+              await handleConnect(targetServer);
+            }
+          }}
+          onCleared={async () => {
+            const targetServer = oauthClientModal.server;
+            setOauthClientModal(null);
+            setOauthClients((prev) => {
+              const next = { ...prev };
+              delete next[targetServer.id];
+              return next;
+            });
+            await loadData();
+            showToast('Custom OAuth client cleared — reverted to automatic discovery', 'info');
           }}
         />
       )}

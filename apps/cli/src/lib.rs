@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use args::{
     BaseDirsCommand, Cli, ClientsCommand, Command, ConfigCommand, DaemonCommand,
-    FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
-    SpacesCommand, WorkspaceCommand, WorkspacesCommand,
+    FeatureSetsCommand, LibraryCommand, OAuthClientCommand, OutputMode, PortCommand,
+    RegistryCommand, ServersCommand, SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
 use client::ControlClient;
 
@@ -377,15 +377,201 @@ async fn run_servers(
             emit(&cli.output, &value, render_mutation)
         }
         ServersCommand::Auth { server_id, space } => {
-            let value = client
+            match client
                 .call(
                     Method::ServersAuthenticate,
                     json!({"server_id": server_id, "space_id": space}),
                 )
-                .await?;
-            emit(&cli.output, &value, render_auth_url)
+                .await
+            {
+                Ok(value) => emit(&cli.output, &value, render_auth_url),
+                Err(err) => {
+                    let msg = err.to_string();
+                    if msg.contains("Dynamic client registration not supported") {
+                        bail!(
+                            "{msg}\n\n\
+                             This server requires a pre-registered OAuth client:\n  \
+                             1. Get McpMux's redirect URL:  mcpmux-cli servers oauth-client redirect-url\n  \
+                             2. Save client credentials:    mcpmux-cli servers oauth-client set {server_id} --client-id <ID> --prompt-secret\n  \
+                             3. Re-run authentication:      mcpmux-cli servers auth {server_id}"
+                        );
+                    }
+                    Err(err)
+                }
+            }
+        }
+        ServersCommand::OAuthClient { command } => {
+            run_servers_oauth_client(client, cli, command).await
         }
     }
+}
+
+async fn run_servers_oauth_client(
+    client: &mut ControlClient,
+    cli: &Cli,
+    command: &OAuthClientCommand,
+) -> Result<()> {
+    match command {
+        OAuthClientCommand::RedirectUrl => {
+            let value = client.call(Method::OAuthRedirectUri, json!({})).await?;
+            emit(&cli.output, &value, render_oauth_redirect_uri)
+        }
+        OAuthClientCommand::Get { server_id, space } => {
+            let value = client
+                .call(
+                    Method::ServersOAuthClientGet,
+                    json!({"server_id": server_id, "space_id": space}),
+                )
+                .await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+        OAuthClientCommand::Set {
+            server_id,
+            space,
+            client_id,
+            client_secret_stdin,
+            client_secret_env,
+            prompt_secret,
+            clear_secret,
+            auth_method,
+            redirect_host,
+        } => {
+            let secret = resolve_cli_client_secret(
+                *client_secret_stdin,
+                client_secret_env.as_deref(),
+                *prompt_secret,
+            )?;
+            let params = mcpmux_control::ServersOAuthClientSetParams {
+                server_id: server_id.clone(),
+                space_id: space.clone(),
+                client_id: client_id.clone(),
+                client_secret: secret.as_ref().map(|s| s.to_string()),
+                clear_client_secret: *clear_secret,
+                token_endpoint_auth_method: auth_method.clone(),
+                redirect_host: redirect_host.clone(),
+            };
+            let value = client
+                .call(
+                    Method::ServersOAuthClientSet,
+                    serde_json::to_value(&params)?,
+                )
+                .await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+        OAuthClientCommand::Clear { server_id, space } => {
+            confirm(
+                cli,
+                &format!("clear custom OAuth client credentials for server {server_id}"),
+            )?;
+            let value = client
+                .call(
+                    Method::ServersOAuthClientClear,
+                    json!({"server_id": server_id, "space_id": space}),
+                )
+                .await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+    }
+}
+
+fn resolve_cli_client_secret(
+    from_stdin: bool,
+    from_env: Option<&str>,
+    prompt: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    if from_stdin {
+        let mut stdin = std::io::stdin().lock();
+        return Ok(Some(read_secret_from_reader(&mut stdin)?));
+    }
+    if let Some(var_name) = from_env {
+        let raw = std::env::var(var_name)
+            .map_err(|_| anyhow::anyhow!("environment variable '{var_name}' is not set"))?;
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            bail!("environment variable '{var_name}' is empty");
+        }
+        return Ok(Some(zeroize::Zeroizing::new(trimmed.to_string())));
+    }
+    if prompt {
+        return Ok(Some(prompt_secret_no_echo()?));
+    }
+    Ok(None)
+}
+
+fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::Zeroizing<String>> {
+    let mut raw = zeroize::Zeroizing::new(String::new());
+    reader.read_to_string(&mut raw)?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        bail!("client secret read from stdin was empty");
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+#[cfg(unix)]
+fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "--prompt-secret requires an interactive terminal; use --client-secret-stdin or --client-secret-env instead"
+        );
+    }
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+
+    struct TermiosGuard {
+        fd: std::os::fd::RawFd,
+        original: libc::termios,
+    }
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the exact termios snapshot read from this fd.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            }
+        }
+    }
+
+    // SAFETY: `termios` is initialized by `tcgetattr` before being read.
+    let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+    if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+        bail!(
+            "failed to read terminal attributes: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let _guard = TermiosGuard { fd, original };
+
+    let mut no_echo = original;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        bail!(
+            "failed to disable terminal echo: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    eprint!("OAuth client secret: ");
+    std::io::stderr().flush()?;
+    let mut input = zeroize::Zeroizing::new(String::new());
+    stdin.read_line(&mut input)?;
+    eprintln!();
+
+    let trimmed = input.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        bail!("client secret cannot be empty");
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+#[cfg(not(unix))]
+fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
+    bail!(
+        "interactive hidden secret prompt is not supported on this platform; use --client-secret-stdin or --client-secret-env instead"
+    )
 }
 
 async fn run_registry(
@@ -1123,6 +1309,25 @@ fn render_servers_inspect(value: &Value) -> Result<()> {
         );
         println!("  env overrides: {}", join_keys(server, "env_overrides"));
         println!("  extra headers: {}", join_keys(server, "extra_headers"));
+        if server
+            .get("oauth_client_configured")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let secret_state = if server
+                .get("oauth_client_has_secret")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                "saved (encrypted)"
+            } else {
+                "none"
+            };
+            println!(
+                "  oauth client: custom (client_id={}, secret={secret_state})",
+                str_at(server, "oauth_client_id"),
+            );
+        }
     }
     Ok(())
 }
@@ -1163,6 +1368,75 @@ fn render_servers_status(value: &Value) -> Result<()> {
 fn render_auth_url(value: &Value) -> Result<()> {
     println!("Open this URL to authorize {}:", str_at(value, "server_id"));
     println!("{}", str_at(value, "authorization_url"));
+    Ok(())
+}
+
+fn render_oauth_redirect_uri(value: &Value) -> Result<()> {
+    println!(
+        "OAuth Redirect URL (recommended): {}",
+        str_at(value, "localhost_redirect_uri")
+    );
+    println!(
+        "Loopback IP Redirect URL:         {}",
+        str_at(value, "loopback_ip_redirect_uri")
+    );
+    println!(
+        "Callback port:                    {}",
+        str_at(value, "callback_port")
+    );
+    Ok(())
+}
+
+fn render_oauth_client_status(value: &Value) -> Result<()> {
+    let user_configured = value
+        .get("user_configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_secret = value
+        .get("has_client_secret")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let client_id = str_at(value, "client_id");
+    let auth_method = str_at(value, "token_endpoint_auth_method");
+
+    println!(
+        "server: {}  space={}",
+        str_at(value, "server_id"),
+        str_at(value, "space_id")
+    );
+    println!(
+        "mode: {}",
+        if user_configured {
+            "pre-registered (user-configured)"
+        } else {
+            "automatic (CIMD/DCR)"
+        }
+    );
+    println!(
+        "client_id: {}",
+        if client_id.is_empty() {
+            "<none>"
+        } else {
+            &client_id
+        }
+    );
+    println!(
+        "client_secret: {}",
+        if has_secret {
+            "saved (encrypted)"
+        } else {
+            "none"
+        }
+    );
+    println!(
+        "token_endpoint_auth_method: {}",
+        if auth_method.is_empty() {
+            "auto"
+        } else {
+            &auth_method
+        }
+    );
+    println!("redirect_uri: {}", str_at(value, "redirect_uri"));
     Ok(())
 }
 
@@ -1721,6 +1995,120 @@ mod tests {
 
         let absolute = std::env::temp_dir().join("servers.json");
         assert_eq!(daemon_side_path(&absolute).unwrap(), absolute);
+    }
+
+    #[test]
+    fn oauth_client_cli_rejects_raw_secret_argv_and_parses_safe_flags() {
+        use clap::Parser;
+
+        // Raw `--client-secret` argv flag must NOT exist (keeps secrets out of ps/history)
+        assert!(Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret",
+            "leaked-in-argv",
+        ])
+        .is_err());
+
+        // Safe flags parse cleanly
+        let parsed = Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret-stdin",
+            "--auth-method",
+            "client_secret_post",
+            "--redirect-host",
+            "localhost",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Servers {
+                command:
+                    ServersCommand::OAuthClient {
+                        command:
+                            OAuthClientCommand::Set {
+                                server_id,
+                                client_id,
+                                client_secret_stdin,
+                                auth_method,
+                                redirect_host,
+                                ..
+                            },
+                    },
+            } => {
+                assert_eq!(server_id, "hubspot");
+                assert_eq!(client_id, "hs-123");
+                assert!(client_secret_stdin);
+                assert_eq!(auth_method.as_deref(), Some("client_secret_post"));
+                assert_eq!(redirect_host.as_deref(), Some("localhost"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--client-secret-env` with default variable name
+        let parsed_env = Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret-env",
+        ])
+        .unwrap();
+        match parsed_env.command {
+            Command::Servers {
+                command:
+                    ServersCommand::OAuthClient {
+                        command:
+                            OAuthClientCommand::Set {
+                                client_secret_env, ..
+                            },
+                    },
+            } => {
+                assert_eq!(
+                    client_secret_env.as_deref(),
+                    Some("MCPMUX_OAUTH_CLIENT_SECRET")
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `redirect-url`, `get`, and `clear`
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "redirect-url"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "get", "hubspot"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "clear", "hubspot"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn read_secret_from_reader_trims_only_trailing_newlines() {
+        let mut cursor = std::io::Cursor::new(b"my-secret-value\r\n");
+        assert_eq!(
+            &*read_secret_from_reader(&mut cursor).unwrap(),
+            "my-secret-value"
+        );
+
+        let mut empty = std::io::Cursor::new(b"   \n");
+        assert!(read_secret_from_reader(&mut empty).is_err());
     }
 
     #[test]

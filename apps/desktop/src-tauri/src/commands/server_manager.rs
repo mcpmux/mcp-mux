@@ -595,7 +595,7 @@ pub async fn disconnect_server_v2(
         .flatten();
     let is_oauth = installed
         .and_then(|i| i.get_definition())
-        .map(|def| matches!(def.auth, Some(AuthConfig::Oauth)))
+        .map(|def| matches!(def.auth, Some(AuthConfig::Oauth { .. })))
         .unwrap_or(false);
 
     // 4. Set state based on server type

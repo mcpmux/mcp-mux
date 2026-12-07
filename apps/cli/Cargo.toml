@@ -29,6 +29,7 @@ serde.workspace = true
 serde_json.workspace = true
 
 anyhow.workspace = true
+zeroize.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

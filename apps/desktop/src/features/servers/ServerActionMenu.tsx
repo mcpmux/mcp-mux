@@ -1,6 +1,6 @@
 /**
  * ServerActionMenu - Overflow menu for server actions
- * 
+ *
  * Actions:
  * - Configure: Edit server inputs
  * - Refresh: Quick reconnect with existing credentials
@@ -19,6 +19,7 @@ import {
   FileText,
   Code,
   Trash2,
+  KeyRound,
   FileJson,
   Lock,
 } from 'lucide-react';
@@ -27,10 +28,12 @@ export interface ServerActionMenuProps {
   serverId: string;
   serverName: string;
   hasInputs: boolean;
+  isHttp?: boolean;
   isOAuth: boolean;
   isEnabled: boolean;
   isConnected: boolean;
   onConfigure: () => void;
+  onConfigureOAuthClient?: () => void;
   onRefresh: () => void;
   onReconnect: () => void;
   onViewLogs: () => void;
@@ -44,10 +47,12 @@ export function ServerActionMenu({
   serverId,
   serverName: _serverName,
   hasInputs,
+  isHttp = false,
   isOAuth,
   isEnabled,
   isConnected: _isConnected,
   onConfigure,
+  onConfigureOAuthClient,
   onRefresh,
   onReconnect,
   onViewLogs,
@@ -103,7 +108,7 @@ export function ServerActionMenu({
       <button
         ref={buttonRef}
         onClick={() => setIsOpen(!isOpen)}
-        className="p-2 text-sm rounded-lg bg-[rgb(var(--surface-hover))] border border-[rgb(var(--border))] text-[rgb(var(--foreground))]/70 hover:bg-[rgb(var(--surface-elevated))] hover:text-[rgb(var(--foreground))] transition-colors"
+        className="rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface-hover))] p-2 text-sm text-[rgb(var(--foreground))]/70 transition-colors hover:bg-[rgb(var(--surface-elevated))] hover:text-[rgb(var(--foreground))]"
         title="More actions"
         aria-label="More actions"
         aria-expanded={isOpen}
@@ -116,14 +121,14 @@ export function ServerActionMenu({
       {isOpen && (
         <div
           ref={menuRef}
-          className="absolute right-0 mt-1 w-48 py-1 bg-[rgb(var(--surface-elevated))] border border-[rgb(var(--border))] rounded-lg shadow-lg z-50 animate-in fade-in slide-in-from-top-1 duration-150"
+          className="animate-in fade-in slide-in-from-top-1 absolute right-0 z-50 mt-1 w-48 rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface-elevated))] py-1 shadow-lg duration-150"
           role="menu"
         >
           {/* Configure - visible if server has inputs */}
           {hasInputs && (
             <button
               onClick={() => handleAction(onConfigure)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
               role="menuitem"
             >
               <Settings className="h-4 w-4 text-[rgb(var(--muted))]" />
@@ -131,11 +136,24 @@ export function ServerActionMenu({
             </button>
           )}
 
+          {/* OAuth Client - visible for remote HTTP servers */}
+          {isHttp && onConfigureOAuthClient && (
+            <button
+              onClick={() => handleAction(onConfigureOAuthClient)}
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
+              role="menuitem"
+              data-testid={`oauth-client-${serverId}`}
+            >
+              <KeyRound className="h-4 w-4 text-[rgb(var(--muted))]" />
+              OAuth Client
+            </button>
+          )}
+
           {/* Refresh - visible when enabled (quick reconnect with existing creds) */}
           {isEnabled && (
             <button
               onClick={() => handleAction(onRefresh)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
               role="menuitem"
             >
               <RefreshCw className="h-4 w-4 text-[rgb(var(--muted))]" />
@@ -147,7 +165,7 @@ export function ServerActionMenu({
           {isOAuth && isEnabled && (
             <button
               onClick={() => handleAction(onReconnect)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--warning))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--warning))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
               role="menuitem"
             >
               <RotateCcw className="h-4 w-4" />
@@ -158,7 +176,7 @@ export function ServerActionMenu({
           {/* View Logs - always visible */}
           <button
             onClick={() => handleAction(onViewLogs)}
-            className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
             role="menuitem"
             data-testid={`view-logs-${serverId}`}
           >
@@ -169,7 +187,7 @@ export function ServerActionMenu({
           {/* View Definition - always visible */}
           <button
             onClick={() => handleAction(onViewDefinition)}
-            className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
             role="menuitem"
             data-testid={`view-definition-${serverId}`}
           >
@@ -180,7 +198,7 @@ export function ServerActionMenu({
           {onCustomizeForSpace && (
             <button
               onClick={() => handleAction(onCustomizeForSpace)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
               role="menuitem"
               data-testid={`customize-space-${serverId}`}
             >
@@ -192,7 +210,7 @@ export function ServerActionMenu({
           {onPromoteToLibrary && (
             <button
               onClick={() => handleAction(onPromoteToLibrary)}
-              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
               role="menuitem"
               data-testid={`promote-library-${serverId}`}
             >
@@ -207,7 +225,7 @@ export function ServerActionMenu({
           {/* Uninstall - always visible, destructive */}
           <button
             onClick={() => handleAction(onUninstall)}
-            className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--error))] hover:bg-[rgb(var(--error))]/10 transition-colors"
+            className="flex w-full items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--error))] transition-colors hover:bg-[rgb(var(--error))]/10"
             role="menuitem"
             data-testid={`uninstall-menu-${serverId}`}
           >

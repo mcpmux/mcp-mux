@@ -1865,7 +1865,7 @@ pub async fn connect_all_enabled_servers(
             // Determine if server requires OAuth
             let requires_oauth = matches!(
                 server_definition.auth,
-                Some(mcpmux_core::domain::AuthConfig::Oauth)
+                Some(mcpmux_core::domain::AuthConfig::Oauth { .. })
             );
 
             let server_info = InstalledServerInfo {

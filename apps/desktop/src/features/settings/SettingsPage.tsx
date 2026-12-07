@@ -37,6 +37,8 @@ import {
   Zap,
   KeyRound,
   ArrowRight,
+  Copy,
+  Check,
 } from 'lucide-react';
 import {
   useAppStore,
@@ -50,6 +52,7 @@ import { UpdateChecker } from './UpdateChecker';
 import { useGatewayControl } from '@/features/gateway/useGatewayControl';
 import { CONTRIBUTE, openExternal } from '@/lib/contribute';
 import { getStarterAutoIncludeDefault, setStarterAutoIncludeDefault } from '@/lib/api/featureSets';
+import { getOAuthRedirectInfo, type OAuthRedirectInfo } from '@/lib/api/oauthClient';
 
 interface StartupSettings {
   autoLaunch: boolean;
@@ -157,6 +160,10 @@ export function SettingsPage() {
   const [savingPort, setSavingPort] = useState(false);
   const [resettingPort, setResettingPort] = useState(false);
 
+  // Outbound OAuth callback URLs (for pre-registered OAuth apps such as HubSpot)
+  const [oauthRedirectInfo, setOauthRedirectInfo] = useState<OAuthRedirectInfo | null>(null);
+  const [copiedRedirectUrl, setCopiedRedirectUrl] = useState(false);
+
   // Public base URL — optional external HTTPS origin advertised to remote MCP
   // clients through OAuth metadata. Leave blank for local-only localhost mode.
   const [publicUrlSettings, setPublicUrlSettings] = useState<GatewayPublicUrlSettings | null>(null);
@@ -187,10 +194,33 @@ export function SettingsPage() {
     }
   };
 
+  const loadOAuthRedirectInfo = async () => {
+    try {
+      const info = await getOAuthRedirectInfo();
+      setOauthRedirectInfo(info);
+    } catch (err) {
+      console.error('Failed to load OAuth redirect info:', err);
+    }
+  };
+
   useEffect(() => {
     loadPortSettings();
     loadPublicUrlSettings();
+    loadOAuthRedirectInfo();
   }, []);
+
+  const handleCopyOAuthRedirectUrl = async () => {
+    if (!oauthRedirectInfo) return;
+    try {
+      await navigator.clipboard.writeText(oauthRedirectInfo.localhostRedirectUri);
+      setCopiedRedirectUrl(true);
+      success('Copied to clipboard', oauthRedirectInfo.localhostRedirectUri);
+      setTimeout(() => setCopiedRedirectUrl(false), 2000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      error('Failed to copy OAuth redirect URL', msg);
+    }
+  };
 
   const validatePort = (raw: string): { port: number } | { error: string } => {
     const trimmed = raw.trim();
@@ -325,6 +355,7 @@ export function SettingsPage() {
       const outcome = await gatewayControl.restart();
       await loadPortSettings();
       await loadPublicUrlSettings();
+      await loadOAuthRedirectInfo();
       if (outcome.status === 'cancelled') return;
       success(
         'Gateway restarted',
@@ -789,6 +820,53 @@ export function SettingsPage() {
                       ) : null}
                     </div>
                   </div>
+
+                  {oauthRedirectInfo && (
+                    <div className="border-t border-[rgb(var(--border-subtle))] pt-4">
+                      <div className="flex items-start gap-3">
+                        <KeyRound className="mt-0.5 h-5 w-5 flex-shrink-0 text-[rgb(var(--muted))]" />
+                        <div className="min-w-0 flex-1">
+                          <label className="text-sm font-medium">OAuth Redirect URL</label>
+                          <p className="mt-1 text-xs text-[rgb(var(--muted))]">
+                            Register this callback URL in external OAuth apps (such as HubSpot) that
+                            require pre-registered client credentials instead of automatic Dynamic
+                            Client Registration. Loopback IP alternative:{' '}
+                            <span className="font-mono">
+                              {oauthRedirectInfo.loopbackIpRedirectUri}
+                            </span>
+                            .
+                          </p>
+                          <div className="mt-3 flex flex-wrap items-center gap-2">
+                            <code
+                              className="min-w-[260px] flex-1 truncate rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface))] px-3 py-1.5 font-mono text-sm text-[rgb(var(--foreground))]"
+                              data-testid="settings-oauth-redirect-uri"
+                              title={oauthRedirectInfo.localhostRedirectUri}
+                            >
+                              {oauthRedirectInfo.localhostRedirectUri}
+                            </code>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={handleCopyOAuthRedirectUrl}
+                              data-testid="copy-oauth-redirect-url-btn"
+                            >
+                              {copiedRedirectUrl ? (
+                                <>
+                                  <Check className="mr-1.5 h-4 w-4 text-[rgb(var(--success))]" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="mr-1.5 h-4 w-4" />
+                                  Copy
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="border-t border-[rgb(var(--border-subtle))] pt-4">
                     <div className="flex items-start gap-3">

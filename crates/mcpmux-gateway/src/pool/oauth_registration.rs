@@ -20,6 +20,7 @@ use reqwest::StatusCode;
 use rmcp::transport::auth::AuthError;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use zeroize::Zeroize;
 
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -65,6 +66,14 @@ impl std::fmt::Debug for RegisteredClient {
                 &self.token_endpoint_auth_method,
             )
             .finish()
+    }
+}
+
+impl Drop for RegisteredClient {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            secret.zeroize();
+        }
     }
 }
 

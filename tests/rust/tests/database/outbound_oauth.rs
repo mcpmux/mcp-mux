@@ -400,7 +400,7 @@ async fn test_get_client_id() {
         .unwrap();
     assert_eq!(
         oauth_repo.get_client_id(&space.id, "server").await.unwrap(),
-        Some(reg.client_id)
+        Some(reg.client_id.clone())
     );
 }
 
@@ -811,4 +811,95 @@ async fn test_uninstall_deletes_the_client_registration() {
         .unwrap()
         .expect("other server's registration kept");
     assert_eq!(kept.client_secret.as_deref(), Some("s3cr3t-value"));
+}
+
+#[tokio::test]
+async fn test_outbound_oauth_user_configured_and_zero_decryption_summaries() {
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open_in_memory().unwrap(),
+    ));
+    let key1 = generate_master_key().unwrap();
+    let enc1 = Arc::new(FieldEncryptor::new(&key1).unwrap());
+    let oauth_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), Arc::clone(&enc1));
+    let space_repo = SqliteSpaceRepository::new(Arc::clone(&db));
+
+    let space = fixtures::test_space("Summary Test Space");
+    SpaceRepository::create(&space_repo, &space).await.unwrap();
+
+    let confidential = OutboundOAuthRegistration::new(
+        space.id,
+        "hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-id",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("top-secret-hubspot".to_string()))
+    .with_token_endpoint_auth_method(Some("client_secret_post".to_string()))
+    .with_user_configured(true);
+
+    let public = OutboundOAuthRegistration::new(
+        space.id,
+        "public-mcp",
+        "https://mcp.public.example/",
+        "pub-client-id",
+        "http://127.0.0.1:45819/oauth2redirect",
+    )
+    .with_user_configured(false);
+
+    OutboundOAuthRepository::save(&oauth_repo, &confidential)
+        .await
+        .unwrap();
+    OutboundOAuthRepository::save(&oauth_repo, &public)
+        .await
+        .unwrap();
+
+    // Raw ciphertext in DB must not contain plaintext secret
+    {
+        let db_guard = db.lock().await;
+        let raw_ct: Option<String> = db_guard
+            .connection()
+            .query_row(
+                "SELECT client_secret_encrypted FROM outbound_oauth_clients WHERE server_id = 'hubspot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let raw_ct = raw_ct.expect("encrypted secret present");
+        assert!(!raw_ct.contains("top-secret-hubspot"));
+    }
+
+    // Open a repository with a DIFFERENT master key: `get` must fail decryption,
+    // while `get_summary` and `list_summaries_for_space` must succeed without decrypting!
+    let key2 = generate_master_key().unwrap();
+    let enc2 = Arc::new(FieldEncryptor::new(&key2).unwrap());
+    let wrong_key_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), enc2);
+
+    assert!(
+        OutboundOAuthRepository::get(&wrong_key_repo, &space.id, "hubspot")
+            .await
+            .is_err(),
+        "get() must attempt decryption and fail under wrong key"
+    );
+
+    let summary = OutboundOAuthRepository::get_summary(&wrong_key_repo, &space.id, "hubspot")
+        .await
+        .unwrap()
+        .expect("get_summary succeeds without decrypting secret");
+    assert!(summary.user_configured);
+    assert!(summary.has_client_secret);
+    assert_eq!(summary.client_id, "hs-client-id");
+    assert_eq!(
+        summary.token_endpoint_auth_method.as_deref(),
+        Some("client_secret_post")
+    );
+    assert_eq!(summary.callback_host(), "localhost");
+
+    let list = OutboundOAuthRepository::list_summaries_for_space(&wrong_key_repo, &space.id)
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 2);
+    let pub_summary = list.iter().find(|s| s.server_id == "public-mcp").unwrap();
+    assert!(!pub_summary.user_configured);
+    assert!(!pub_summary.has_client_secret);
+    assert_eq!(pub_summary.callback_host(), "127.0.0.1");
 }

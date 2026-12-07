@@ -156,6 +156,17 @@ struct CallbackServerState {
     _shutdown_tx: tokio::sync::watch::Sender<bool>,
 }
 
+/// Outcome of handling an `invalid_client` error from the token endpoint.
+enum RejectedClientOutcome {
+    /// Dropped the rejected DCR/CIMD registration and its tokens.
+    Dropped,
+    /// Another client registration replaced it meanwhile; kept the newer one.
+    KeptDifferentClient,
+    /// User-configured pre-registered credentials must not be silently deleted;
+    /// cleared stale tokens only so the user can inspect or update credentials.
+    KeptUserConfigured,
+}
+
 impl OutboundOAuthManager {
     pub fn new() -> Self {
         let (completion_tx, _) = tokio::sync::broadcast::channel(32);
@@ -306,23 +317,36 @@ impl OutboundOAuthManager {
     /// Drop the stored client registration, and the tokens issued to it, after the
     /// server answered `invalid_client` for `client_id`. Only if that client is still
     /// the stored one: a sign-in started meanwhile may have registered another, and
-    /// its registration must stay. Returns whether anything was dropped.
+    /// its registration must stay. User-configured (pre-registered) credentials are
+    /// never silently deleted — only stale tokens are cleared.
     async fn drop_rejected_client(
         backend_oauth_repo: &dyn OutboundOAuthRepository,
         credential_repo: &dyn CredentialRepository,
         space_id: Uuid,
         server_id: &str,
         client_id: &str,
-    ) -> anyhow::Result<bool> {
-        let stored = backend_oauth_repo
-            .get_client_id(&space_id, server_id)
-            .await?;
-        if stored.as_deref() != Some(client_id) {
-            return Ok(false);
+    ) -> anyhow::Result<RejectedClientOutcome> {
+        // Check summary first (no secret decryption needed) to see if this is a
+        // user-configured client, falling back to get_client_id for minimal mocks.
+        if let Ok(Some(summary)) = backend_oauth_repo.get_summary(&space_id, server_id).await {
+            if summary.client_id != client_id {
+                return Ok(RejectedClientOutcome::KeptDifferentClient);
+            }
+            if summary.user_configured {
+                credential_repo.clear_tokens(&space_id, server_id).await?;
+                return Ok(RejectedClientOutcome::KeptUserConfigured);
+            }
+        } else {
+            let stored = backend_oauth_repo
+                .get_client_id(&space_id, server_id)
+                .await?;
+            if stored.as_deref() != Some(client_id) {
+                return Ok(RejectedClientOutcome::KeptDifferentClient);
+            }
         }
         backend_oauth_repo.delete(&space_id, server_id).await?;
         credential_repo.clear_tokens(&space_id, server_id).await?;
-        Ok(true)
+        Ok(RejectedClientOutcome::Dropped)
     }
 
     /// Convert scope Vec to slice references for RMCP API
@@ -539,6 +563,19 @@ impl OutboundOAuthManager {
     /// Note: Port is dynamically assigned when the callback server starts.
     pub fn get_redirect_uri_with_port(port: u16) -> String {
         branding::oauth_callback_uri_with_port(port)
+    }
+
+    /// Build the OAuth callback URI for a specific loopback host (`"localhost"`
+    /// or `"127.0.0.1"`) and port.
+    pub fn get_redirect_uri_for_host(host: &str, port: u16) -> String {
+        branding::oauth_callback_uri_for_host(host, port)
+    }
+
+    /// Ensure the shared loopback callback server is running and return the
+    /// port it is actively bound to. Callers (Desktop UI / CLI) use this to
+    /// display the exact live OAuth Redirect URL before starting a flow.
+    pub async fn ensure_callback_port(&self) -> Result<u16> {
+        self.ensure_callback_server().await
     }
 
     /// Try to bind to preferred port, fall back to dynamic port
@@ -775,7 +812,29 @@ impl OutboundOAuthManager {
             )
             .with_state(pending_map);
 
-        // Spawn persistent server task
+        // Also bind IPv6 loopback `[::1]:{port}` on a best-effort basis so
+        // `http://localhost:{port}/oauth2redirect` works immediately on hosts
+        // where `localhost` resolves to `::1` before `127.0.0.1`. Never binds
+        // outside loopback.
+        if let Ok(v6_listener) = TcpListener::bind(format!("[::1]:{}", port)).await {
+            let v6_app = app.clone();
+            let mut v6_shutdown_rx = shutdown_tx.subscribe();
+            tokio::spawn(async move {
+                let server = axum::serve(v6_listener, v6_app).with_graceful_shutdown(async move {
+                    let _ = v6_shutdown_rx.changed().await;
+                    debug!("[OAuth] IPv6 loopback callback server shutting down");
+                });
+                if let Err(e) = server.await {
+                    debug!("[OAuth] IPv6 loopback callback server error: {}", e);
+                }
+            });
+            debug!(
+                "[OAuth] Shared callback server also listening on [::1]:{}",
+                port
+            );
+        }
+
+        // Spawn persistent IPv4 loopback server task
         tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.changed().await;
@@ -1094,17 +1153,10 @@ impl OutboundOAuthManager {
             }
         };
 
-        // Use loopback redirect URI with the shared port
-        let redirect_uri = Self::get_redirect_uri_with_port(callback_port);
-
-        info!(
-            "[OAuth] Using shared callback server on port {}, redirect_uri={}",
-            callback_port, redirect_uri
-        );
-
-        // Check for existing client_id (from previous DCR). A registration that can't
-        // be read (e.g. its client secret no longer decrypts) counts as none, so a
-        // fresh registration replaces it.
+        // Check for existing client registration (user-configured pre-registered
+        // client or previous DCR). A registration that can't be read (e.g. its
+        // client secret no longer decrypts) counts as none, so a fresh
+        // registration replaces it.
         let existing_registration = backend_oauth_repo
             .get(&space_id, server_id)
             .await
@@ -1116,6 +1168,34 @@ impl OutboundOAuthManager {
                 );
                 None
             });
+
+        let is_user_configured = existing_registration
+            .as_ref()
+            .is_some_and(|reg| reg.user_configured);
+
+        // Use loopback redirect URI with the shared port. Pre-registered clients
+        // honor their configured loopback host (`localhost` by default, required
+        // by providers like HubSpot that reject raw IP addresses); CIMD/DCR keep
+        // `127.0.0.1` per RFC 8252 Section 7.3 and the published CIMD document.
+        let redirect_uri = match existing_registration.as_ref() {
+            Some(reg) if reg.user_configured => {
+                let uri = Self::get_redirect_uri_for_host(reg.callback_host(), callback_port);
+                if reg.redirect_uri.as_deref() != Some(uri.as_str()) {
+                    warn!(
+                        "[OAuth] Callback port changed for pre-registered client {}/{}: \
+                         saved={:?}, active={}; keeping user-configured credentials",
+                        space_id, server_id, reg.redirect_uri, uri
+                    );
+                }
+                uri
+            }
+            _ => Self::get_redirect_uri_with_port(callback_port),
+        };
+
+        info!(
+            "[OAuth] Using shared callback server on port {}, redirect_uri={}",
+            callback_port, redirect_uri
+        );
 
         // Create OAuthState using the SDK (this performs metadata discovery/handshake)
         self.log(
@@ -1169,13 +1249,16 @@ impl OutboundOAuthManager {
         let client_name = self.get_client_name_for_space(space_id).await;
 
         // Check if we can reuse existing DCR: redirect_uri must match, and a client
-        // secret must not expire before the code exchange, at most `timeout` away
+        // secret must not expire before the code exchange, at most `timeout` away.
+        // User-configured (pre-registered) clients ALWAYS bypass CIMD/DCR and are
+        // never silently replaced on port changes or expiry.
         let exchange_deadline =
             chrono::Utc::now() + chrono::Duration::from_std(self.timeout).unwrap_or_default();
         let secret_expired = existing_registration
             .as_ref()
             .is_some_and(|reg| reg.client_secret_expired_by(exchange_deadline));
-        let can_reuse_dcr = !secret_expired
+        let can_reuse_dcr = !is_user_configured
+            && !secret_expired
             && existing_registration
                 .as_ref()
                 .is_some_and(|reg| reg.matches_redirect_uri(&redirect_uri));
@@ -1186,27 +1269,45 @@ impl OutboundOAuthManager {
         // The client_id this sign-in uses, so a failed exchange drops only that client
         let flow_client_id: String;
 
-        if can_reuse_dcr {
-            // REUSE EXISTING CLIENT_ID - redirect_uri matches!
+        if is_user_configured || can_reuse_dcr {
+            // REUSE PRE-REGISTERED OR EXISTING DCR CLIENT (skipping CIMD/DCR)
             let reg = existing_registration.as_ref().unwrap();
             flow_client_id = reg.client_id.clone();
-            info!(
-                "[OAuth] Reusing existing client_id={} for {}/{} (redirect_uri matches)",
-                reg.client_id, space_id, server_id
-            );
-
-            self.log(
-                &space_id_str,
-                server_id,
-                LogLevel::Info,
-                format!("Reusing existing DCR client_id: {}", reg.client_id),
-                Some(serde_json::json!({
-                    "client_id": reg.client_id,
-                    "redirect_uri": redirect_uri,
-                    "action": "reuse_dcr"
-                })),
-            )
-            .await;
+            if is_user_configured {
+                info!(
+                    "[OAuth] Using pre-registered client_id={} for {}/{} (skipping CIMD/DCR)",
+                    reg.client_id, space_id, server_id
+                );
+                self.log(
+                    &space_id_str,
+                    server_id,
+                    LogLevel::Info,
+                    format!("Using pre-registered OAuth client_id: {}", reg.client_id),
+                    Some(serde_json::json!({
+                        "client_id": reg.client_id,
+                        "redirect_uri": redirect_uri,
+                        "action": "pre_registered"
+                    })),
+                )
+                .await;
+            } else {
+                info!(
+                    "[OAuth] Reusing existing client_id={} for {}/{} (redirect_uri matches)",
+                    reg.client_id, space_id, server_id
+                );
+                self.log(
+                    &space_id_str,
+                    server_id,
+                    LogLevel::Info,
+                    format!("Reusing existing DCR client_id: {}", reg.client_id),
+                    Some(serde_json::json!({
+                        "client_id": reg.client_id,
+                        "redirect_uri": redirect_uri,
+                        "action": "reuse_dcr"
+                    })),
+                )
+                .await;
+            }
 
             if let OAuthState::Unauthorized(ref mut manager) = oauth_state {
                 // Discover metadata and configure the existing client
@@ -1219,7 +1320,7 @@ impl OutboundOAuthManager {
                 )
                 .await;
 
-                // First discover OAuth metadata to get supported scopes
+                // First discover OAuth metadata to get endpoints, auth methods, and supported scopes
                 let discovered_metadata = match self
                     .ensure_metadata_with_origin_fallback(
                         manager,
@@ -1243,11 +1344,45 @@ impl OutboundOAuthManager {
                     }
                 };
 
+                if !Self::supports_authorization_code(&discovered_metadata) {
+                    let msg = "the authorization server doesn't support the authorization \
+                               code flow (response_types_supported lacks \"code\")";
+                    self.log(
+                        &space_id_str,
+                        server_id,
+                        LogLevel::Error,
+                        msg.to_string(),
+                        None,
+                    )
+                    .await;
+                    return Err(anyhow::anyhow!("OAuth flow failed: {}", msg));
+                }
+
+                // Cache discovered metadata on user-configured registrations before the
+                // code exchange so reconnects and token refreshes after restart pin it
+                // without re-discovering. Preserve user_configured and client_secret.
+                if is_user_configured {
+                    let mut updated = reg.clone();
+                    updated.server_url = server_url.to_string();
+                    updated.redirect_uri = Some(redirect_uri.clone());
+                    updated.metadata = Some(discovered_metadata.clone());
+                    updated.updated_at = chrono::Utc::now();
+                    if let Err(e) = self
+                        .save_registration(backend_oauth_repo.as_ref(), &updated)
+                        .await
+                    {
+                        warn!(
+                            "[OAuth] Failed to cache metadata on pre-registered client {}/{}: {}",
+                            space_id, server_id, e
+                        );
+                    }
+                }
+
                 // Get scopes from discovered metadata
                 let scopes = Self::get_scopes_from_metadata(&discovered_metadata);
 
-                // Configure the existing registration, with its client secret if the
-                // server issued one, and start the session without registering again
+                // Configure the existing registration, with its client secret if set,
+                // and start the session without registering again
                 let taken_manager = std::mem::replace(
                     manager,
                     AuthorizationManager::new(server_url)
@@ -1812,12 +1947,32 @@ impl OutboundOAuthManager {
                             )
                             .await;
                             match dropped {
-                                Ok(false) => info!(
+                                Ok(RejectedClientOutcome::KeptDifferentClient) => info!(
                                     "[OAuth] Client rejected for {}/{}, but the stored \
                                      registration is another client now; keeping it",
                                     space_id, server_id_clone
                                 ),
-                                Ok(true) => {
+                                Ok(RejectedClientOutcome::KeptUserConfigured) => {
+                                    warn!(
+                                        "[OAuth] Server rejected pre-registered OAuth client for {}/{} \
+                                         with invalid_client; keeping user-configured credentials",
+                                        space_id, server_id_clone
+                                    );
+                                    if let Some(log_manager) = &log_manager_clone {
+                                        let log = ServerLog::new(
+                                            LogLevel::Warn,
+                                            LogSource::OAuth,
+                                            "The server rejected the configured OAuth client credentials \
+                                             (invalid_client). Check the Client ID, Client Secret, and \
+                                             token auth method in OAuth Client settings."
+                                                .to_string(),
+                                        );
+                                        let _ = log_manager
+                                            .append(&space_id_str_clone, &server_id_clone, log)
+                                            .await;
+                                    }
+                                }
+                                Ok(RejectedClientOutcome::Dropped) => {
                                     warn!(
                                         "[OAuth] Dropped client registration for {}/{} \
                                          after invalid_client",

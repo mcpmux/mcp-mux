@@ -216,6 +216,10 @@ fn test_new_schema_objects_exist_after_migration() {
         column_exists(&db, "installed_servers", "credential_profile_id"),
         "migration 027 must add installed_servers.credential_profile_id"
     );
+    assert!(
+        column_exists(&db, "outbound_oauth_clients", "user_configured"),
+        "migration 028 must add outbound_oauth_clients.user_configured"
+    );
 }
 
 #[test]
@@ -241,7 +245,8 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
                  ALTER TABLE feature_sets DROP COLUMN auto_include;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
-                 ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;",
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;",
             )
             .expect("roll schema back to pre-020");
         assert!(
@@ -250,7 +255,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         );
     }
 
-    // 2. Reopen — run_migrations() must re-apply 020..=027.
+    // 2. Reopen — run_migrations() must re-apply 020..=028.
     let db = Database::open(&path).expect("reopen older DB");
     assert!(
         table_exists(&db, "inbound_client_api_keys"),
@@ -263,6 +268,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         "client_secret_encrypted",
         "token_endpoint_auth_method",
         "client_secret_expires_at",
+        "user_configured",
     ] {
         assert!(column_exists(&db, "outbound_oauth_clients", column));
     }
@@ -293,6 +299,7 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
                  INSERT INTO spaces (id, name, created_at, updated_at)
                      VALUES ('space-1', 'Old', datetime('now'), datetime('now'));
                  INSERT INTO outbound_oauth_clients
@@ -306,25 +313,27 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
     }
 
     let db = Database::open(&path).expect("reopen older DB");
-    let (client_id, secret, auth_method, expires_at): (
+    let (client_id, secret, auth_method, expires_at, user_configured): (
         String,
         Option<String>,
         Option<String>,
         Option<String>,
+        i64,
     ) = db
         .connection()
         .query_row(
             "SELECT client_id, client_secret_encrypted, token_endpoint_auth_method,
-                    client_secret_expires_at
+                    client_secret_expires_at, user_configured
              FROM outbound_oauth_clients WHERE server_id = 'miro'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .expect("registration survives the upgrade");
     assert_eq!(client_id, "old-client");
     assert_eq!(secret, None);
     assert_eq!(auth_method, None);
     assert_eq!(expires_at, None);
+    assert_eq!(user_configured, 0);
 }
 
 fn starter_auto_include(db: &Database) -> bool {
@@ -364,6 +373,7 @@ fn reapply_023(path: &std::path::Path, seed: &str) -> Database {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
                  DELETE FROM app_settings WHERE key = 'gateway.auth_disabled';
                  {seed}"
             ))

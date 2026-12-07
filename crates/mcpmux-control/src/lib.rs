@@ -23,6 +23,7 @@ pub mod windows_pipe;
 
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use thiserror::Error;
+use zeroize::Zeroize;
 
 /// Protocol version. Bump on any breaking wire change.
 pub const PROTOCOL_VERSION: u32 = 1;
@@ -169,6 +170,10 @@ pub enum Method {
     ServersDisable,
     ServersRemove,
     ServersAuthenticate,
+    OAuthRedirectUri,
+    ServersOAuthClientGet,
+    ServersOAuthClientSet,
+    ServersOAuthClientClear,
     WorkspacesList,
     WorkspacesBind,
     WorkspacesUnbind,
@@ -224,6 +229,10 @@ impl Method {
             Self::ServersDisable => "servers.disable",
             Self::ServersRemove => "servers.remove",
             Self::ServersAuthenticate => "servers.authenticate",
+            Self::OAuthRedirectUri => "oauth.redirect-uri",
+            Self::ServersOAuthClientGet => "servers.oauth-client.get",
+            Self::ServersOAuthClientSet => "servers.oauth-client.set",
+            Self::ServersOAuthClientClear => "servers.oauth-client.clear",
             Self::WorkspacesList => "workspaces.list",
             Self::WorkspacesBind => "workspaces.bind",
             Self::WorkspacesUnbind => "workspaces.unbind",
@@ -280,6 +289,10 @@ impl Method {
             "servers.disable" => Self::ServersDisable,
             "servers.remove" => Self::ServersRemove,
             "servers.authenticate" => Self::ServersAuthenticate,
+            "oauth.redirect-uri" => Self::OAuthRedirectUri,
+            "servers.oauth-client.get" => Self::ServersOAuthClientGet,
+            "servers.oauth-client.set" => Self::ServersOAuthClientSet,
+            "servers.oauth-client.clear" => Self::ServersOAuthClientClear,
             "workspaces.list" => Self::WorkspacesList,
             "workspaces.bind" => Self::WorkspacesBind,
             "workspaces.unbind" => Self::WorkspacesUnbind,
@@ -618,6 +631,80 @@ pub struct ServersAuthenticateParams {
     pub space_id: Option<String>,
 }
 
+/// `oauth.redirect-uri` takes no parameters.
+pub type OAuthRedirectUriParams = Empty;
+
+/// `servers.oauth-client.get` returns safe metadata for an installed server's
+/// outbound OAuth client (never returns the raw secret).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersOAuthClientGetParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
+}
+
+/// `servers.oauth-client.clear` deletes any stored OAuth client registration
+/// (reverts the server to automatic CIMD/DCR discovery).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersOAuthClientClearParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
+}
+
+/// `servers.oauth-client.set` saves a pre-registered (user-supplied) OAuth
+/// client for an installed HTTP server.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct ServersOAuthClientSetParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
+    pub client_id: String,
+    /// Optional client secret for confidential clients. When omitted (`None`)
+    /// and `clear_client_secret` is false, an existing user-configured secret
+    /// is preserved on update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_secret: Option<String>,
+    /// Explicitly remove a previously saved client secret (switch to public client).
+    #[serde(default)]
+    pub clear_client_secret: bool,
+    /// Optional token endpoint auth method override (`auto`, `client_secret_post`,
+    /// `client_secret_basic`, `none`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+    /// Preferred loopback redirect host (`localhost` default or `127.0.0.1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirect_host: Option<String>,
+}
+
+impl std::fmt::Debug for ServersOAuthClientSetParams {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ServersOAuthClientSetParams")
+            .field("server_id", &self.server_id)
+            .field("space_id", &self.space_id)
+            .field("client_id", &self.client_id)
+            .field(
+                "client_secret",
+                &self.client_secret.as_ref().map(|_| "[redacted]"),
+            )
+            .field("clear_client_secret", &self.clear_client_secret)
+            .field(
+                "token_endpoint_auth_method",
+                &self.token_endpoint_auth_method,
+            )
+            .field("redirect_host", &self.redirect_host)
+            .finish()
+    }
+}
+
+impl Drop for ServersOAuthClientSetParams {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            secret.zeroize();
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct WorkspacesListParams {
     #[serde(default)]
@@ -761,6 +848,33 @@ pub struct AuthUrlResponse {
     pub server_id: String,
     pub space_id: String,
     pub authorization_url: String,
+}
+
+/// `oauth.redirect-uri` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthRedirectUriResponse {
+    pub callback_port: u16,
+    pub localhost_redirect_uri: String,
+    pub loopback_ip_redirect_uri: String,
+}
+
+/// `servers.oauth-client.get` / `set` / `clear` response.
+/// Structurally omits `client_secret`, exposing only `has_client_secret`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OAuthClientStatusResponse {
+    pub server_id: String,
+    pub space_id: String,
+    pub user_configured: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    pub has_client_secret: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub token_endpoint_auth_method: Option<String>,
+    pub redirect_host: String,
+    pub redirect_uri: String,
+    pub callback_port: u16,
+    pub localhost_redirect_uri: String,
+    pub loopback_ip_redirect_uri: String,
 }
 
 /// `port.get` / `port.set` / `port.clear` response.
@@ -942,12 +1056,33 @@ mod tests {
             Method::SpacesList,
             Method::ServersAdd,
             Method::ServersCreate,
+            Method::OAuthRedirectUri,
+            Method::ServersOAuthClientGet,
+            Method::ServersOAuthClientSet,
+            Method::ServersOAuthClientClear,
             Method::WorkspacesBind,
             Method::EventsSubscribe,
         ] {
             assert_eq!(Method::parse(method.as_str()), Some(method));
         }
         assert_eq!(Method::parse("nope.nope"), None);
+    }
+
+    #[test]
+    fn oauth_client_set_params_redacts_secret_in_debug() {
+        let params = ServersOAuthClientSetParams {
+            server_id: "hubspot".to_string(),
+            space_id: None,
+            client_id: "hs-client-123".to_string(),
+            client_secret: Some("super-secret-token".to_string()),
+            clear_client_secret: false,
+            token_endpoint_auth_method: Some("client_secret_post".to_string()),
+            redirect_host: Some("localhost".to_string()),
+        };
+        let debug = format!("{params:?}");
+        assert!(!debug.contains("super-secret-token"), "leaked: {debug}");
+        assert!(debug.contains("[redacted]"));
+        assert!(debug.contains("hs-client-123"));
     }
 
     #[test]

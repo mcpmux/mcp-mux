@@ -157,11 +157,19 @@ impl ConnectionService {
         // Determine the actual config to use (checking for DCR override)
         let mut final_config = config.clone();
 
-        // If HTTP, check if we have a DCR registration with a different URL
+        // If HTTP, check if we have a DCR registration with a different URL.
+        // For user-configured (pre-registered) clients, keep the server definition's
+        // configured URL authoritative.
         if let Some(config_url) = config.url() {
-            if let Ok(Some(registration)) = self.backend_oauth_repo.get(&space_id, server_id).await
+            if let Ok(Some(registration)) = self
+                .backend_oauth_repo
+                .get_summary(&space_id, server_id)
+                .await
             {
-                if registration.server_url != config_url {
+                if !registration.user_configured
+                    && !registration.server_url.is_empty()
+                    && registration.server_url != config_url
+                {
                     info!(
                         "[ConnectionService] Overriding config URL with DCR URL: {}",
                         mcpmux_core::log_redact::url_for_log(&registration.server_url)
@@ -468,10 +476,16 @@ impl ConnectionService {
             space_id, server_id
         );
 
-        // Get server URL from OAuth registration
-        let server_url = match self.backend_oauth_repo.get(&space_id, server_id).await {
-            Ok(Some(registration)) => registration.server_url,
-            Ok(None) => {
+        // Get server URL from OAuth registration (without decrypting client_secret)
+        let server_url = match self
+            .backend_oauth_repo
+            .get_summary(&space_id, server_id)
+            .await
+        {
+            Ok(Some(registration)) if !registration.server_url.is_empty() => {
+                registration.server_url
+            }
+            Ok(Some(_)) | Ok(None) => {
                 return ConnectionResult::Failed {
                     error: "No OAuth registration found - cannot determine server URL".to_string(),
                 };

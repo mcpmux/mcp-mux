@@ -1349,6 +1349,219 @@ async fn config_import_stores_literal_values_as_inputs() {
 }
 
 #[tokio::test]
+async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    // 1. Query McpMux's active OAuth Redirect URL
+    let redirect = call(&socket, &request("r1", "oauth.redirect-uri")).await;
+    assert!(
+        redirect.ok,
+        "oauth.redirect-uri failed: {:?}",
+        redirect.error
+    );
+    let redirect_data = redirect.data.unwrap();
+    let port = redirect_data["callback_port"].as_u64().unwrap();
+    assert!(port > 0);
+    assert_eq!(
+        redirect_data["localhost_redirect_uri"].as_str().unwrap(),
+        format!("http://localhost:{port}/oauth2redirect")
+    );
+    assert_eq!(
+        redirect_data["loopback_ip_redirect_uri"].as_str().unwrap(),
+        format!("http://127.0.0.1:{port}/oauth2redirect")
+    );
+
+    // 2. Import an HTTP server and a stdio server into the default Space
+    let import_file = data_dir.path().join("servers-import.json");
+    std::fs::write(
+        &import_file,
+        serde_json::json!({
+            "mcpServers": {
+                "hubspot": {
+                    "url": "https://mcp.hubspot.com/"
+                },
+                "local-echo": {
+                    "command": "echo",
+                    "args": ["hi"]
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let imported = call(
+        &socket,
+        &request_with(
+            "i1",
+            "config.import",
+            serde_json::json!({ "file": import_file.to_str().unwrap(), "dry_run": false }),
+        ),
+    )
+    .await;
+    assert!(imported.ok, "import failed: {:?}", imported.error);
+
+    // 3. Setting a pre-registered OAuth client on a stdio server is rejected
+    let bad_stdio = call(
+        &socket,
+        &request_with(
+            "s0",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "local-echo",
+                "client_id": "nope",
+            }),
+        ),
+    )
+    .await;
+    assert!(!bad_stdio.ok);
+    assert_eq!(bad_stdio.error.unwrap().code, codes::INVALID_PARAMS);
+
+    // 4. Save pre-registered credentials for HTTP server
+    const SECRET: &str = "hs-ultra-secret-value-987654";
+    let set_resp = call(
+        &socket,
+        &request_with(
+            "s1",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-client-abc",
+                "client_secret": SECRET,
+                "token_endpoint_auth_method": "client_secret_post",
+                "redirect_host": "localhost",
+            }),
+        ),
+    )
+    .await;
+    assert!(set_resp.ok, "set failed: {:?}", set_resp.error);
+    let set_json = serde_json::to_string(&set_resp).unwrap();
+    assert!(!set_json.contains(SECRET), "secret echoed in set response");
+    let set_data = set_resp.data.unwrap();
+    assert_eq!(set_data["user_configured"], true);
+    assert_eq!(set_data["client_id"], "hs-client-abc");
+    assert_eq!(set_data["has_client_secret"], true);
+    assert_eq!(set_data["redirect_host"], "localhost");
+
+    // 5. Get, inspect, and space export MUST NEVER contain the raw secret
+    let get_resp = call(
+        &socket,
+        &request_with(
+            "g1",
+            "servers.oauth-client.get",
+            serde_json::json!({ "server_id": "hubspot" }),
+        ),
+    )
+    .await;
+    assert!(get_resp.ok, "get failed: {:?}", get_resp.error);
+    assert!(!serde_json::to_string(&get_resp).unwrap().contains(SECRET));
+    assert_eq!(get_resp.data.unwrap()["has_client_secret"], true);
+
+    let inspect = call(
+        &socket,
+        &request_with(
+            "ins1",
+            "servers.inspect",
+            serde_json::json!({ "server_id": "hubspot" }),
+        ),
+    )
+    .await;
+    assert!(inspect.ok);
+    let inspect_str = serde_json::to_string(&inspect).unwrap();
+    assert!(!inspect_str.contains(SECRET));
+    let inspect_data = inspect.data.unwrap();
+    let inspected = &inspect_data.as_array().unwrap()[0];
+    assert_eq!(inspected["oauth_client_configured"], true);
+    assert_eq!(inspected["oauth_client_id"], "hs-client-abc");
+    assert_eq!(inspected["oauth_client_has_secret"], true);
+
+    let export_space = call(&socket, &request("exp1", "config.export-space")).await;
+    assert!(export_space.ok);
+    let exported_content = export_space.data.unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!exported_content.contains(SECRET));
+    assert!(!exported_content.contains("hs-client-abc"));
+
+    // 6. Updating client_id without passing client_secret preserves existing encrypted secret
+    let update_resp = call(
+        &socket,
+        &request_with(
+            "s2",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-client-rotated",
+            }),
+        ),
+    )
+    .await;
+    assert!(update_resp.ok, "update failed: {:?}", update_resp.error);
+    let update_data = update_resp.data.unwrap();
+    assert_eq!(update_data["client_id"], "hs-client-rotated");
+    assert_eq!(update_data["has_client_secret"], true);
+
+    // 7. Clearing only the secret switches to public client
+    let clear_sec = call(
+        &socket,
+        &request_with(
+            "s3",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-client-rotated",
+                "clear_client_secret": true,
+            }),
+        ),
+    )
+    .await;
+    assert!(clear_sec.ok, "clear secret failed: {:?}", clear_sec.error);
+    assert_eq!(clear_sec.data.unwrap()["has_client_secret"], false);
+
+    // 8. Clearing custom client reverts to automatic CIMD/DCR discovery
+    let cleared = call(
+        &socket,
+        &request_with(
+            "c1",
+            "servers.oauth-client.clear",
+            serde_json::json!({ "server_id": "hubspot" }),
+        ),
+    )
+    .await;
+    assert!(cleared.ok, "clear failed: {:?}", cleared.error);
+    let cleared_data = cleared.data.unwrap();
+    assert_eq!(cleared_data["user_configured"], false);
+    assert!(cleared_data["client_id"].is_null());
+    assert_eq!(cleared_data["has_client_secret"], false);
+
+    // 9. Plaintext secret must never appear anywhere on disk in data_dir (SQLite, logs, Space files)
+    let mut pending = vec![data_dir.path().to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap_or_default();
+            assert!(
+                !bytes.windows(SECRET.len()).any(|w| w == SECRET.as_bytes()),
+                "plaintext OAuth client_secret found on disk in {}",
+                path.display()
+            );
+        }
+    }
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+#[tokio::test]
 async fn servers_create_adds_custom_servers_and_keeps_secrets_encrypted() {
     let data_dir = tempfile::tempdir().unwrap();
     let runtime_dir = tempfile::tempdir().unwrap();

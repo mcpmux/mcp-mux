@@ -108,6 +108,10 @@ impl HttpTransport {
     /// Check if an error indicates OAuth is required
     fn requires_oauth(error_str: &str) -> bool {
         let error_lower = error_str.to_lowercase();
+        // Only signals the server actually used to ask for OAuth. "channel
+        // closed" / "transport channel closed" are generic transport failures
+        // (e.g. rmcp losing the session), not auth challenges: treating them
+        // as OAuth starts a DCR flow against servers that never asked for it.
         let oauth_indicators = [
             "401",
             "unauthorized",
@@ -115,8 +119,6 @@ impl HttpTransport {
             "auth required",
             "invalid_token",
             "oauth",
-            "channel closed",
-            "transport channel closed",
             "www-authenticate",
             "access token",
             "missing or invalid",
@@ -305,6 +307,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,
@@ -432,6 +439,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,
@@ -527,6 +539,16 @@ impl HttpTransport {
         )
         .await;
 
+        debug!(
+            server_id = %self.server_id,
+            has_auth = header_map.contains_key(reqwest::header::AUTHORIZATION),
+            auth_value_len = header_map
+                .get(reqwest::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.len()),
+            "connect_without_auth header check"
+        );
+
         let client = match self.build_http_client(header_map) {
             Ok(c) => c,
             Err(err) => return TransportConnectResult::Failed(err),
@@ -559,6 +581,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,

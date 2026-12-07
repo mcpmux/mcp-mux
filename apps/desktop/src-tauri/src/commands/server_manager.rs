@@ -355,6 +355,29 @@ pub async fn start_auth_v2(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
+    // In attach mode the daemon starts the OAuth flow; the desktop opens the
+    // authorization URL it returns.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        let resp: mcpmux_control::AuthUrlResponse = client
+            .call_typed(
+                mcpmux_control::Method::ServersAuthenticate,
+                mcpmux_control::ServersAuthenticateParams {
+                    server_id: server_id.clone(),
+                    space_id: Some(space_id.clone()),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if mcpmux_gateway::pool::oauth_utils::checked_oauth_url(&resp.authorization_url).is_none() {
+            return Err("refusing to open a non-https authorization URL".to_string());
+        }
+        open::that(&resp.authorization_url).map_err(|e| format!("Failed to open browser: {e}"))?;
+        return Ok(());
+    }
+
     let manager_state = state.read().await;
     let manager = manager_state
         .manager
@@ -455,6 +478,23 @@ pub async fn cancel_auth_v2(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersCancelAuth,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let manager_state = server_manager_state.read().await;
     let manager = manager_state
         .manager
@@ -551,6 +591,23 @@ pub async fn logout_server(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersLogout,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     let manager_state = server_manager_state.read().await;
     let manager = manager_state

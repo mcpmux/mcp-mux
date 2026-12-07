@@ -328,6 +328,8 @@ pub async fn dispatch(
         Method::ServersGetFeature => servers_get_feature(state, params(request)?).await,
         Method::ServersStatus => servers_status(state, params(request)?).await,
         Method::ServersDisconnect => servers_disconnect(state, params(request)?).await,
+        Method::ServersCancelAuth => servers_cancel_auth(state, params(request)?).await,
+        Method::ServersLogout => servers_logout(state, params(request)?).await,
         Method::OutboundOauthList => outbound_oauth_list(state, params(request)?).await,
         Method::OutboundOauthGet => outbound_oauth_get(state, params(request)?).await,
         Method::OutboundOauthSave => outbound_oauth_save(state, params(request)?).await,
@@ -3600,6 +3602,82 @@ async fn servers_disconnect(
     let key = ServerKey::new(space, p.server_id.clone());
     state.server_manager.set_disconnected(&key).await;
     Ok(json!({"disconnected": true, "server_id": p.server_id}))
+}
+
+/// Cancel a pending OAuth flow and reset the server to `auth_required`.
+async fn servers_cancel_auth(
+    state: &ControlState,
+    p: ServersDisconnectParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    state
+        .pool_service
+        .oauth_manager()
+        .cancel_flow_for_space(space, &p.server_id);
+    if let Some(installed) = state
+        .runtime
+        .repositories
+        .installed_server
+        .get_by_server_id(&space.to_string(), &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        let _ = state
+            .runtime
+            .repositories
+            .installed_server
+            .set_oauth_connected(&installed.id, false)
+            .await;
+    }
+    let key = ServerKey::new(space, p.server_id.clone());
+    state
+        .server_manager
+        .set_auth_required(&key, Some("Authentication cancelled".to_string()))
+        .await;
+    Ok(json!({"cancelled": true, "server_id": p.server_id}))
+}
+
+/// Log out a server: drop its connection, tokens and `oauth_connected` flag,
+/// keeping it enabled so it can reconnect after a fresh login.
+async fn servers_logout(
+    state: &ControlState,
+    p: ServersDisconnectParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    state.pool_service.remove_instance(space, &p.server_id);
+    state
+        .pool_service
+        .oauth_manager()
+        .cancel_flow_for_space(space, &p.server_id);
+    state
+        .runtime
+        .repositories
+        .credential
+        .delete_all(&space, &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    if let Some(installed) = state
+        .runtime
+        .repositories
+        .installed_server
+        .get_by_server_id(&space.to_string(), &p.server_id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?
+    {
+        let _ = state
+            .runtime
+            .repositories
+            .installed_server
+            .set_oauth_connected(&installed.id, false)
+            .await;
+    }
+    let key = ServerKey::new(space, p.server_id.clone());
+    state
+        .server_manager
+        .set_auth_required(&key, Some("Logged out - please reconnect".to_string()))
+        .await;
+    mark_unavailable(state, space, &p.server_id).await;
+    Ok(json!({"logged_out": true, "server_id": p.server_id}))
 }
 
 // =============================================================================

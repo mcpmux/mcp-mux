@@ -1,4 +1,4 @@
--- Migration 027: mark user-supplied (pre-registered) outbound OAuth clients
+-- Migration 028: mark user-supplied (pre-registered) outbound OAuth clients
 --
 -- Remote MCP servers that do not support Dynamic Client Registration (DCR) or
 -- Client ID Metadata Documents (CIMD) (e.g. HubSpot) require users to supply a

@@ -814,3 +814,434 @@ async fn live_hubspot_remote_mcp_discovery_and_preregistered_authorize_url() {
         Some("example-hubspot-client-secret")
     );
 }
+
+/// S1: Changing a server's URL to a different origin after saving pre-registered
+/// credentials must fail BEFORE contacting the new origin so `client_secret`
+/// can never be exfiltrated to an attacker/redirected endpoint.
+#[tokio::test]
+async fn preregistered_client_refuses_origin_change_without_sending_secret() {
+    let mock_server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let space_id = Uuid::new_v4();
+
+    oauth_repo
+        .save(
+            &OutboundOAuthRegistration::new(
+                space_id,
+                SERVER_ID,
+                "https://mcp.hubspot.com/",
+                USER_CLIENT_ID,
+                "http://localhost:45819/oauth2redirect",
+            )
+            .with_client_secret(Some(USER_CLIENT_SECRET.to_string()))
+            .with_user_configured(true),
+        )
+        .await
+        .unwrap();
+
+    let manager = OutboundOAuthManager::new();
+    let err = manager
+        .start_oauth_flow(
+            cred_repo,
+            oauth_repo,
+            space_id,
+            SERVER_ID,
+            &mock_server.uri(),
+        )
+        .await
+        .expect_err("origin change must be rejected before discovery or token exchange");
+    assert!(
+        err.to_string().contains("origin changed"),
+        "unexpected error: {err}"
+    );
+}
+
+/// C3: When a pre-registered (`user_configured = true`) row's encrypted secret
+/// fails decryption (e.g. after a master key reset), `start_oauth_flow` must
+/// return an explicit actionable error and MUST NOT silently fall back to DCR
+/// or overwrite the row.
+#[tokio::test]
+async fn unreadable_user_configured_secret_fails_explicitly_without_dcr_fallback() {
+    let mock_server = MockServer::start().await;
+    let base = mock_server.uri();
+    mount_hubspot_like_metadata(
+        &mock_server,
+        serde_json::json!({
+            "registration_endpoint": format!("{}/register", base),
+        }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(201))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let space = fixtures::test_space("Key Reset Space");
+    SqliteSpaceRepository::new(Arc::clone(&db))
+        .create(&space)
+        .await
+        .unwrap();
+
+    let key1 = Arc::new(FieldEncryptor::new(&generate_master_key().unwrap()).unwrap());
+    let repo1 = SqliteOutboundOAuthRepository::new(Arc::clone(&db), key1);
+    OutboundOAuthRepository::save(
+        &repo1,
+        &OutboundOAuthRegistration::new(
+            space.id,
+            SERVER_ID,
+            &base,
+            USER_CLIENT_ID,
+            "http://localhost:45819/oauth2redirect",
+        )
+        .with_client_secret(Some(USER_CLIENT_SECRET.to_string()))
+        .with_user_configured(true),
+    )
+    .await
+    .unwrap();
+
+    // Rotate master key so `get()` fails decryption while `get_summary()` still works
+    let key2 = Arc::new(FieldEncryptor::new(&generate_master_key().unwrap()).unwrap());
+    let cred_repo2: Arc<dyn CredentialRepository> = Arc::new(SqliteCredentialRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&key2),
+    ));
+    let oauth_repo2: Arc<dyn OutboundOAuthRepository> =
+        Arc::new(SqliteOutboundOAuthRepository::new(Arc::clone(&db), key2));
+
+    let manager = OutboundOAuthManager::new();
+    let err = manager
+        .start_oauth_flow(cred_repo2, oauth_repo2.clone(), space.id, SERVER_ID, &base)
+        .await
+        .expect_err("undecryptable user_configured row must fail explicitly");
+    assert!(
+        err.to_string().contains("could not be decrypted"),
+        "expected decryption error, got: {err}"
+    );
+
+    // The user_configured row must still be intact (never overwritten by DCR)
+    let summary = oauth_repo2
+        .get_summary(&space.id, SERVER_ID)
+        .await
+        .unwrap()
+        .expect("summary still exists");
+    assert!(summary.user_configured);
+    assert_eq!(summary.client_id, USER_CLIENT_ID);
+}
+
+/// B6: When `registration.metadata` is `None`, token refresh discovers & pins
+/// metadata via `pin_checked_metadata` and must still apply the explicit
+/// `token_endpoint_auth_method` override (`client_secret_post`) even when the
+/// authorization server advertises both `client_secret_basic` and `client_secret_post`.
+#[tokio::test]
+async fn preregistered_refresh_with_none_metadata_honors_client_secret_post() {
+    let mock_server = MockServer::start().await;
+    let base = mock_server.uri();
+    mount_hubspot_like_metadata(
+        &mock_server,
+        serde_json::json!({
+            "token_endpoint_auth_methods_supported": ["client_secret_basic", "client_secret_post"],
+        }),
+    )
+    .await;
+
+    Mock::given(method("POST"))
+        .and(path("/oauth/v3/token"))
+        .and(body_string_contains("grant_type=refresh_token"))
+        .and(ClientSecretPostAuth {
+            client_id: USER_CLIENT_ID,
+            client_secret: USER_CLIENT_SECRET,
+        })
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "refreshed-post-token",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+        })))
+        .expect(1)
+        .mount(&mock_server)
+        .await;
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let space_id = Uuid::new_v4();
+
+    // Save registration with metadata = None and explicit client_secret_post
+    oauth_repo
+        .save(
+            &OutboundOAuthRegistration::new(
+                space_id,
+                SERVER_ID,
+                &base,
+                USER_CLIENT_ID,
+                "http://localhost:45819/oauth2redirect",
+            )
+            .with_client_secret(Some(USER_CLIENT_SECRET.to_string()))
+            .with_token_endpoint_auth_method(Some("client_secret_post".to_string()))
+            .with_user_configured(true),
+        )
+        .await
+        .unwrap();
+
+    // Store expired access token + valid refresh token
+    cred_repo
+        .save(&mcpmux_core::Credential::access_token(
+            space_id,
+            SERVER_ID,
+            "expired-access",
+            Some(chrono::Utc::now() - chrono::Duration::seconds(60)),
+        ))
+        .await
+        .unwrap();
+    cred_repo
+        .save(&mcpmux_core::Credential::refresh_token(
+            space_id,
+            SERVER_ID,
+            "valid-refresh",
+            None,
+        ))
+        .await
+        .unwrap();
+
+    let manager = OutboundOAuthManager::new();
+    let token = manager
+        .get_access_token(cred_repo, oauth_repo, space_id, SERVER_ID, &base)
+        .await
+        .expect("refresh should honor client_secret_post even with metadata=None");
+    assert_eq!(token, "refreshed-post-token");
+}
+
+/// B1: An in-flight OAuth exchange or refresh finishing for an old `client_id`
+/// must NEVER overwrite a newly saved `user_configured` registration or write
+/// stale tokens for the wrong `client_id`.
+#[tokio::test]
+async fn stale_credential_store_save_cannot_clobber_user_configured_row() {
+    use mcpmux_gateway::DatabaseCredentialStore;
+    use rmcp::transport::auth::{CredentialStore, OAuthTokenResponse, StoredCredentials};
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let space_id = Uuid::new_v4();
+
+    oauth_repo
+        .save(
+            &OutboundOAuthRegistration::new(
+                space_id,
+                SERVER_ID,
+                "https://mcp.hubspot.com/",
+                "new-user-client",
+                "http://localhost:45819/oauth2redirect",
+            )
+            .with_client_secret(Some("new-user-secret".to_string()))
+            .with_user_configured(true),
+        )
+        .await
+        .unwrap();
+
+    let store = DatabaseCredentialStore::new(
+        space_id,
+        SERVER_ID,
+        "https://mcp.hubspot.com/",
+        Arc::clone(&cred_repo),
+        Arc::clone(&oauth_repo),
+    );
+    let stale_tokens: OAuthTokenResponse = serde_json::from_value(serde_json::json!({
+        "access_token": "stale-old-access",
+        "token_type": "Bearer",
+        "expires_in": 3600,
+    }))
+    .unwrap();
+    let stale = StoredCredentials::new(
+        "old-dcr-client".to_string(),
+        Some(stale_tokens),
+        Vec::new(),
+        None,
+    );
+
+    let err = store
+        .save(stale)
+        .await
+        .expect_err("stale save for mismatched client_id must be rejected");
+    assert!(
+        err.to_string().contains("changed"),
+        "unexpected error: {err}"
+    );
+
+    // User-configured registration and secret must be untouched, and stale token NOT written
+    let current = oauth_repo
+        .get(&space_id, SERVER_ID)
+        .await
+        .unwrap()
+        .expect("registration still exists");
+    assert!(current.user_configured);
+    assert_eq!(current.client_id, "new-user-client");
+    assert_eq!(current.client_secret.as_deref(), Some("new-user-secret"));
+    assert!(cred_repo
+        .get(&space_id, SERVER_ID, &CredentialType::AccessToken)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// B4: Protected DCR endpoints returning HTTP 401/403 (or 405/501) must be
+/// classified as DCR-not-supported (`[dcr_not_supported]`) so Desktop UI and
+/// CLI automatically guide the user to pre-registered OAuth client setup.
+#[tokio::test]
+async fn protected_dcr_endpoint_is_classified_as_dcr_not_supported() {
+    for status in [401u16, 403u16, 405u16, 501u16] {
+        let mock_server = MockServer::start().await;
+        let base = mock_server.uri();
+        mount_hubspot_like_metadata(
+            &mock_server,
+            serde_json::json!({
+                "registration_endpoint": format!("{}/register", base),
+            }),
+        )
+        .await;
+        Mock::given(method("POST"))
+            .and(path("/register"))
+            .respond_with(ResponseTemplate::new(status).set_body_string("registration restricted"))
+            .mount(&mock_server)
+            .await;
+
+        let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+        let oauth_repo: Arc<dyn OutboundOAuthRepository> =
+            Arc::new(MockOutboundOAuthRepository::new());
+        let manager = OutboundOAuthManager::new();
+
+        let err = manager
+            .start_oauth_flow(cred_repo, oauth_repo, Uuid::new_v4(), SERVER_ID, &base)
+            .await
+            .expect_err("protected DCR endpoint should fail");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[dcr_not_supported]")
+                && msg.contains("Dynamic client registration not supported"),
+            "HTTP {status} should include dcr_not_supported classification, got: {msg}"
+        );
+    }
+}
+
+/// C2 & S3: `shutdown_callback_server()` releases both IPv4 and IPv6 loopback
+/// listeners immediately so a subsequent manager (e.g. after gateway restart)
+/// rebinds the exact same preferred port; and when the preferred port is
+/// transiently busy, the dynamic fallback port is NOT persisted over SQLite.
+#[tokio::test]
+async fn callback_server_shutdown_releases_port_and_dynamic_fallback_is_not_persisted() {
+    use mcpmux_core::AppSettingsRepository;
+    use mcpmux_storage::SqliteAppSettingsRepository;
+
+    // Pick a free high port to act as our persisted preferred port
+    let probe = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let preferred_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let settings_repo: Arc<dyn AppSettingsRepository> =
+        Arc::new(SqliteAppSettingsRepository::new(Arc::clone(&db)));
+    settings_repo
+        .set("oauth.callback_port", &preferred_port.to_string())
+        .await
+        .unwrap();
+
+    // 1. First manager binds preferred_port cleanly (and reports it via current_callback_port)
+    let manager1 = OutboundOAuthManager::new().with_settings_repo(Arc::clone(&settings_repo));
+    assert_eq!(manager1.current_callback_port().await, None);
+    let port1 = manager1.ensure_callback_port().await.unwrap();
+    assert_eq!(port1, preferred_port);
+    assert_eq!(manager1.current_callback_port().await, Some(preferred_port));
+
+    // Verify IPv6 loopback [::1] responds when IPv6 loopback is available on host
+    if tokio::net::TcpListener::bind("[::1]:0").await.is_ok() {
+        let v6_resp = reqwest::get(format!(
+            "http://[::1]:{}/oauth2redirect?code=test&state=nonexistent",
+            port1
+        ))
+        .await
+        .expect("IPv6 loopback callback listener should respond");
+        assert!(v6_resp.status().is_success());
+    }
+
+    // 2. While manager1 holds preferred_port (and default port 45819 is also
+    //    occupied so dynamic allocation is guaranteed), manager2 falls back to
+    //    a transient dynamic port AND MUST NOT overwrite oauth.callback_port.
+    let _hold_default_v4 =
+        tokio::net::TcpListener::bind(("127.0.0.1", branding::DEFAULT_OAUTH_CALLBACK_PORT))
+            .await
+            .ok();
+    let manager2 = OutboundOAuthManager::new().with_settings_repo(Arc::clone(&settings_repo));
+    let dynamic_port = manager2.ensure_callback_port().await.unwrap();
+    assert_ne!(dynamic_port, preferred_port);
+    assert_ne!(dynamic_port, branding::DEFAULT_OAUTH_CALLBACK_PORT);
+    assert_eq!(
+        settings_repo
+            .get("oauth.callback_port")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(preferred_port.to_string().as_str()),
+        "transient dynamic fallback port must never overwrite persisted oauth.callback_port"
+    );
+    manager2.shutdown_callback_server().await;
+    drop(_hold_default_v4);
+
+    // 3. Shutting down manager1 releases preferred_port immediately so manager3
+    //    (simulating gateway restart) cleanly rebinds preferred_port
+    manager1.shutdown_callback_server().await;
+    assert_eq!(manager1.current_callback_port().await, None);
+
+    let manager3 = OutboundOAuthManager::new().with_settings_repo(Arc::clone(&settings_repo));
+    let port3 = manager3.ensure_callback_port().await.unwrap();
+    assert_eq!(
+        port3, preferred_port,
+        "after shutdown_callback_server(), preferred port must be immediately rebindable"
+    );
+    manager3.shutdown_callback_server().await;
+}
+
+/// S3: If another local process already holds `[::1]:{port}` (IPv6 loopback),
+/// McpMux must not silently ignore `AddrInUse` and hand out that hijacked port
+/// for `http://localhost:{port}/oauth2redirect`.
+#[tokio::test]
+async fn ipv6_loopback_addr_in_use_triggers_clean_port_fallback() {
+    use mcpmux_core::AppSettingsRepository;
+    use mcpmux_storage::SqliteAppSettingsRepository;
+
+    // Skip cleanly on hosts where IPv6 loopback is disabled
+    let Ok(v6_squatter) = tokio::net::TcpListener::bind("[::1]:0").await else {
+        return;
+    };
+    let squatted_port = v6_squatter.local_addr().unwrap().port();
+    // Ensure IPv4 on squatted_port is free (IPV6_V6ONLY behavior)
+    if tokio::net::TcpListener::bind(("127.0.0.1", squatted_port))
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let settings_repo: Arc<dyn AppSettingsRepository> =
+        Arc::new(SqliteAppSettingsRepository::new(db));
+    settings_repo
+        .set("oauth.callback_port", &squatted_port.to_string())
+        .await
+        .unwrap();
+
+    let manager = OutboundOAuthManager::new().with_settings_repo(settings_repo);
+    let chosen_port = manager.ensure_callback_port().await.unwrap();
+    assert_ne!(
+        chosen_port, squatted_port,
+        "must not hand out a port whose [::1] loopback socket is held by another process"
+    );
+    manager.shutdown_callback_server().await;
+    drop(v6_squatter);
+}

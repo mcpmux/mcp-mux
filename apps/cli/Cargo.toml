@@ -16,6 +16,7 @@ path = "src/lib.rs"
 
 [dependencies]
 mcpmux-control.workspace = true
+mcpmux-core.workspace = true
 mcpmux-runtime.workspace = true
 # Only for configure_child_process_platform (already a transitive dependency
 # through mcpmux-runtime).

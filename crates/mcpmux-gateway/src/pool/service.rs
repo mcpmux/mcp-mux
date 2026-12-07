@@ -426,6 +426,14 @@ impl PoolService {
         // Anything inserted between the first sweep and those connects ending.
         total += self.drain_instances().await;
 
+        // Release the shared OAuth loopback callback server sockets (IPv4 + IPv6)
+        // immediately so restarting the gateway can rebind the preferred callback
+        // port (45819) instead of falling back to an ephemeral port.
+        self.connection_service
+            .oauth_manager()
+            .shutdown_callback_server()
+            .await;
+
         info!(
             "[PoolService] Released {} backend connection(s) for gateway shutdown",
             total

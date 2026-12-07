@@ -71,6 +71,43 @@ impl DatabaseCredentialStore {
 
     /// Save SDK's StoredCredentials to our typed credential rows.
     async fn save_to_database(&self, creds: &StoredCredentials) -> Result<(), AuthError> {
+        // Inspect the stored registration via zero-decryption summary BEFORE
+        // persisting tokens or registration. If an in-flight OAuth exchange or
+        // token refresh finishes after the user saved or replaced the server's
+        // client registration (especially a user-configured pre-registered
+        // client), refuse the stale write instead of clobbering the newer row
+        // or writing tokens for the wrong client_id.
+        let existing_summary = self
+            .backend_oauth_repo
+            .get_summary(&self.space_id, &self.server_id)
+            .await
+            .map_err(|e| {
+                AuthError::InternalError(format!(
+                    "Failed to inspect stored OAuth client registration: {}",
+                    e
+                ))
+            })?;
+
+        if !creds.client_id.is_empty() {
+            if let Some(ref summary) = existing_summary {
+                if summary.client_id != creds.client_id {
+                    warn!(
+                        "[CredentialStore] Refusing stale OAuth credential save for {}/{}: \
+                         in-flight client_id={} does not match stored client_id={} (user_configured={})",
+                        self.space_id,
+                        self.server_id,
+                        creds.client_id,
+                        summary.client_id,
+                        summary.user_configured
+                    );
+                    return Err(AuthError::InternalError(
+                        "OAuth client registration changed while sign-in or refresh was in progress"
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+
         // Save tokens as separate rows
         if let Some(token_response) = &creds.token_response {
             let access_token_str = token_response.access_token().secret().to_string();
@@ -114,46 +151,28 @@ impl DatabaseCredentialStore {
             );
         }
 
-        // Save/update client registration if we have a new client_id
-        if !creds.client_id.is_empty() {
-            let existing_reg = self
-                .backend_oauth_repo
-                .get(&self.space_id, &self.server_id)
+        // Save bare client registration only when none exists yet (when a full
+        // registration was already stored, existing_summary matched above).
+        if !creds.client_id.is_empty() && existing_summary.is_none() {
+            let registration = OutboundOAuthRegistration::new(
+                self.space_id,
+                &self.server_id,
+                &self.server_url,
+                &creds.client_id,
+                String::new(),
+            );
+
+            self.backend_oauth_repo
+                .save(&registration)
                 .await
-                .ok()
-                .flatten();
+                .map_err(|e| {
+                    AuthError::InternalError(format!("Failed to save registration: {}", e))
+                })?;
 
-            let should_save = match &existing_reg {
-                None => true,
-                Some(reg) => reg.client_id != creds.client_id,
-            };
-
-            if should_save {
-                let redirect_uri = existing_reg
-                    .as_ref()
-                    .and_then(|r| r.redirect_uri.clone())
-                    .unwrap_or_default();
-
-                let registration = OutboundOAuthRegistration::new(
-                    self.space_id,
-                    &self.server_id,
-                    &self.server_url,
-                    &creds.client_id,
-                    redirect_uri,
-                );
-
-                self.backend_oauth_repo
-                    .save(&registration)
-                    .await
-                    .map_err(|e| {
-                        AuthError::InternalError(format!("Failed to save registration: {}", e))
-                    })?;
-
-                debug!(
-                    "[CredentialStore] Saved client registration for {}/{}",
-                    self.space_id, self.server_id
-                );
-            }
+            debug!(
+                "[CredentialStore] Saved client registration for {}/{}",
+                self.space_id, self.server_id
+            );
         }
 
         Ok(())

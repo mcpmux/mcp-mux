@@ -1000,12 +1000,14 @@ pub enum FrameError {
 }
 
 /// Serialize `value` as one newline-terminated JSON frame.
+/// The temporary byte buffer is zeroized on drop so sensitive RPC payloads
+/// (such as OAuth client secrets) do not linger in freed heap memory.
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), FrameError>
 where
     W: tokio::io::AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut bytes = serde_json::to_vec(value)?;
+    let mut bytes = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
     bytes.push(b'\n');
     tokio::io::AsyncWriteExt::write_all(writer, &bytes).await?;
     tokio::io::AsyncWriteExt::flush(writer).await?;
@@ -1014,12 +1016,13 @@ where
 
 /// Read exactly one newline-terminated JSON frame. Rejects frames larger than
 /// [`MAX_FRAME_LEN`] before buffering beyond the cap.
+/// The temporary frame buffer is zeroized on drop.
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, FrameError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
     T: DeserializeOwned,
 {
-    let mut buf = Vec::new();
+    let mut buf = zeroize::Zeroizing::new(Vec::new());
     loop {
         let available = tokio::io::AsyncBufReadExt::fill_buf(reader).await?;
         if available.is_empty() {

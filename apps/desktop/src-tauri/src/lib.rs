@@ -540,6 +540,8 @@ pub fn run() {
                 let app_state: tauri::State<'_, AppState> = app.state();
                 let spaces_dir = app_state.spaces_dir().to_path_buf();
                 let installed_repo = app_state.installed_server_repository.clone();
+                let credential_repo = app_state.credential_repository.clone();
+                let outbound_oauth_repo = app_state.runtime().repositories.backend_oauth.clone();
                 let space_repo = app_state.runtime().repositories.space.clone();
                 let app_handle_for_watcher = app.handle().clone();
 
@@ -552,7 +554,11 @@ pub fn run() {
                     // Create file watcher with UI event emitter
                     match services::SpaceFileWatcher::new(
                         spaces_dir.clone(),
-                        Arc::new(mcpmux_core::application::UserSpaceSyncService::new(installed_repo)),
+                        Arc::new(
+                            mcpmux_core::application::UserSpaceSyncService::new(installed_repo)
+                                .with_credential_repo(credential_repo)
+                                .with_outbound_oauth_repo(outbound_oauth_repo),
+                        ),
                         default_space_id,
                         space_repo,
                         Some(move |space_id: &str, result: &mcpmux_core::application::SyncResult| {

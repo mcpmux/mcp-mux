@@ -243,7 +243,9 @@ pub async fn save_space_config(
     // Do not rely solely on the debounced file watcher. The UI reloads immediately
     // after this command returns, so sync the just-saved file into InstalledServer
     // records synchronously to avoid stale/missing custom-server state.
-    let sync_service = UserSpaceSyncService::new(state.installed_server_repository.clone());
+    let sync_service = UserSpaceSyncService::new(state.installed_server_repository.clone())
+        .with_credential_repo(state.credential_repository.clone())
+        .with_outbound_oauth_repo(state.runtime().repositories.backend_oauth.clone());
     let sync_result = sync_service
         .sync_from_file(&space_id, &config_path)
         .await

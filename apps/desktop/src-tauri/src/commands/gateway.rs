@@ -357,24 +357,31 @@ pub(crate) async fn init_gateway_runtime(
     info!("[Gateway] ServerManager + PoolService attached to state");
 
     // OAuth completion handler — reconnects servers after the user finishes
-    // the OAuth flow in the browser. Spawned as a detached task; lives as
-    // long as the broadcast channel is alive (drops naturally when pool is
-    // dropped on next gateway start).
-    let sm_for_oauth = server_manager.clone();
-    let pool_for_oauth = pool_service.clone();
+    // the OAuth flow in the browser. Holds Weak references to ServerManager and
+    // PoolService so it cannot form an Arc retain cycle with oauth_manager's
+    // broadcast channel across gateway stop/restart.
+    let sm_for_oauth = Arc::downgrade(&server_manager);
+    let pool_for_oauth = Arc::downgrade(&pool_service);
     tokio::spawn(async move {
         let mut rx = oauth_completion_rx;
         info!("[OAuth Handler] Listening for OAuth completions");
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    let (Some(sm), Some(pool)) = (sm_for_oauth.upgrade(), pool_for_oauth.upgrade())
+                    else {
+                        info!("[OAuth Handler] Gateway runtime stopped, exiting");
+                        break;
+                    };
+                    if pool.is_shutting_down() {
+                        info!("[OAuth Handler] Pool is shutting down, exiting");
+                        break;
+                    }
                     info!(
-                        "[OAuth Handler] Completion received: server={} success={}",
-                        event.server_id, event.success
+                        "[OAuth Handler] Completion received: server={} success={} cancelled={}",
+                        event.server_id, event.success, event.cancelled
                     );
                     if event.success {
-                        let sm = sm_for_oauth.clone();
-                        let pool = pool_for_oauth.clone();
                         let server_id = event.server_id.clone();
                         let space_id = event.space_id;
                         tokio::spawn(async move {
@@ -414,10 +421,11 @@ pub(crate) async fn init_gateway_runtime(
                         let key = ServerKey::new(event.space_id, &event.server_id);
                         let err = event.error.unwrap_or_else(|| "OAuth failed".to_string());
                         warn!(
-                            "[OAuth Handler] OAuth failed for {}: {}",
-                            event.server_id, err
+                            "[OAuth Handler] OAuth failed for {}: {} (cancelled={})",
+                            event.server_id, err, event.cancelled
                         );
-                        sm_for_oauth.set_auth_required(&key, Some(err)).await;
+                        sm.handle_oauth_failure(&key, &event.flow_state, err, event.cancelled)
+                            .await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -1129,6 +1137,7 @@ pub async fn start_gateway(
 #[tauri::command]
 pub async fn stop_gateway(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    sm_state: State<'_, Arc<RwLock<ServerManagerState>>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // Take the handle out under the lock, then drop the guard BEFORE
@@ -1143,8 +1152,14 @@ pub async fn stop_gateway(
         state.running = false;
         state.url = None;
         state.bound_port = None;
+        state.feature_service = None;
         (handle, state.pool_service.take())
     };
+    {
+        let mut sm = sm_state.write().await;
+        sm.manager = None;
+        sm.pool_service = None;
+    }
 
     info!("[Gateway] Stop requested — shutting down gracefully");
     mcpmux_runtime::shutdown_gateway_runtime(handle, pool_service).await;
@@ -1512,8 +1527,14 @@ pub async fn restart_gateway(
         state.running = false;
         state.url = None;
         state.bound_port = None;
+        state.feature_service = None;
         (handle, pool_service)
     };
+    {
+        let mut sm = sm_state.write().await;
+        sm.manager = None;
+        sm.pool_service = None;
+    }
     mcpmux_runtime::shutdown_gateway_runtime(handle, pool_service).await;
 
     // Start with new config

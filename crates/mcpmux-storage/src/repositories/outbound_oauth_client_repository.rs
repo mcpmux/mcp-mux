@@ -267,6 +267,7 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
                 i64::from(reg.user_configured),
             ],
         )?;
+        db.checkpoint_wal();
 
         Ok(())
     }

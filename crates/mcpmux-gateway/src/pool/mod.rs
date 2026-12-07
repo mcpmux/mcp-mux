@@ -39,6 +39,7 @@ pub use credential_store::DatabaseCredentialStore;
 pub use oauth::{
     OAuthCallback, OAuthCompleteEvent, OAuthInitResult, OAuthTokenInfo, OutboundOAuthManager,
 };
+pub use oauth_utils::{checked_oauth_url, is_acceptable_oauth_endpoint};
 
 // SOLID Services
 pub use connection::{ConnectionResult, ConnectionService};

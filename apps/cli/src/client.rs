@@ -156,12 +156,22 @@ impl ControlClient {
         method: Method,
         params: impl Serialize,
     ) -> Result<serde_json::Value> {
+        #[derive(Serialize)]
+        struct OutgoingRequest<'a, P: Serialize> {
+            version: u32,
+            request_id: &'a str,
+            method: &'a str,
+            params: P,
+        }
+
         let request_id = next_request_id();
-        let request = RequestEnvelope {
+        // Serialize params directly into write_frame's zeroized byte buffer
+        // rather than routing through an intermediate serde_json::Value copy.
+        let request = OutgoingRequest {
             version: PROTOCOL_VERSION,
-            request_id: request_id.clone(),
-            method: method.as_str().to_string(),
-            params: serde_json::to_value(params)?,
+            request_id: &request_id,
+            method: method.as_str(),
+            params,
         };
         write_frame(&mut self.writer, &request).await?;
 

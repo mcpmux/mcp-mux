@@ -6,11 +6,12 @@
  * Security invariants:
  * - Never receives or pre-fills a previously stored `client_secret`.
  * - Only displays whether a secret is currently saved (`hasClientSecret`).
- * - Leaving the secret input blank preserves any saved encrypted secret unless
- *   the user explicitly checks "Remove saved secret".
+ * - Leaving the secret input blank preserves a saved encrypted secret ONLY when
+ *   `clientId` is unchanged; changing `clientId` requires entering a new secret
+ *   or explicitly checking "Remove saved client secret".
  */
 
-import { useEffect, useState } from 'react';
+import { type FormEvent, useEffect, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Check,
@@ -19,6 +20,7 @@ import {
   EyeOff,
   KeyRound,
   Loader2,
+  RefreshCw,
   ShieldCheck,
   Trash2,
   X,
@@ -57,8 +59,11 @@ export function OAuthClientCredentialsModal({
 }: OAuthClientCredentialsModalProps) {
   const [info, setInfo] = useState<ServerOAuthClientInfo | null>(null);
   const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [reloadNonce, setReloadNonce] = useState(0);
   const [saving, setSaving] = useState(false);
   const [clearing, setClearing] = useState(false);
+  const [confirmingClear, setConfirmingClear] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const [clientId, setClientId] = useState('');
@@ -69,10 +74,49 @@ export function OAuthClientCredentialsModal({
   const [redirectHost, setRedirectHost] = useState<OAuthRedirectHost>('localhost');
   const [copied, setCopied] = useState(false);
 
+  const targetKey = `${spaceId}:${serverId}`;
+  const targetKeyRef = useRef(targetKey);
+  targetKeyRef.current = targetKey;
+
+  const mountedRef = useRef(true);
+  const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      if (copiedTimeoutRef.current) {
+        clearTimeout(copiedTimeoutRef.current);
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !saving && !clearing) {
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [onClose, saving, clearing]);
+
   useEffect(() => {
     let active = true;
+    // Immediately clear prior server/Space state so stale credentials or errors
+    // from another Space or server can never leak into this target.
+    setInfo(null);
     setLoading(true);
+    setLoadError(null);
     setError(null);
+    setClientId('');
+    setClientSecret('');
+    setShowSecret(false);
+    setClearSecret(false);
+    setAuthMethod('auto');
+    setRedirectHost('localhost');
+    setCopied(false);
+    setConfirmingClear(false);
 
     getServerOAuthClient(spaceId, serverId)
       .then((data) => {
@@ -92,7 +136,7 @@ export function OAuthClientCredentialsModal({
       })
       .catch((err) => {
         if (!active) return;
-        setError(err instanceof Error ? err.message : String(err));
+        setLoadError(err instanceof Error ? err.message : String(err));
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -101,7 +145,7 @@ export function OAuthClientCredentialsModal({
     return () => {
       active = false;
     };
-  }, [spaceId, serverId]);
+  }, [spaceId, serverId, reloadNonce]);
 
   const activeRedirectUri = info
     ? redirectHost === 'localhost'
@@ -109,13 +153,34 @@ export function OAuthClientCredentialsModal({
       : info.loopbackIpRedirectUri
     : '';
 
-  const hasEffectiveSecret =
-    !clearSecret &&
-    (clientSecret.trim().length > 0 || Boolean(info?.userConfigured && info?.hasClientSecret));
+  const savedClientId = info?.userConfigured ? (info.clientId ?? '') : '';
+  const trimmedClientId = clientId.trim();
+  const clientIdChanged = Boolean(
+    info?.userConfigured && savedClientId && trimmedClientId !== savedClientId
+  );
+  const hasExistingSavedSecret = Boolean(
+    info?.userConfigured && info?.hasClientSecret && !clientIdChanged
+  );
+  const hasSecretInput = clientSecret.trim().length > 0;
+  const isWhitespaceOnlySecret = clientSecret.length > 0 && !hasSecretInput;
+  const requiresSecretDecisionOnIdChange = Boolean(
+    clientIdChanged && info?.hasClientSecret && !clearSecret && !hasSecretInput
+  );
+
+  const hasEffectiveSecret = !clearSecret && (hasSecretInput || hasExistingSavedSecret);
 
   const validateBeforeSave = (): string | null => {
-    if (!clientId.trim()) {
+    if (!info || loadError) {
+      return 'OAuth client settings could not be loaded. Retry before saving.';
+    }
+    if (!trimmedClientId) {
       return 'Client ID is required.';
+    }
+    if (isWhitespaceOnlySecret) {
+      return 'Client Secret cannot be whitespace only.';
+    }
+    if (requiresSecretDecisionOnIdChange) {
+      return 'Client ID changed while a secret is saved. Enter the new Client Secret or check "Remove saved client secret" to clear the previous secret.';
     }
     if (
       (authMethod === 'client_secret_post' || authMethod === 'client_secret_basic') &&
@@ -133,9 +198,14 @@ export function OAuthClientCredentialsModal({
     if (!activeRedirectUri) return;
     try {
       await navigator.clipboard.writeText(activeRedirectUri);
+      if (!mountedRef.current) return;
       setCopied(true);
-      setTimeout(() => setCopied(false), 2000);
+      if (copiedTimeoutRef.current) clearTimeout(copiedTimeoutRef.current);
+      copiedTimeoutRef.current = setTimeout(() => {
+        if (mountedRef.current) setCopied(false);
+      }, 2000);
     } catch (err) {
+      if (!mountedRef.current) return;
       setError(err instanceof Error ? err.message : 'Failed to copy redirect URL');
     }
   };
@@ -147,45 +217,63 @@ export function OAuthClientCredentialsModal({
       return;
     }
 
+    const requestTarget = targetKeyRef.current;
     setError(null);
     setSaving(true);
     try {
       const updated = await setServerOAuthClient(spaceId, serverId, {
-        clientId: clientId.trim(),
-        clientSecret: clientSecret.length > 0 ? clientSecret : undefined,
+        clientId: trimmedClientId,
+        clientSecret: hasSecretInput ? clientSecret : undefined,
         clearClientSecret: clearSecret,
         tokenEndpointAuthMethod: authMethod === 'auto' ? null : authMethod,
         redirectHost,
       });
+      if (!mountedRef.current || targetKeyRef.current !== requestTarget) return;
       onSaved(updated, shouldConnect);
     } catch (err) {
+      if (!mountedRef.current || targetKeyRef.current !== requestTarget) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSaving(false);
+      if (mountedRef.current && targetKeyRef.current === requestTarget) {
+        setSaving(false);
+      }
     }
   };
 
   const handleClear = async () => {
+    const requestTarget = targetKeyRef.current;
     setError(null);
     setClearing(true);
     try {
       await clearServerOAuthClient(spaceId, serverId);
+      if (!mountedRef.current || targetKeyRef.current !== requestTarget) return;
       onCleared();
     } catch (err) {
+      if (!mountedRef.current || targetKeyRef.current !== requestTarget) return;
       setError(err instanceof Error ? err.message : String(err));
+      setConfirmingClear(false);
     } finally {
-      setClearing(false);
+      if (mountedRef.current && targetKeyRef.current === requestTarget) {
+        setClearing(false);
+      }
     }
   };
 
+  const handleSubmit = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    void handleSave(false);
+  };
+
   const busy = loading || saving || clearing;
+  const formDisabled = busy || Boolean(loadError) || !info;
 
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm"
       data-testid="oauth-client-modal-overlay"
     >
-      <div
+      <form
+        onSubmit={handleSubmit}
         className="dropdown-menu animate-in fade-in scale-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden duration-150"
         data-testid="oauth-client-modal"
         role="dialog"
@@ -215,7 +303,7 @@ export function OAuthClientCredentialsModal({
             type="button"
             onClick={onClose}
             disabled={saving || clearing}
-            className="rounded-lg p-1 text-[rgb(var(--muted))] transition-colors hover:bg-[rgb(var(--surface-hover))] hover:text-[rgb(var(--foreground))]"
+            className="rounded-lg p-1 text-[rgb(var(--muted))] transition-colors hover:bg-[rgb(var(--surface-hover))] hover:text-[rgb(var(--foreground))] disabled:opacity-50"
             aria-label="Close"
           >
             <X className="h-4 w-4" />
@@ -256,6 +344,23 @@ export function OAuthClientCredentialsModal({
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               Loading OAuth client settings...
             </div>
+          ) : loadError ? (
+            <div
+              className="space-y-3 rounded-lg border border-[rgb(var(--error))]/30 bg-[rgb(var(--error))]/10 p-4 text-xs text-[rgb(var(--error))]"
+              data-testid="oauth-client-load-error"
+            >
+              <p className="font-semibold">Failed to load OAuth client settings</p>
+              <p>{loadError}</p>
+              <button
+                type="button"
+                onClick={() => setReloadNonce((n) => n + 1)}
+                className="inline-flex items-center gap-1.5 rounded-md border border-[rgb(var(--border))] bg-[rgb(var(--surface-elevated))] px-3 py-1.5 text-xs font-medium text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
+                data-testid="oauth-client-retry-load-btn"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+            </div>
           ) : (
             <>
               {/* OAuth Redirect URL */}
@@ -268,7 +373,9 @@ export function OAuthClientCredentialsModal({
                     <button
                       type="button"
                       onClick={() => setRedirectHost('localhost')}
-                      className={`rounded px-2 py-0.5 transition-colors ${
+                      disabled={busy}
+                      aria-pressed={redirectHost === 'localhost'}
+                      className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${
                         redirectHost === 'localhost'
                           ? 'bg-[rgb(var(--surface-elevated))] font-medium text-[rgb(var(--foreground))] shadow-sm'
                           : 'text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))]'
@@ -280,7 +387,9 @@ export function OAuthClientCredentialsModal({
                     <button
                       type="button"
                       onClick={() => setRedirectHost('127.0.0.1')}
-                      className={`rounded px-2 py-0.5 transition-colors ${
+                      disabled={busy}
+                      aria-pressed={redirectHost === '127.0.0.1'}
+                      className={`rounded px-2 py-0.5 transition-colors disabled:opacity-50 ${
                         redirectHost === '127.0.0.1'
                           ? 'bg-[rgb(var(--surface-elevated))] font-medium text-[rgb(var(--foreground))] shadow-sm'
                           : 'text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))]'
@@ -303,7 +412,8 @@ export function OAuthClientCredentialsModal({
                   <button
                     type="button"
                     onClick={handleCopyRedirectUri}
-                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[rgb(var(--border))] bg-[rgb(var(--surface-elevated))] px-2.5 py-1.5 text-xs font-medium text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))]"
+                    disabled={!activeRedirectUri || busy}
+                    className="inline-flex shrink-0 items-center gap-1.5 rounded-md border border-[rgb(var(--border))] bg-[rgb(var(--surface-elevated))] px-2.5 py-1.5 text-xs font-medium text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))] disabled:opacity-50"
                     data-testid="oauth-copy-redirect-btn"
                   >
                     {copied ? (
@@ -345,8 +455,10 @@ export function OAuthClientCredentialsModal({
                   }}
                   placeholder="Enter pre-registered OAuth client_id"
                   autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
                   spellCheck={false}
-                  disabled={busy}
+                  disabled={formDisabled}
                   className="input w-full font-mono text-sm"
                   data-testid="oauth-client-id-input"
                 />
@@ -362,7 +474,7 @@ export function OAuthClientCredentialsModal({
                     Client Secret{' '}
                     <span className="text-xs font-normal text-[rgb(var(--muted))]">(optional)</span>
                   </label>
-                  {info?.userConfigured && info.hasClientSecret && !clearSecret && (
+                  {hasExistingSavedSecret && !clearSecret && (
                     <span
                       className="inline-flex items-center gap-1 rounded bg-[rgb(var(--success))]/15 px-1.5 py-0.5 text-[11px] font-medium text-[rgb(var(--success))]"
                       data-testid="oauth-secret-saved-badge"
@@ -379,26 +491,33 @@ export function OAuthClientCredentialsModal({
                     value={clientSecret}
                     onChange={(e) => {
                       setClientSecret(e.target.value);
-                      if (e.target.value.length > 0 && clearSecret) {
+                      if (e.target.value.trim().length > 0 && clearSecret) {
                         setClearSecret(false);
                       }
                       if (error) setError(null);
                     }}
                     placeholder={
-                      info?.userConfigured && info.hasClientSecret && !clearSecret
-                        ? 'Leave blank to keep saved secret'
-                        : 'Leave blank for public PKCE clients'
+                      authMethod === 'none'
+                        ? 'Disabled for public PKCE clients (auth method: none)'
+                        : requiresSecretDecisionOnIdChange
+                          ? 'Enter new Client Secret for this Client ID'
+                          : hasExistingSavedSecret && !clearSecret
+                            ? 'Leave blank to keep saved secret'
+                            : 'Leave blank for public PKCE clients'
                     }
                     autoComplete="new-password"
+                    autoCorrect="off"
+                    autoCapitalize="off"
                     spellCheck={false}
-                    disabled={busy}
+                    disabled={formDisabled || authMethod === 'none'}
                     className="input w-full pr-9 font-mono text-sm"
                     data-testid="oauth-client-secret-input"
                   />
                   <button
                     type="button"
                     onClick={() => setShowSecret((prev) => !prev)}
-                    className="absolute inset-y-0 right-0 flex items-center px-2.5 text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))]"
+                    disabled={formDisabled || authMethod === 'none'}
+                    className="absolute inset-y-0 right-0 flex items-center px-2.5 text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))] disabled:opacity-50"
                     aria-label={showSecret ? 'Hide secret' : 'Show secret'}
                     tabIndex={-1}
                   >
@@ -408,6 +527,16 @@ export function OAuthClientCredentialsModal({
                 <p className="mt-1 text-[11px] text-[rgb(var(--muted))]">
                   Encrypted at rest in local storage and never displayed again after saving.
                 </p>
+
+                {requiresSecretDecisionOnIdChange && (
+                  <p
+                    className="mt-1.5 text-[11px] text-amber-700 dark:text-amber-300"
+                    data-testid="oauth-client-id-changed-secret-hint"
+                  >
+                    Client ID changed — enter the new Client Secret or check &ldquo;Remove saved
+                    client secret&rdquo; below so the previous app&apos;s secret is not reused.
+                  </p>
+                )}
 
                 {info?.userConfigured && info.hasClientSecret && (
                   <label className="mt-2 flex cursor-pointer items-center gap-2 text-xs text-[rgb(var(--muted))]">
@@ -419,8 +548,9 @@ export function OAuthClientCredentialsModal({
                         if (e.target.checked) {
                           setClientSecret('');
                         }
+                        if (error) setError(null);
                       }}
-                      disabled={busy}
+                      disabled={formDisabled || authMethod === 'none'}
                       className="h-3.5 w-3.5 rounded border-[rgb(var(--border))]"
                       data-testid="oauth-clear-secret-checkbox"
                     />
@@ -441,10 +571,17 @@ export function OAuthClientCredentialsModal({
                   id="oauth-auth-method-select"
                   value={authMethod}
                   onChange={(e) => {
-                    setAuthMethod(e.target.value as TokenEndpointAuthMethod);
+                    const next = e.target.value as TokenEndpointAuthMethod;
+                    setAuthMethod(next);
+                    if (next === 'none') {
+                      setClientSecret('');
+                      if (info?.userConfigured && info.hasClientSecret) {
+                        setClearSecret(true);
+                      }
+                    }
                     if (error) setError(null);
                   }}
-                  disabled={busy}
+                  disabled={formDisabled}
                   className="input w-full text-sm"
                   data-testid="oauth-auth-method-select"
                 >
@@ -472,22 +609,46 @@ export function OAuthClientCredentialsModal({
         {/* Pinned footer */}
         <div className="flex items-center justify-between gap-2 border-t border-[rgb(var(--border))] px-6 py-4">
           <div>
-            {info?.userConfigured && (
-              <button
-                type="button"
-                onClick={handleClear}
-                disabled={busy}
-                className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--error))]/40 px-3 py-2 text-xs font-medium text-[rgb(var(--error))] transition-colors hover:bg-[rgb(var(--error))]/10 disabled:opacity-50"
-                data-testid="oauth-clear-custom-client-btn"
-              >
-                {clearing ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
+            {info?.userConfigured &&
+              !loadError &&
+              (confirmingClear ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={handleClear}
+                    disabled={busy}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-[rgb(var(--error))] px-3 py-2 text-xs font-medium text-white transition-colors hover:bg-[rgb(var(--error))]/90 disabled:opacity-50"
+                    data-testid="oauth-confirm-clear-custom-client-btn"
+                  >
+                    {clearing ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <Trash2 className="h-3.5 w-3.5" />
+                    )}
+                    Confirm Clear
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmingClear(false)}
+                    disabled={busy}
+                    className="rounded-lg border border-[rgb(var(--border))] px-2.5 py-2 text-xs text-[rgb(var(--muted))] transition-colors hover:bg-[rgb(var(--surface-hover))] disabled:opacity-50"
+                    data-testid="oauth-cancel-clear-custom-client-btn"
+                  >
+                    Keep
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmingClear(true)}
+                  disabled={busy}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[rgb(var(--error))]/40 px-3 py-2 text-xs font-medium text-[rgb(var(--error))] transition-colors hover:bg-[rgb(var(--error))]/10 disabled:opacity-50"
+                  data-testid="oauth-clear-custom-client-btn"
+                >
                   <Trash2 className="h-3.5 w-3.5" />
-                )}
-                Clear Custom Client
-              </button>
-            )}
+                  Clear Custom Client
+                </button>
+              ))}
           </div>
           <div className="flex items-center gap-2">
             <button
@@ -500,9 +661,8 @@ export function OAuthClientCredentialsModal({
               Cancel
             </button>
             <button
-              type="button"
-              onClick={() => handleSave(false)}
-              disabled={busy || !clientId.trim()}
+              type="submit"
+              disabled={formDisabled || !trimmedClientId}
               className="rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface-elevated))] px-4 py-2 text-sm font-medium text-[rgb(var(--foreground))] transition-colors hover:bg-[rgb(var(--surface-hover))] disabled:opacity-50"
               data-testid="oauth-client-save-btn"
             >
@@ -511,8 +671,8 @@ export function OAuthClientCredentialsModal({
             {canConnect && (
               <button
                 type="button"
-                onClick={() => handleSave(true)}
-                disabled={busy || !clientId.trim()}
+                onClick={() => void handleSave(true)}
+                disabled={formDisabled || !trimmedClientId}
                 className="rounded-lg bg-[rgb(var(--primary))] px-4 py-2 text-sm font-medium text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))] disabled:opacity-50"
                 data-testid="oauth-client-save-connect-btn"
               >
@@ -521,7 +681,7 @@ export function OAuthClientCredentialsModal({
             )}
           </div>
         </div>
-      </div>
+      </form>
     </div>
   );
 }

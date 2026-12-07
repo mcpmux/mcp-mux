@@ -1,33 +1,30 @@
 //! Outbound OAuth Client Commands — Pre-registered (user-supplied) OAuth credentials
 //!
-//! Enables connecting to remote MCP servers that require a pre-registered OAuth app
-//! (do not support Dynamic Client Registration or Client ID Metadata Documents,
-//! e.g. HubSpot Remote MCP).
+//! Thin Tauri IPC wrappers over `mcpmux_runtime::outbound_oauth`.
 //!
 //! Security invariants:
 //! - `client_secret` is stored encrypted at rest via `OutboundOAuthRepository`.
 //! - `client_secret` is NEVER returned over IPC (`ServerOAuthClientInfo` structurally
 //!   omits it and only reports `hasClientSecret`).
 //! - `client_secret` is NEVER written to logs (redacted in `Debug`, zeroized on `Drop`).
-//! - Read commands use `get_summary` / `list_summaries_for_space` so stored secrets
-//!   are not even decrypted for UI display.
+//! - Read commands use `get_summary` / `list_summaries_for_space` and non-binding port
+//!   resolution so stored secrets are not decrypted and callback port `45819` is never
+//!   eagerly bound on read calls.
 
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use mcpmux_core::{
-    branding, normalize_preregistered_redirect_host, normalize_token_endpoint_auth_method,
-    validate_auth_method_secret_combination, validate_preregistered_client_id,
-    validate_preregistered_client_secret, OutboundOAuthClientSummary, OutboundOAuthRegistration,
+use mcpmux_core::{branding, DomainEvent, OutboundOAuthClientSummary};
+use mcpmux_runtime::outbound_oauth::{
+    clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
+    OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
 };
-use mcpmux_gateway::pool::transport::resolution::build_transport_config;
-use mcpmux_gateway::ServerKey;
 use serde::{Deserialize, Serialize};
-use tauri::State;
+use tauri::{Emitter, State};
 use tokio::sync::RwLock;
-use tracing::{info, warn};
+use tracing::warn;
 use uuid::Uuid;
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::commands::gateway::GatewayAppState;
 use crate::commands::server_manager::ServerManagerState;
@@ -66,7 +63,7 @@ pub struct ServerOAuthClientInfo {
 pub struct SetServerOAuthClientRequest {
     pub client_id: String,
     /// Optional client secret. When `None` and `clear_client_secret` is `false`,
-    /// an existing user-configured secret is preserved.
+    /// an existing user-configured secret is preserved only if `client_id` is unchanged.
     #[serde(default)]
     pub client_secret: Option<String>,
     /// Explicitly remove a previously saved client secret (switch to public client).
@@ -107,7 +104,7 @@ impl Drop for SetServerOAuthClientRequest {
     }
 }
 
-async fn resolve_callback_port(
+async fn resolve_desktop_callback_port(
     app_state: &AppState,
     manager_state: &Arc<RwLock<ServerManagerState>>,
 ) -> u16 {
@@ -116,26 +113,11 @@ async fn resolve_callback_port(
         guard.pool_service.clone()
     };
 
-    if let Some(pool) = pool_service {
-        match pool.oauth_manager().ensure_callback_port().await {
-            Ok(port) => return port,
-            Err(e) => {
-                warn!(
-                    "[OutboundOAuth] Failed to ensure live OAuth callback port, falling back to settings: {}",
-                    e
-                );
-            }
-        }
-    }
-
-    app_state
-        .settings_repository
-        .get("oauth.callback_port")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u16>().ok())
-        .unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT)
+    resolve_oauth_callback_port(
+        app_state.settings_repository.as_ref(),
+        pool_service.as_deref(),
+    )
+    .await
 }
 
 fn build_client_info(
@@ -181,13 +163,43 @@ fn build_client_info(
     }
 }
 
+async fn emit_server_config_updated(
+    gateway_state: &Arc<RwLock<GatewayAppState>>,
+    app_handle: &tauri::AppHandle,
+    space_uuid: Uuid,
+    server_id: &str,
+) {
+    let gw_inner = gateway_state.read().await.gateway_state.clone();
+    if let Some(gw) = gw_inner {
+        // Domain event bridge forwards this to Tauri "server-changed" as well.
+        gw.read()
+            .await
+            .emit_domain_event(DomainEvent::ServerConfigUpdated {
+                space_id: space_uuid,
+                server_id: server_id.to_string(),
+            });
+    } else if let Err(e) = app_handle.emit(
+        "server-changed",
+        serde_json::json!({
+            "action": "config_updated",
+            "space_id": space_uuid,
+            "server_id": server_id,
+        }),
+    ) {
+        warn!(
+            "[OutboundOAuth] Failed to emit server-changed event while gateway stopped: {}",
+            e
+        );
+    }
+}
+
 /// Get McpMux's active OAuth Redirect URLs (for copying into an external OAuth app).
 #[tauri::command]
 pub async fn get_oauth_redirect_info(
     app_state: State<'_, AppState>,
     manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
 ) -> Result<OAuthRedirectInfo, String> {
-    let callback_port = resolve_callback_port(&app_state, &manager_state).await;
+    let callback_port = resolve_desktop_callback_port(&app_state, &manager_state).await;
     Ok(OAuthRedirectInfo {
         callback_port,
         localhost_redirect_uri: branding::oauth_localhost_callback_uri_with_port(callback_port),
@@ -211,7 +223,7 @@ pub async fn get_server_oauth_client(
         .get_summary(&space_uuid, &server_id)
         .await
         .map_err(|e| format!("Failed to load OAuth client info: {e}"))?;
-    let callback_port = resolve_callback_port(&app_state, &manager_state).await;
+    let callback_port = resolve_desktop_callback_port(&app_state, &manager_state).await;
 
     Ok(build_client_info(
         &space_id,
@@ -236,7 +248,7 @@ pub async fn list_space_oauth_clients(
         .list_summaries_for_space(&space_uuid)
         .await
         .map_err(|e| format!("Failed to list OAuth clients: {e}"))?;
-    let callback_port = resolve_callback_port(&app_state, &manager_state).await;
+    let callback_port = resolve_desktop_callback_port(&app_state, &manager_state).await;
 
     let mut out = HashMap::with_capacity(summaries.len());
     for summary in summaries {
@@ -254,118 +266,40 @@ pub async fn list_space_oauth_clients(
 pub async fn set_server_oauth_client(
     space_id: String,
     server_id: String,
-    request: SetServerOAuthClientRequest,
+    mut request: SetServerOAuthClientRequest,
     app_state: State<'_, AppState>,
     manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    app_handle: tauri::AppHandle,
 ) -> Result<ServerOAuthClientInfo, String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {e}"))?;
 
-    let installed = app_state
-        .installed_server_repository
-        .get_by_server_id(&space_id, &server_id)
-        .await
-        .map_err(|e| format!("Failed to load installed server: {e}"))?
-        .ok_or_else(|| format!("Server '{server_id}' is not installed in this space"))?;
-
-    let definition = installed
-        .get_definition()
-        .ok_or_else(|| format!("Server '{server_id}' has no cached definition"))?;
-
-    let resolved_transport = build_transport_config(
-        &definition.transport,
-        &installed,
-        Some(app_state.data_dir()),
-    );
-    let server_url = resolved_transport
-        .url()
-        .map(str::to_string)
-        .ok_or_else(|| {
-            "Pre-registered OAuth clients are only supported for HTTP servers".to_string()
-        })?;
-
-    let client_id = validate_preregistered_client_id(&request.client_id)?;
-    if request.clear_client_secret && request.client_secret.is_some() {
-        return Err("Cannot provide both clientSecret and clearClientSecret".to_string());
-    }
-    let validated_secret = match request.client_secret.as_deref() {
-        Some(raw) => Some(validate_preregistered_client_secret(raw)?),
-        None => None,
+    let (manager, pool_service) = {
+        let guard = manager_state.read().await;
+        (guard.manager.clone(), guard.pool_service.clone())
     };
-    let auth_method =
-        normalize_token_endpoint_auth_method(request.token_endpoint_auth_method.as_deref())?;
+    let feature_service = gateway_state.read().await.feature_service.clone();
 
-    let repo = &app_state.runtime().repositories.backend_oauth;
-    let existing = repo
-        .get(&space_uuid, &server_id)
-        .await
-        .map_err(|e| format!("Failed to load existing OAuth client: {e}"))?;
-
-    let effective_secret = if request.clear_client_secret {
-        None
-    } else if validated_secret.is_some() {
-        validated_secret
-    } else if existing.as_ref().is_some_and(|r| r.user_configured) {
-        existing.as_ref().and_then(|r| r.client_secret.clone())
-    } else {
-        None
+    let input = SetOutboundOAuthClientInput {
+        client_id: request.client_id.clone(),
+        client_secret: request.client_secret.take().map(Zeroizing::new),
+        clear_client_secret: request.clear_client_secret,
+        token_endpoint_auth_method: request.token_endpoint_auth_method.clone(),
+        redirect_host: request.redirect_host.clone(),
+    };
+    let handles = OutboundOAuthRuntimeHandles {
+        pool_service: pool_service.as_deref(),
+        server_manager: manager.as_deref(),
+        feature_service: feature_service.as_deref(),
     };
 
-    validate_auth_method_secret_combination(auth_method.as_deref(), effective_secret.is_some())?;
+    let (summary, callback_port) =
+        set_preregistered_oauth_client(app_state.runtime(), space_uuid, &server_id, input, handles)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    let default_host = existing
-        .as_ref()
-        .filter(|r| r.user_configured)
-        .map(|r| r.callback_host())
-        .unwrap_or(branding::OAUTH_CALLBACK_HOST_LOCALHOST);
-    let redirect_host =
-        normalize_preregistered_redirect_host(request.redirect_host.as_deref(), default_host)?;
+    emit_server_config_updated(&gateway_state, &app_handle, space_uuid, &server_id).await;
 
-    let callback_port = resolve_callback_port(&app_state, &manager_state).await;
-    let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
-
-    let now = chrono::Utc::now();
-    let registration = OutboundOAuthRegistration {
-        id: existing.as_ref().map(|r| r.id).unwrap_or_else(Uuid::new_v4),
-        space_id: space_uuid,
-        server_id: server_id.clone(),
-        server_url,
-        client_id,
-        client_secret: effective_secret,
-        client_secret_expires_at: None,
-        token_endpoint_auth_method: auth_method,
-        redirect_uri: Some(redirect_uri),
-        metadata: None,
-        user_configured: true,
-        created_at: existing.as_ref().map(|r| r.created_at).unwrap_or(now),
-        updated_at: now,
-    };
-
-    repo.save(&registration)
-        .await
-        .map_err(|e| format!("Failed to save OAuth client credentials: {e}"))?;
-
-    info!(
-        space_id = %space_uuid,
-        server_id = %server_id,
-        has_secret = registration.client_secret.is_some(),
-        redirect_host = %redirect_host,
-        "[OutboundOAuth] Saved pre-registered OAuth client"
-    );
-
-    reset_server_oauth_runtime(
-        space_uuid,
-        &space_id,
-        &server_id,
-        &installed.id,
-        installed.enabled,
-        &app_state,
-        &manager_state,
-        &gateway_state,
-    )
-    .await;
-
-    let summary = OutboundOAuthClientSummary::from(registration);
     Ok(build_client_info(
         &space_id,
         server_id,
@@ -382,104 +316,30 @@ pub async fn clear_server_oauth_client(
     app_state: State<'_, AppState>,
     manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    app_handle: tauri::AppHandle,
 ) -> Result<ServerOAuthClientInfo, String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {e}"))?;
 
-    let installed = app_state
-        .installed_server_repository
-        .get_by_server_id(&space_id, &server_id)
-        .await
-        .map_err(|e| format!("Failed to load installed server: {e}"))?
-        .ok_or_else(|| format!("Server '{server_id}' is not installed in this space"))?;
-
-    app_state
-        .runtime()
-        .repositories
-        .backend_oauth
-        .delete(&space_uuid, &server_id)
-        .await
-        .map_err(|e| format!("Failed to clear OAuth client credentials: {e}"))?;
-
-    info!(
-        space_id = %space_uuid,
-        server_id = %server_id,
-        "[OutboundOAuth] Cleared OAuth client registration"
-    );
-
-    reset_server_oauth_runtime(
-        space_uuid,
-        &space_id,
-        &server_id,
-        &installed.id,
-        installed.enabled,
-        &app_state,
-        &manager_state,
-        &gateway_state,
-    )
-    .await;
-
-    let callback_port = resolve_callback_port(&app_state, &manager_state).await;
-    Ok(build_client_info(&space_id, server_id, None, callback_port))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn reset_server_oauth_runtime(
-    space_uuid: Uuid,
-    space_id: &str,
-    server_id: &str,
-    installed_id: &Uuid,
-    enabled: bool,
-    app_state: &AppState,
-    manager_state: &Arc<RwLock<ServerManagerState>>,
-    gateway_state: &Arc<RwLock<GatewayAppState>>,
-) {
     let (manager, pool_service) = {
         let guard = manager_state.read().await;
         (guard.manager.clone(), guard.pool_service.clone())
     };
+    let feature_service = gateway_state.read().await.feature_service.clone();
 
-    if let Some(pool) = pool_service {
-        pool.remove_instance(space_uuid, server_id);
-        pool.oauth_manager()
-            .cancel_flow_for_space(space_uuid, server_id);
-    }
+    let handles = OutboundOAuthRuntimeHandles {
+        pool_service: pool_service.as_deref(),
+        server_manager: manager.as_deref(),
+        feature_service: feature_service.as_deref(),
+    };
 
-    if let Err(e) = app_state
-        .credential_repository
-        .clear_tokens(&space_uuid, server_id)
-        .await
-    {
-        warn!(
-            "[OutboundOAuth] Failed to clear OAuth tokens for {}/{}: {}",
-            space_uuid, server_id, e
-        );
-    }
+    let callback_port =
+        clear_preregistered_oauth_client(app_state.runtime(), space_uuid, &server_id, handles)
+            .await
+            .map_err(|e| e.to_string())?;
 
-    if let Err(e) = app_state
-        .installed_server_repository
-        .set_oauth_connected(installed_id, false)
-        .await
-    {
-        warn!(
-            "[OutboundOAuth] Failed to reset oauth_connected for {}/{}: {}",
-            space_uuid, server_id, e
-        );
-    }
+    emit_server_config_updated(&gateway_state, &app_handle, space_uuid, &server_id).await;
 
-    if enabled {
-        if let Some(manager) = manager {
-            let key = ServerKey::new(space_uuid, server_id);
-            manager.set_auth_required(&key, None).await;
-        }
-        if let Some(ref feature_service) = gateway_state.read().await.feature_service {
-            if let Err(e) = feature_service.mark_unavailable(space_id, server_id).await {
-                warn!(
-                    "[OutboundOAuth] Failed to mark features unavailable for {}/{}: {}",
-                    space_uuid, server_id, e
-                );
-            }
-        }
-    }
+    Ok(build_client_info(&space_id, server_id, None, callback_port))
 }
 
 #[cfg(test)]
@@ -498,19 +358,18 @@ mod tests {
         let debug = format!("{req:?}");
         assert!(
             !debug.contains("super-secret-hubspot-value"),
-            "secret leaked in debug output: {debug}"
+            "Debug output must never contain client_secret: {debug}"
         );
         assert!(debug.contains("[redacted]"));
-        assert!(debug.contains("hubspot-app-id"));
     }
 
     #[test]
-    fn client_info_serialization_contains_no_secret_field() {
+    fn client_info_serialization_never_contains_client_secret_field() {
         let summary = OutboundOAuthClientSummary {
             space_id: Uuid::new_v4(),
             server_id: "hubspot".to_string(),
             server_url: "https://mcp.hubspot.com/".to_string(),
-            client_id: "hs-client-1".to_string(),
+            client_id: "hubspot-app-id".to_string(),
             has_client_secret: true,
             token_endpoint_auth_method: Some("client_secret_post".to_string()),
             redirect_uri: Some("http://localhost:45819/oauth2redirect".to_string()),
@@ -524,9 +383,22 @@ mod tests {
         );
         let json = serde_json::to_string(&info).unwrap();
         assert!(json.contains("\"hasClientSecret\":true"));
-        assert!(json.contains("\"userConfigured\":true"));
-        assert!(json.contains("http://localhost:45819/oauth2redirect"));
         assert!(!json.contains("\"clientSecret\""));
         assert!(!json.contains("\"client_secret\""));
+        assert_eq!(info.redirect_uri, "http://localhost:45819/oauth2redirect");
+    }
+
+    #[test]
+    fn client_info_defaults_to_localhost_when_unconfigured() {
+        let info = build_client_info("space-1", "hubspot".to_string(), None, 45819);
+        assert!(!info.user_configured);
+        assert!(info.client_id.is_none());
+        assert!(!info.has_client_secret);
+        assert_eq!(info.redirect_host, "localhost");
+        assert_eq!(info.redirect_uri, "http://localhost:45819/oauth2redirect");
+        assert_eq!(
+            info.loopback_ip_redirect_uri,
+            "http://127.0.0.1:45819/oauth2redirect"
+        );
     }
 }

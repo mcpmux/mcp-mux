@@ -2980,6 +2980,7 @@ dependencies = [
  "clap",
  "libc",
  "mcpmux-control",
+ "mcpmux-core",
  "mcpmux-gateway",
  "mcpmux-runtime",
  "serde",

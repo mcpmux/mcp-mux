@@ -38,7 +38,7 @@ export interface SetServerOAuthClientRequest {
   clientId: string;
   clientSecret?: string | null;
   clearClientSecret?: boolean;
-  tokenEndpointAuthMethod?: string | null;
+  tokenEndpointAuthMethod?: TokenEndpointAuthMethod | null;
   redirectHost?: OAuthRedirectHost;
 }
 
@@ -104,6 +104,8 @@ export function isDcrNotSupportedError(message?: string | null): boolean {
   if (!message) return false;
   const lower = message.toLowerCase();
   return (
+    lower.includes('[dcr_not_supported]') ||
+    lower.includes('registration_not_supported') ||
     lower.includes('dynamic client registration not supported') ||
     lower.includes('does not support dynamic client registration')
   );

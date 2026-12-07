@@ -402,4 +402,13 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_legacy_raw_oauth_json_deserializes_and_omits_none_instructions() {
+        let parsed: AuthConfig =
+            serde_json::from_str(r#"{"type":"oauth"}"#).expect("legacy oauth JSON must parse");
+        assert!(matches!(parsed, AuthConfig::Oauth { instructions: None }));
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(serialized, r#"{"type":"oauth"}"#);
+    }
 }

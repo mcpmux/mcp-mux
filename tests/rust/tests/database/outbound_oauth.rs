@@ -903,3 +903,182 @@ async fn test_outbound_oauth_user_configured_and_zero_decryption_summaries() {
     assert!(!pub_summary.has_client_secret);
     assert_eq!(pub_summary.callback_host(), "127.0.0.1");
 }
+
+#[tokio::test]
+async fn test_outbound_oauth_save_checkpoints_wal_on_secret_rotation_and_clear() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("wal-erasure.db");
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open(&db_path).unwrap(),
+    ));
+    let key = generate_master_key().unwrap();
+    let encryptor = Arc::new(FieldEncryptor::new(&key).unwrap());
+    let oauth_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), encryptor);
+    let space_repo = SqliteSpaceRepository::new(Arc::clone(&db));
+
+    let space = fixtures::test_space("WAL Space");
+    SpaceRepository::create(&space_repo, &space).await.unwrap();
+
+    let mut reg = OutboundOAuthRegistration::new(
+        space.id,
+        "hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-id",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("first-secret-value-alpha".to_string()))
+    .with_user_configured(true);
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+
+    let first_ct: String = {
+        let guard = db.lock().await;
+        guard
+            .connection()
+            .query_row(
+                "SELECT client_secret_encrypted FROM outbound_oauth_clients WHERE server_id = 'hubspot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // Rotate secret via save(), then clear via save() — checkpoint_wal() must
+    // flush and truncate WAL frames so the prior ciphertext does not linger in -wal.
+    reg.client_secret = Some("second-secret-value-beta".to_string());
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+
+    let wal_path = db_path.with_extension("db-wal");
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).unwrap();
+        assert!(
+            !wal_bytes
+                .windows(first_ct.len())
+                .any(|w| w == first_ct.as_bytes()),
+            "rotated ciphertext still present in WAL after save()"
+        );
+    }
+
+    reg.client_secret = None;
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).unwrap();
+        assert!(
+            wal_bytes.is_empty(),
+            "WAL should be truncated after checkpoint_wal() on clear save()"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_user_space_sync_removal_cleans_up_outbound_oauth_and_credentials() {
+    use mcpmux_core::application::UserSpaceSyncService;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let spaces_dir = temp_dir.path().join("spaces");
+    std::fs::create_dir_all(&spaces_dir).unwrap();
+
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open_in_memory().unwrap(),
+    ));
+    let key = generate_master_key().unwrap();
+    let encryptor = Arc::new(FieldEncryptor::new(&key).unwrap());
+    let space_repo = Arc::new(SqliteSpaceRepository::new(Arc::clone(&db)));
+    let installed_repo = Arc::new(SqliteInstalledServerRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+    let cred_repo = Arc::new(SqliteCredentialRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+    let oauth_repo = Arc::new(SqliteOutboundOAuthRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+
+    let space = fixtures::test_space("Sync Cleanup Space");
+    SpaceRepository::create(space_repo.as_ref(), &space)
+        .await
+        .unwrap();
+
+    let space_file = spaces_dir.join(format!("{}.json", space.id));
+    std::fs::write(
+        &space_file,
+        serde_json::json!({
+            "mcpServers": {
+                "custom-hubspot": {
+                    "url": "https://mcp.hubspot.com/"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let sync_service = UserSpaceSyncService::new(installed_repo.clone())
+        .with_credential_repo(cred_repo.clone())
+        .with_outbound_oauth_repo(oauth_repo.clone());
+
+    sync_service
+        .sync_from_file(&space.id.to_string(), &space_file)
+        .await
+        .unwrap();
+
+    // Save pre-registered OAuth credentials + token for custom-hubspot
+    let reg = OutboundOAuthRegistration::new(
+        space.id,
+        "custom-hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-sync",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("secret-must-be-cleaned-up".to_string()))
+    .with_user_configured(true);
+    OutboundOAuthRepository::save(oauth_repo.as_ref(), &reg)
+        .await
+        .unwrap();
+    CredentialRepository::save(
+        cred_repo.as_ref(),
+        &Credential::access_token(space.id, "custom-hubspot", "tok-sync", None),
+    )
+    .await
+    .unwrap();
+
+    // Remove the server from <space_id>.json and re-sync
+    std::fs::write(
+        &space_file,
+        serde_json::json!({ "mcpServers": {} }).to_string(),
+    )
+    .unwrap();
+    let result = sync_service
+        .sync_from_file(&space.id.to_string(), &space_file)
+        .await
+        .unwrap();
+    assert_eq!(result.removed, vec!["custom-hubspot".to_string()]);
+
+    assert!(
+        OutboundOAuthRepository::get(oauth_repo.as_ref(), &space.id, "custom-hubspot")
+            .await
+            .unwrap()
+            .is_none(),
+        "UserSpaceSyncService removal must delete orphaned outbound_oauth_clients row"
+    );
+    assert!(
+        CredentialRepository::get(
+            cred_repo.as_ref(),
+            &space.id,
+            "custom-hubspot",
+            &CredentialType::AccessToken,
+        )
+        .await
+        .unwrap()
+        .is_none(),
+        "UserSpaceSyncService removal must delete orphaned credentials"
+    );
+}

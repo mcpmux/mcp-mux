@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::domain::config::UserSpaceConfig;
 use crate::domain::{InstallationSource, InstalledServer, ServerDefinition};
-use crate::repository::InstalledServerRepository;
+use crate::repository::{CredentialRepository, InstalledServerRepository, OutboundOAuthRepository};
 
 /// Result of a sync operation
 #[derive(Debug, Default)]
@@ -40,12 +40,58 @@ impl SyncResult {
 /// Service for syncing user space JSON config files to InstalledServer records
 pub struct UserSpaceSyncService {
     installed_repo: Arc<dyn InstalledServerRepository>,
+    credential_repo: Option<Arc<dyn CredentialRepository>>,
+    outbound_oauth_repo: Option<Arc<dyn OutboundOAuthRepository>>,
 }
 
 impl UserSpaceSyncService {
     /// Create a new sync service
     pub fn new(installed_repo: Arc<dyn InstalledServerRepository>) -> Self {
-        Self { installed_repo }
+        Self {
+            installed_repo,
+            credential_repo: None,
+            outbound_oauth_repo: None,
+        }
+    }
+
+    /// Attach a credential repository so removed user-config servers also
+    /// purge their stored OAuth/API credentials.
+    pub fn with_credential_repo(mut self, repo: Arc<dyn CredentialRepository>) -> Self {
+        self.credential_repo = Some(repo);
+        self
+    }
+
+    /// Attach an outbound OAuth repository so removed user-config servers do
+    /// not leave orphaned pre-registered or DCR client credentials behind.
+    pub fn with_outbound_oauth_repo(mut self, repo: Arc<dyn OutboundOAuthRepository>) -> Self {
+        self.outbound_oauth_repo = Some(repo);
+        self
+    }
+
+    async fn cleanup_removed_server(&self, space_id: &str, server_id: &str) {
+        let Ok(space_uuid) = uuid::Uuid::parse_str(space_id) else {
+            return;
+        };
+        if let Some(ref cred_repo) = self.credential_repo {
+            if let Err(e) = cred_repo.delete_all(&space_uuid, server_id).await {
+                warn!(
+                    space_id = %space_id,
+                    server_id = %server_id,
+                    error = %e,
+                    "Failed to delete credentials for removed user-config server"
+                );
+            }
+        }
+        if let Some(ref oauth_repo) = self.outbound_oauth_repo {
+            if let Err(e) = oauth_repo.delete(&space_uuid, server_id).await {
+                warn!(
+                    space_id = %space_id,
+                    server_id = %server_id,
+                    error = %e,
+                    "Failed to delete outbound OAuth client for removed user-config server"
+                );
+            }
+        }
     }
 
     /// Ensure no two user-config entries normalize to the same MCP server id.
@@ -186,6 +232,8 @@ impl UserSpaceSyncService {
                 .uninstall(&stale.id)
                 .await
                 .with_context(|| format!("Failed to uninstall server: {}", stale.server_id))?;
+            self.cleanup_removed_server(&stale.space_id, &stale.server_id)
+                .await;
         }
 
         let file_server_ids: HashSet<String> = definitions.iter().map(|d| d.id.clone()).collect();
@@ -250,6 +298,8 @@ impl UserSpaceSyncService {
                     .uninstall(&existing_server.id)
                     .await
                     .with_context(|| format!("Failed to uninstall server: {}", server_id))?;
+                self.cleanup_removed_server(&existing_server.space_id, server_id)
+                    .await;
 
                 info!("Removed server no longer in config: {}", server_id);
                 result.removed.push(server_id.clone());
@@ -289,6 +339,8 @@ impl UserSpaceSyncService {
                 .uninstall(&server.id)
                 .await
                 .with_context(|| format!("Failed to uninstall server: {}", server.server_id))?;
+            self.cleanup_removed_server(&server.space_id, &server.server_id)
+                .await;
 
             info!("Removed server: {}", server.server_id);
             removed.push(server.server_id);

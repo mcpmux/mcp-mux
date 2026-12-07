@@ -1383,6 +1383,9 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
                 "hubspot": {
                     "url": "https://mcp.hubspot.com/"
                 },
+                "insecure-http": {
+                    "url": "http://mcp.example.com/mcp"
+                },
                 "local-echo": {
                     "command": "echo",
                     "args": ["hi"]
@@ -1403,7 +1406,7 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
     .await;
     assert!(imported.ok, "import failed: {:?}", imported.error);
 
-    // 3. Setting a pre-registered OAuth client on a stdio server is rejected
+    // 3. Setting OR clearing a pre-registered OAuth client on a stdio server is rejected
     let bad_stdio = call(
         &socket,
         &request_with(
@@ -1418,6 +1421,37 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
     .await;
     assert!(!bad_stdio.ok);
     assert_eq!(bad_stdio.error.unwrap().code, codes::INVALID_PARAMS);
+
+    let bad_stdio_clear = call(
+        &socket,
+        &request_with(
+            "c0",
+            "servers.oauth-client.clear",
+            serde_json::json!({
+                "server_id": "local-echo",
+            }),
+        ),
+    )
+    .await;
+    assert!(!bad_stdio_clear.ok);
+    assert_eq!(bad_stdio_clear.error.unwrap().code, codes::INVALID_PARAMS);
+
+    // 3b. Plaintext remote http:// server URL is rejected for pre-registered OAuth credentials (S1)
+    let bad_http = call(
+        &socket,
+        &request_with(
+            "s0-http",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "insecure-http",
+                "client_id": "plain-id",
+                "client_secret": "plain-secret",
+            }),
+        ),
+    )
+    .await;
+    assert!(!bad_http.ok);
+    assert_eq!(bad_http.error.unwrap().code, codes::INVALID_PARAMS);
 
     // 4. Save pre-registered credentials for HTTP server
     const SECRET: &str = "hs-ultra-secret-value-987654";
@@ -1486,7 +1520,47 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
     assert!(!exported_content.contains(SECRET));
     assert!(!exported_content.contains("hs-client-abc"));
 
-    // 6. Updating client_id without passing client_secret preserves existing encrypted secret
+    // config.export --include-secrets MUST also never leak OAuth client_secret
+    let export_with_secrets = call(
+        &socket,
+        &request_with(
+            "exp2",
+            "config.export",
+            serde_json::json!({
+                "format": "claude",
+                "server_id": "hubspot",
+                "include_secrets": true,
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        export_with_secrets.ok,
+        "config.export failed: {:?}",
+        export_with_secrets.error
+    );
+    let export_with_secrets_str = serde_json::to_string(&export_with_secrets).unwrap();
+    assert!(!export_with_secrets_str.contains(SECRET));
+
+    // 6. Changing client_id while a secret is saved without providing a new secret or
+    //    clear_client_secret=true MUST be rejected (prevents cross-app secret carryover, S2)
+    let bad_id_change = call(
+        &socket,
+        &request_with(
+            "s2-bad",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-different-app",
+            }),
+        ),
+    )
+    .await;
+    assert!(!bad_id_change.ok);
+    assert_eq!(bad_id_change.error.unwrap().code, codes::INVALID_PARAMS);
+
+    // 6b. Partial update with SAME client_id preserves BOTH encrypted secret AND
+    //     token_endpoint_auth_method (B5)
     let update_resp = call(
         &socket,
         &request_with(
@@ -1494,17 +1568,43 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
             "servers.oauth-client.set",
             serde_json::json!({
                 "server_id": "hubspot",
-                "client_id": "hs-client-rotated",
+                "client_id": "hs-client-abc",
+                "redirect_host": "127.0.0.1",
             }),
         ),
     )
     .await;
     assert!(update_resp.ok, "update failed: {:?}", update_resp.error);
     let update_data = update_resp.data.unwrap();
-    assert_eq!(update_data["client_id"], "hs-client-rotated");
+    assert_eq!(update_data["client_id"], "hs-client-abc");
     assert_eq!(update_data["has_client_secret"], true);
+    assert_eq!(
+        update_data["token_endpoint_auth_method"],
+        "client_secret_post"
+    );
+    assert_eq!(update_data["redirect_host"], "127.0.0.1");
 
-    // 7. Clearing only the secret switches to public client
+    // 7. Clearing only the secret while client_secret_post is preserved requires resetting
+    //    token_endpoint_auth_method to "auto" or "none"
+    let clear_sec_incompatible = call(
+        &socket,
+        &request_with(
+            "s3-bad",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-client-abc",
+                "clear_client_secret": true,
+            }),
+        ),
+    )
+    .await;
+    assert!(!clear_sec_incompatible.ok);
+    assert_eq!(
+        clear_sec_incompatible.error.unwrap().code,
+        codes::INVALID_PARAMS
+    );
+
     let clear_sec = call(
         &socket,
         &request_with(
@@ -1514,12 +1614,16 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
                 "server_id": "hubspot",
                 "client_id": "hs-client-rotated",
                 "clear_client_secret": true,
+                "token_endpoint_auth_method": "auto",
             }),
         ),
     )
     .await;
     assert!(clear_sec.ok, "clear secret failed: {:?}", clear_sec.error);
-    assert_eq!(clear_sec.data.unwrap()["has_client_secret"], false);
+    let clear_sec_data = clear_sec.data.unwrap();
+    assert_eq!(clear_sec_data["client_id"], "hs-client-rotated");
+    assert_eq!(clear_sec_data["has_client_secret"], false);
+    assert!(clear_sec_data["token_endpoint_auth_method"].is_null());
 
     // 8. Clearing custom client reverts to automatic CIMD/DCR discovery
     let cleared = call(

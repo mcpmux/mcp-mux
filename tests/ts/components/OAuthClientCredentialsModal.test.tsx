@@ -33,7 +33,11 @@ beforeEach(() => {
 });
 
 describe('isDcrNotSupportedError', () => {
-  it('matches DCR-not-supported gateway errors case-insensitively', () => {
+  it('matches structured code and DCR-not-supported gateway errors case-insensitively', () => {
+    expect(isDcrNotSupportedError('Client registration failed [dcr_not_supported]')).toBe(true);
+    expect(
+      isDcrNotSupportedError('HTTP 400: {"error":"registration_not_supported"}')
+    ).toBe(true);
     expect(
       isDcrNotSupportedError('Dynamic client registration not supported by authorization server')
     ).toBe(true);
@@ -139,18 +143,23 @@ describe('OAuthClientCredentialsModal', () => {
     expect(onSaved).toHaveBeenCalledWith(savedInfo, true);
   });
 
-  it('never prefills saved secret, preserves it when left blank, and supports clearing custom client', async () => {
+  it('blocks silent cross-clientId secret carryover, preserves secret on same clientId, and requires two-step clear confirmation', async () => {
     const existingInfo: ServerOAuthClientInfo = {
       ...baseInfo,
       userConfigured: true,
       clientId: 'hs-existing-id',
       hasClientSecret: true,
-      tokenEndpointAuthMethod: null,
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+    const updatedInfo: ServerOAuthClientInfo = {
+      ...existingInfo,
+      redirectHost: '127.0.0.1',
+      redirectUri: 'http://127.0.0.1:45819/oauth2redirect',
     };
 
     invokeMock.mockImplementation(async (cmd: string) => {
       if (cmd === 'get_server_oauth_client') return existingInfo;
-      if (cmd === 'set_server_oauth_client') return { ...existingInfo, clientId: 'hs-updated-id' };
+      if (cmd === 'set_server_oauth_client') return updatedInfo;
       if (cmd === 'clear_server_oauth_client') return baseInfo;
       return undefined;
     });
@@ -176,8 +185,18 @@ describe('OAuthClientCredentialsModal', () => {
     expect(secretInput.value).toBe('');
     expect(screen.getByTestId('oauth-secret-saved-badge')).toBeInTheDocument();
 
-    // Update client_id without touching secret -> keeps saved secret
-    fireEvent.change(clientIdInput, { target: { value: 'hs-updated-id' } });
+    // S2: Changing client_id without a new secret or clearSecret is blocked
+    fireEvent.change(clientIdInput, { target: { value: 'hs-different-app' } });
+    expect(screen.getByTestId('oauth-client-id-changed-secret-hint')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+    expect(await screen.findByTestId('oauth-client-modal-error')).toHaveTextContent(
+      'Client ID changed while a secret is saved'
+    );
+    expect(invokeMock).toHaveBeenCalledTimes(1); // Only initial GET
+
+    // Keeping SAME client_id while updating redirectHost preserves the saved secret
+    fireEvent.change(clientIdInput, { target: { value: 'hs-existing-id' } });
+    fireEvent.click(screen.getByTestId('oauth-redirect-host-ip'));
     fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
 
     await waitFor(() =>
@@ -185,18 +204,22 @@ describe('OAuthClientCredentialsModal', () => {
         spaceId: 'space-1',
         serverId: 'hubspot',
         request: {
-          clientId: 'hs-updated-id',
+          clientId: 'hs-existing-id',
           clientSecret: undefined,
           clearClientSecret: false,
-          tokenEndpointAuthMethod: null,
-          redirectHost: 'localhost',
+          tokenEndpointAuthMethod: 'client_secret_post',
+          redirectHost: '127.0.0.1',
         },
       })
     );
-    expect(onSaved).toHaveBeenCalledWith({ ...existingInfo, clientId: 'hs-updated-id' }, false);
+    expect(onSaved).toHaveBeenCalledWith(updatedInfo, false);
 
-    // Clear custom client reverts to CIMD/DCR
+    // Two-step confirmation on destructive Clear Custom Client
     fireEvent.click(screen.getByTestId('oauth-clear-custom-client-btn'));
+    expect(onCleared).not.toHaveBeenCalled();
+    expect(screen.getByTestId('oauth-confirm-clear-custom-client-btn')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId('oauth-confirm-clear-custom-client-btn'));
+
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith('clear_server_oauth_client', {
         spaceId: 'space-1',
@@ -206,7 +229,37 @@ describe('OAuthClientCredentialsModal', () => {
     expect(onCleared).toHaveBeenCalled();
   });
 
-  it('validates incompatible auth method and secret combinations before calling backend', async () => {
+  it('auto-checks clearSecret and disables secret input when selecting auth method none', async () => {
+    const existingInfo: ServerOAuthClientInfo = {
+      ...baseInfo,
+      userConfigured: true,
+      clientId: 'hs-existing-id',
+      hasClientSecret: true,
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+    invokeMock.mockResolvedValueOnce(existingInfo);
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    const methodSelect = await screen.findByTestId('oauth-auth-method-select');
+    const secretInput = screen.getByTestId('oauth-client-secret-input') as HTMLInputElement;
+    const clearCheckbox = screen.getByTestId('oauth-clear-secret-checkbox') as HTMLInputElement;
+
+    fireEvent.change(methodSelect, { target: { value: 'none' } });
+    expect(clearCheckbox.checked).toBe(true);
+    expect(secretInput.disabled).toBe(true);
+  });
+
+  it('rejects whitespace-only secret and incompatible auth method combinations before backend call', async () => {
     invokeMock.mockResolvedValueOnce(baseInfo);
 
     render(
@@ -223,6 +276,18 @@ describe('OAuthClientCredentialsModal', () => {
     fireEvent.change(await screen.findByTestId('oauth-client-id-input'), {
       target: { value: 'hs-client-123' },
     });
+    fireEvent.change(screen.getByTestId('oauth-client-secret-input'), {
+      target: { value: '    ' },
+    });
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+
+    expect(await screen.findByTestId('oauth-client-modal-error')).toHaveTextContent(
+      'Client Secret cannot be whitespace only.'
+    );
+
+    fireEvent.change(screen.getByTestId('oauth-client-secret-input'), {
+      target: { value: '' },
+    });
     fireEvent.change(screen.getByTestId('oauth-auth-method-select'), {
       target: { value: 'client_secret_post' },
     });
@@ -231,6 +296,79 @@ describe('OAuthClientCredentialsModal', () => {
     expect(await screen.findByTestId('oauth-client-modal-error')).toHaveTextContent(
       'A Client Secret is required when using client_secret_post.'
     );
-    expect(invokeMock).toHaveBeenCalledTimes(1); // Only initial GET
+    expect(invokeMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('shows load error with Retry button instead of an editable form when initial fetch fails', async () => {
+    invokeMock
+      .mockRejectedValueOnce(new Error('database temporarily busy'))
+      .mockResolvedValueOnce(baseInfo);
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByTestId('oauth-client-load-error')).toHaveTextContent(
+      'database temporarily busy'
+    );
+    expect(screen.getByTestId('oauth-client-save-btn')).toBeDisabled();
+
+    fireEvent.click(screen.getByTestId('oauth-client-retry-load-btn'));
+    expect(await screen.findByTestId('oauth-redirect-uri-value')).toHaveTextContent(
+      'http://localhost:45819/oauth2redirect'
+    );
+  });
+
+  it('surfaces clipboard failures and resets stale info when switching Space', async () => {
+    writeTextMock.mockRejectedValueOnce(new Error('Clipboard unavailable'));
+    invokeMock
+      .mockResolvedValueOnce({
+        ...baseInfo,
+        userConfigured: true,
+        clientId: 'space-a-client',
+        hasClientSecret: true,
+      })
+      .mockRejectedValueOnce(new Error('Space B unavailable'));
+
+    const { rerender } = render(
+      <OAuthClientCredentialsModal
+        spaceId="space-a"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByTestId('oauth-client-id-input')).toHaveValue('space-a-client');
+    fireEvent.click(screen.getByTestId('oauth-copy-redirect-btn'));
+    expect(await screen.findByTestId('oauth-client-modal-error')).toHaveTextContent(
+      'Clipboard unavailable'
+    );
+
+    // Switch Space while modal stays mounted: Space A info must be cleared immediately
+    rerender(
+      <OAuthClientCredentialsModal
+        spaceId="space-b"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    expect(await screen.findByTestId('oauth-client-load-error')).toHaveTextContent(
+      'Space B unavailable'
+    );
+    expect(screen.queryByTestId('oauth-client-id-input')).not.toBeInTheDocument();
   });
 });

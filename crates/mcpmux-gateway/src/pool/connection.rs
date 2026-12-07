@@ -269,13 +269,15 @@ impl ConnectionService {
                 }
             }
             TransportConnectResult::OAuthRequired { server_url } => {
-                // Log OAuth requirement to server log
+                // Log OAuth requirement to server log (redact URL query/fragment/userinfo)
                 self.log_connection_event(
                     &space_id,
                     server_id,
                     mcpmux_core::LogLevel::Info,
                     "OAuth authentication required - waiting for user authorization",
-                    Some(serde_json::json!({ "server_url": server_url })),
+                    Some(serde_json::json!({
+                        "server_url": mcpmux_core::log_redact::url_for_log(&server_url)
+                    })),
                 )
                 .await;
 

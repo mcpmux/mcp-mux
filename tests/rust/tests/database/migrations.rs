@@ -336,6 +336,65 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
     assert_eq!(user_configured, 0);
 }
 
+/// Upgrading a database that already ran PR #299's migration 027 (`credential_profiles`)
+/// must apply migration 028 (`outbound_oauth_user_configured`), preserving existing
+/// credential profiles and setting `user_configured = 0` on existing OAuth clients.
+#[test]
+fn test_028_upgrade_from_027_preserves_credential_profiles_and_oauth_clients() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mcpmux.db");
+
+    {
+        let db = Database::open(&path).expect("open");
+        db.connection()
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 28;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 INSERT INTO spaces (id, name, created_at, updated_at)
+                     VALUES ('space-27', 'V27 Space', datetime('now'), datetime('now'));
+                 INSERT INTO credential_profiles (id, name, server_id, values_encrypted, created_at, updated_at)
+                     VALUES ('prof-1', 'Work Profile', 'github', 'enc-blob', datetime('now'), datetime('now'));
+                 INSERT INTO outbound_oauth_clients
+                     (id, space_id, server_id, server_url, client_id, redirect_uri, created_at, updated_at)
+                     VALUES ('reg-27', 'space-27', 'cloudflare', 'https://mcp.cloudflare.com/', 'dcr-id',
+                             'http://127.0.0.1:45819/oauth2redirect', datetime('now'), datetime('now'));",
+            )
+            .expect("roll back to v27 schema and seed rows");
+        assert!(!column_exists(
+            &db,
+            "outbound_oauth_clients",
+            "user_configured"
+        ));
+    }
+
+    let db = Database::open(&path).expect("reopen DB to apply migration 028");
+    assert!(column_exists(
+        &db,
+        "outbound_oauth_clients",
+        "user_configured"
+    ));
+
+    let profile_name: String = db
+        .connection()
+        .query_row(
+            "SELECT name FROM credential_profiles WHERE id = 'prof-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v27 credential profile survives upgrade");
+    assert_eq!(profile_name, "Work Profile");
+
+    let user_configured: i64 = db
+        .connection()
+        .query_row(
+            "SELECT user_configured FROM outbound_oauth_clients WHERE id = 'reg-27'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("existing OAuth registration survives upgrade");
+    assert_eq!(user_configured, 0);
+}
+
 fn starter_auto_include(db: &Database) -> bool {
     db.connection()
         .query_row(

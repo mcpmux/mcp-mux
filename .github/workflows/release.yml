@@ -168,7 +168,19 @@ jobs:
           if CL=$(gh api "repos/${{ github.repository }}/contents/CHANGELOG.md?ref=${BOT_BRANCH}" --jq '.content' 2>/dev/null); then
             # Extract the top (pending) version section: from the first "## "
             # header up to, but not including, the next one.
-            SECTION=$(printf '%s' "$CL" | base64 -d | awk '/^## /{c++} c==2{exit} c>=1{print}')
+            #
+            # Neither step may run in a pipe that a consumer can close early.
+            # awk exits at the second "## " header, which closes the pipe on
+            # whatever feeds it and kills that writer with SIGPIPE
+            # ("base64: Broken pipe"). Under `set -euo pipefail` that broken
+            # pipe aborts the whole step, so the draft pre-release is never
+            # created and the Release workflow fails.
+            #
+            # So: decode into a variable, then hand awk a here-string. A
+            # here-string is a temp file, not a pipe — nothing can close it
+            # early, and both steps complete normally.
+            DECODED=$(printf '%s' "$CL" | base64 -d)
+            SECTION=$(awk '/^## /{c++} c==2{exit} c>=1{print}' <<< "$DECODED")
             if [ -n "$SECTION" ]; then
               # The section carries release-please's own "## [version] (date)"
               # header + grouped Features/Bug Fixes — same as the stable notes.

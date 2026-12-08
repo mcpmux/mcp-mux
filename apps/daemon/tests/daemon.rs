@@ -1812,3 +1812,47 @@ async fn attach_mode_repositories_match_local_behaviour() {
     }
     let _ = child.wait();
 }
+
+/// A desktop attached over `SharedControlClient` must survive a daemon
+/// restart. The request channel used to stay dead after the daemon was
+/// replaced, so every call failed with a broken pipe until the app restarted.
+#[tokio::test]
+async fn attach_client_reconnects_after_daemon_restart() {
+    use mcpmux_control_client::SharedControlClient;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut first, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    let client = SharedControlClient::connect(None, Some(socket.as_path()))
+        .await
+        .expect("connect to the daemon");
+
+    let status: serde_json::Value = client
+        .call(mcpmux_control::Method::Status, serde_json::json!({}))
+        .await
+        .expect("first status call");
+    assert!(status.is_object());
+
+    // Stop the daemon: the client's socket is now dead.
+    unsafe {
+        libc::kill(first.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = first.wait();
+
+    // Start a fresh daemon on the same data dir + runtime dir (same socket).
+    let (mut second, _port2) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+
+    // The same client must transparently reconnect and succeed.
+    let status: serde_json::Value = client
+        .call(mcpmux_control::Method::Status, serde_json::json!({}))
+        .await
+        .expect("status call must recover after the daemon restart");
+    assert!(status.is_object());
+
+    unsafe {
+        libc::kill(second.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = second.wait();
+}

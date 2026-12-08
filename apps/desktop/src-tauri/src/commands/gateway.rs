@@ -918,7 +918,10 @@ pub(crate) async fn daemon_gateway_status(
             serde_json::json!({}),
         )
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| {
+            warn!("[Gateway] daemon status call failed: {e}");
+            e.to_string()
+        })
 }
 
 /// Get gateway status, optionally scoped to a specific space
@@ -933,6 +936,10 @@ pub async fn get_gateway_status(
     // source of truth. The desktop has no local gateway state to report.
     if app_state.is_attached() {
         let status = daemon_gateway_status(&app_state).await?;
+        info!(
+            "[Gateway] attach status from daemon: {} (port {})",
+            status.gateway_url, status.port
+        );
         return Ok(GatewayStatus {
             running: true,
             url: Some(status.gateway_url),
@@ -1181,8 +1188,19 @@ pub async fn start_gateway(
 #[tauri::command]
 pub async fn stop_gateway(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // Attached: the gateway is a task inside the daemon, not in this process.
+    if app_state.is_attached() {
+        return Err(
+            "The MCP gateway runs inside the McpMux daemon. Stop the daemon to stop the \
+             gateway (e.g. `~/bin/mcpmux-start.sh stop`, or stop the com.mcpmux.daemon \
+             LaunchAgent)."
+                .to_string(),
+        );
+    }
+
     // Take the handle out under the lock, then drop the guard BEFORE
     // awaiting the shutdown — otherwise the lock is held for up to 2s
     // and every concurrent status query blocks.
@@ -1237,6 +1255,17 @@ pub async fn get_gateway_port_settings(
     app_state: State<'_, AppState>,
 ) -> Result<GatewayPortSettings, String> {
     let configured_port = app_state.gateway_port_service().load_persisted_port().await;
+
+    // In the attached mode the daemon owns the listener, so the active port is
+    // whatever the daemon reports, not the local (never-started) gateway.
+    if app_state.is_attached() {
+        let active_port = daemon_gateway_status(&app_state).await.ok().map(|s| s.port);
+        return Ok(GatewayPortSettings {
+            configured_port,
+            default_port: mcpmux_core::DEFAULT_GATEWAY_PORT,
+            active_port,
+        });
+    }
 
     let active_port = {
         let state = gateway_state.read().await;
@@ -1554,6 +1583,14 @@ pub async fn restart_gateway(
     app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
+    if app_state.is_attached() {
+        return Err(
+            "The MCP gateway runs inside the McpMux daemon. Restart the daemon to restart the \
+             gateway."
+                .to_string(),
+        );
+    }
+
     info!("[Gateway] Restart requested — tearing down current state");
     // Take handle out under lock; drop lock before awaiting shutdown so
     // start_gateway below can re-acquire it.

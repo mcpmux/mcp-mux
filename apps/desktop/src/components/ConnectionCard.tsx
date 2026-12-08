@@ -31,10 +31,13 @@ export function ConnectionCard() {
   const setPendingSettingsSection = useSetPendingSettingsSection();
   const gatewayControl = useGatewayControl();
 
-  const [status, setStatus] = useState<{ running: boolean; url: string | null }>({
-    running: false,
-    url: null,
-  });
+  const [status, setStatus] = useState<{ running: boolean; url: string | null; managed: boolean }>(
+    {
+      running: false,
+      url: null,
+      managed: false,
+    }
+  );
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const authRequired = useGatewayAuthRequired();
   const [copied, setCopied] = useState(false);
@@ -48,7 +51,11 @@ export function ConnectionCard() {
   const reloadStatus = useCallback(async () => {
     try {
       const s = await getGatewayStatus(viewSpace?.id);
-      setStatus({ running: s.running, url: s.url });
+      setStatus({
+        running: s.running,
+        url: s.url,
+        managed: s.managed_by_daemon === true,
+      });
     } catch {
       /* keep previous status */
     }
@@ -71,10 +78,10 @@ export function ConnectionCard() {
   // Live gateway state — no polling, driven by the event bus.
   useGatewayEvents((payload) => {
     if (payload.action === 'started') {
-      setStatus({ running: true, url: payload.url || null });
+      setStatus((s) => ({ ...s, running: true, url: payload.url || null }));
       reloadApprovals();
     } else if (payload.action === 'stopped') {
-      setStatus({ running: false, url: null });
+      setStatus((s) => ({ ...s, running: false, url: null }));
     }
   });
 
@@ -94,11 +101,11 @@ export function ConnectionCard() {
     try {
       if (status.running) {
         await stopGateway();
-        setStatus({ running: false, url: null });
+        setStatus((s) => ({ ...s, running: false, url: null }));
       } else {
         const outcome = await gatewayControl.start();
         if (outcome.status !== 'cancelled') {
-          setStatus({ running: true, url: outcome.url });
+          setStatus((s) => ({ ...s, running: true, url: outcome.url }));
         }
       }
     } catch (e) {
@@ -138,15 +145,17 @@ export function ConnectionCard() {
                 {status.running && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--border-subtle))] bg-[rgb(var(--surface))] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[rgb(var(--muted))]">
                     <Lock className="h-2.5 w-2.5" />
-                    {isPublicEndpoint ? 'Public tunnel' : 'Local only'}
+                    {status.managed ? 'Daemon' : isPublicEndpoint ? 'Public tunnel' : 'Local only'}
                   </span>
                 )}
               </div>
               <p className="mt-0.5 truncate text-xs text-[rgb(var(--muted))]">
                 {status.running
-                  ? isPublicEndpoint
-                    ? 'Advertising the public tunnel endpoint for remote MCP clients.'
-                    : 'Accepting IDE connections on this device.'
+                  ? status.managed
+                    ? 'Served by the McpMux daemon on this Mac. Manage it outside the app.'
+                    : isPublicEndpoint
+                      ? 'Advertising the public tunnel endpoint for remote MCP clients.'
+                      : 'Accepting IDE connections on this device.'
                   : 'Start the gateway to let IDEs connect through McpMux.'}
               </p>
             </div>
@@ -155,7 +164,12 @@ export function ConnectionCard() {
             variant={status.running ? 'secondary' : 'primary'}
             size="sm"
             onClick={handleToggle}
-            disabled={busy}
+            disabled={busy || status.managed}
+            title={
+              status.managed
+                ? 'The MCP gateway runs inside the McpMux daemon. Stop or restart the daemon to change it.'
+                : undefined
+            }
             data-testid="gateway-toggle-btn"
           >
             {busy ? (
@@ -163,7 +177,7 @@ export function ConnectionCard() {
             ) : (
               <Power className="h-3.5 w-3.5" />
             )}
-            {status.running ? 'Stop' : 'Start'}
+            {status.managed ? 'Managed' : status.running ? 'Stop' : 'Start'}
           </Button>
         </div>
 

@@ -28,6 +28,9 @@ pub struct GatewayStatus {
     pub active_sessions: usize,
     /// Number of connected backend servers
     pub connected_backends: usize,
+    /// True when the gateway lives inside the McpMux daemon (attached mode),
+    /// so this process cannot start or stop it.
+    pub managed_by_daemon: bool,
 }
 
 /// Backend server status (from pool)
@@ -945,6 +948,7 @@ pub async fn get_gateway_status(
             url: Some(status.gateway_url),
             active_sessions: 0,
             connected_backends: status.connected_servers as usize,
+            managed_by_daemon: true,
         });
     }
 
@@ -985,6 +989,7 @@ pub async fn get_gateway_status(
         url: state.url.clone(),
         active_sessions,
         connected_backends,
+        managed_by_daemon: false,
     })
 }
 

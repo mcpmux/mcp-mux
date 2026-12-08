@@ -1049,7 +1049,7 @@ pub async fn start_gateway(
     // In the attached mode the daemon owns the gateway. Start the daemon
     // service and wait for it to answer.
     if app_state.is_attached() {
-        crate::commands::service::start()?;
+        crate::commands::service::start(Some(app_state.data_dir()))?;
         let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
         return Ok(status.gateway_url);
     }
@@ -1226,7 +1226,7 @@ pub async fn stop_gateway(
     // Attached: the gateway is a task inside the daemon, so stopping the
     // gateway means stopping the daemon service.
     if app_state.is_attached() {
-        return crate::commands::service::stop();
+        return crate::commands::service::stop(Some(app_state.data_dir()));
     }
 
     // Take the handle out under the lock, then drop the guard BEFORE
@@ -1612,7 +1612,7 @@ pub async fn restart_gateway(
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     if app_state.is_attached() {
-        crate::commands::service::restart()?;
+        crate::commands::service::restart(Some(app_state.data_dir()))?;
         let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
         return Ok(status.gateway_url);
     }

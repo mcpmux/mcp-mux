@@ -927,6 +927,35 @@ pub(crate) async fn daemon_gateway_status(
         })
 }
 
+/// Poll the daemon until it answers, up to `timeout`. Used after starting or
+/// restarting the daemon service from the UI.
+async fn wait_for_daemon(
+    app_state: &AppState,
+    timeout: std::time::Duration,
+) -> Result<mcpmux_control::DaemonStatus, String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match client
+            .call_typed::<mcpmux_control::DaemonStatus>(
+                mcpmux_control::Method::Status,
+                serde_json::json!({}),
+            )
+            .await
+        {
+            Ok(status) => return Ok(status),
+            Err(e) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!("the McpMux daemon did not answer yet: {e}"));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            }
+        }
+    }
+}
+
 /// Get gateway status, optionally scoped to a specific space
 #[tauri::command]
 pub async fn get_gateway_status(
@@ -1017,14 +1046,12 @@ pub async fn start_gateway(
 ) -> Result<String, String> {
     let mut state = gateway_state.write().await;
 
-    // In the attached mode the daemon owns the gateway. Starting a second
-    // one here would fight it for the port and split the server registry
-    // the clients see.
+    // In the attached mode the daemon owns the gateway. Start the daemon
+    // service and wait for it to answer.
     if app_state.is_attached() {
-        return Err(
-            "the gateway is managed by the McpMux daemon; start or stop it with the daemon"
-                .to_string(),
-        );
+        crate::commands::service::start()?;
+        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
+        return Ok(status.gateway_url);
     }
 
     if state.running {
@@ -1196,14 +1223,10 @@ pub async fn stop_gateway(
     app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
-    // Attached: the gateway is a task inside the daemon, not in this process.
+    // Attached: the gateway is a task inside the daemon, so stopping the
+    // gateway means stopping the daemon service.
     if app_state.is_attached() {
-        return Err(
-            "The MCP gateway runs inside the McpMux daemon. Stop the daemon to stop the \
-             gateway (e.g. `~/bin/mcpmux-start.sh stop`, or stop the com.mcpmux.daemon \
-             LaunchAgent)."
-                .to_string(),
-        );
+        return crate::commands::service::stop();
     }
 
     // Take the handle out under the lock, then drop the guard BEFORE
@@ -1589,11 +1612,9 @@ pub async fn restart_gateway(
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     if app_state.is_attached() {
-        return Err(
-            "The MCP gateway runs inside the McpMux daemon. Restart the daemon to restart the \
-             gateway."
-                .to_string(),
-        );
+        crate::commands::service::restart()?;
+        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
+        return Ok(status.gateway_url);
     }
 
     info!("[Gateway] Restart requested — tearing down current state");

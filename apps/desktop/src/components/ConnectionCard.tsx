@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Bell, Check, Copy, Loader2, Lock, Power, Sliders } from 'lucide-react';
+import { ArrowRight, Bell, Check, Copy, Loader2, Lock, Power, RefreshCw, Sliders } from 'lucide-react';
 import { Card, Button } from '@mcpmux/ui';
 import { useViewSpace, useNavigateTo, useSetPendingSettingsSection } from '@/stores';
 import { useGatewayControl } from '@/features/gateway/useGatewayControl';
 import { useGatewayEvents } from '@/hooks/useDomainEvents';
-import { getGatewayStatus, listOAuthClients, stopGateway } from '@/lib/api/gateway';
+import { getGatewayStatus, listOAuthClients, restartGateway, startGateway, stopGateway } from '@/lib/api/gateway';
+import { getServiceStatus, type ServiceStatus } from '@/lib/api/service';
 import { ConnectIDEsGrid } from './ConnectIDEs';
 import { useGatewayAuthRequired } from '@/hooks/useGatewayAuthRequired';
 
@@ -42,6 +43,9 @@ export function ConnectionCard() {
   const authRequired = useGatewayAuthRequired();
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [service, setService] = useState<ServiceStatus | null>(null);
+
+  const serviceDriven = Boolean(service?.configured && service?.attached);
 
   const displayUrl = status.url ?? FALLBACK_URL;
   const mcpUrl = `${displayUrl}/mcp`;
@@ -49,6 +53,20 @@ export function ConnectionCard() {
   const isPublicEndpoint = displayUrl.startsWith('https://');
 
   const reloadStatus = useCallback(async () => {
+    // In attached mode the daemon service is the source of truth for whether
+    // the gateway is up: launchctl knows even when the control socket is down.
+    const svc = await getServiceStatus().catch(() => null);
+    setService(svc);
+    if (svc?.configured && svc.attached) {
+      let url: string | null = null;
+      if (svc.running) {
+        url = await getGatewayStatus(viewSpace?.id)
+          .then((s) => s.url)
+          .catch(() => null);
+      }
+      setStatus({ running: svc.running, url, managed: true });
+      return;
+    }
     try {
       const s = await getGatewayStatus(viewSpace?.id);
       setStatus({
@@ -99,6 +117,17 @@ export function ConnectionCard() {
     if (busy) return;
     setBusy(true);
     try {
+      if (serviceDriven) {
+        // The gateway is the daemon's; stopping/starting it means stopping or
+        // starting the daemon service.
+        if (status.running) {
+          await stopGateway();
+        } else {
+          await startGateway();
+        }
+        await reloadStatus();
+        return;
+      }
       if (status.running) {
         await stopGateway();
         setStatus((s) => ({ ...s, running: false, url: null }));
@@ -110,6 +139,19 @@ export function ConnectionCard() {
       }
     } catch (e) {
       console.error('[ConnectionCard] toggle failed', e);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestartService = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await restartGateway();
+      await reloadStatus();
+    } catch (e) {
+      console.error('[ConnectionCard] restart service failed', e);
     } finally {
       setBusy(false);
     }
@@ -151,34 +193,59 @@ export function ConnectionCard() {
               </div>
               <p className="mt-0.5 truncate text-xs text-[rgb(var(--muted))]">
                 {status.running
-                  ? status.managed
-                    ? 'Served by the McpMux daemon on this Mac. Manage it outside the app.'
+                  ? serviceDriven || status.managed
+                    ? 'Served by the McpMux daemon on this Mac. Use Restart after changing the port.'
                     : isPublicEndpoint
                       ? 'Advertising the public tunnel endpoint for remote MCP clients.'
                       : 'Accepting IDE connections on this device.'
-                  : 'Start the gateway to let IDEs connect through McpMux.'}
+                  : serviceDriven
+                    ? 'The McpMux service is stopped. Start it to serve IDE and CLI clients.'
+                    : 'Start the gateway to let IDEs connect through McpMux.'}
               </p>
             </div>
           </div>
-          <Button
-            variant={status.running ? 'secondary' : 'primary'}
-            size="sm"
-            onClick={handleToggle}
-            disabled={busy || status.managed}
-            title={
-              status.managed
-                ? 'The MCP gateway runs inside the McpMux daemon. Stop or restart the daemon to change it.'
-                : undefined
-            }
-            data-testid="gateway-toggle-btn"
-          >
-            {busy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Power className="h-3.5 w-3.5" />
+          <div className="flex items-center gap-2">
+            {serviceDriven && status.running && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleRestartService}
+                disabled={busy}
+                title="Restart the McpMux daemon so it picks up settings like the port"
+                data-testid="gateway-restart-service-btn"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Restart
+              </Button>
             )}
-            {status.managed ? 'Managed' : status.running ? 'Stop' : 'Start'}
-          </Button>
+            <Button
+              variant={status.running ? 'secondary' : 'primary'}
+              size="sm"
+              onClick={handleToggle}
+              disabled={busy || (status.managed && !serviceDriven)}
+              title={
+                status.managed && !serviceDriven
+                  ? 'The MCP gateway runs inside the McpMux daemon. Stop or restart the daemon to change it.'
+                  : undefined
+              }
+              data-testid="gateway-toggle-btn"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Power className="h-3.5 w-3.5" />
+              )}
+              {serviceDriven
+                ? status.running
+                  ? 'Stop service'
+                  : 'Start service'
+                : status.managed
+                  ? 'Managed'
+                  : status.running
+                    ? 'Stop'
+                    : 'Start'}
+            </Button>
+          </div>
         </div>
 
         <div className="space-y-5 px-6 py-5">

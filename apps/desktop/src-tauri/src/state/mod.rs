@@ -137,35 +137,29 @@ impl AppState {
     /// The repositories built here all talk to the daemon over the control
     /// protocol, so the daemon remains the only writer of the database.
     pub fn attach(data_dir: Option<&Path>, socket: Option<&Path>) -> anyhow::Result<Self> {
-        let client = tauri::async_runtime::block_on(async {
-            mcpmux_control_client::SharedControlClient::connect(data_dir, socket).await
-        })?;
-
-        let remote = mcpmux_control_client::repositories::Remote::new(client.clone());
-
-        // The daemon owns the data directory. When the caller did not say
-        // which one, ask the daemon: the path is part of its own resolution
-        // and guessing it would point the app at the wrong place.
+        // Resolve the data directory first. In attached mode the app must start
+        // even while the daemon is stopped (so the UI can offer to start it),
+        // so we cannot ask the daemon for its data dir here — it may be down.
         let resolved_data_dir = match data_dir {
             Some(dir) => dir.to_path_buf(),
-            None => tauri::async_runtime::block_on(async {
-                client
-                    .call_typed::<serde_json::Value>(
-                        mcpmux_control::Method::Status,
-                        serde_json::json!({}),
+            None => std::env::var_os("MCPMUX_DATA_DIR")
+                .map(PathBuf::from)
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "the daemon's data directory is required; set MCPMUX_ATTACH to it or \
+                         pass MCPMUX_DATA_DIR"
                     )
-                    .await
-                    .ok()
-                    .and_then(|v| {
-                        v.get("data_dir")
-                            .and_then(|d| d.as_str())
-                            .map(PathBuf::from)
-                    })
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!("cannot determine the daemon's data directory; pass one explicitly")
-            })?,
+                })?,
         };
+
+        // Lazy connection: dials on first use. The app keeps running while the
+        // daemon is stopped and reconnects once it is started again.
+        let client = mcpmux_control_client::SharedControlClient::connect_lazy(
+            Some(&resolved_data_dir),
+            socket,
+        )?;
+
+        let remote = mcpmux_control_client::repositories::Remote::new(client.clone());
 
         let spaces_dir = resolved_data_dir.join("spaces");
 

@@ -30,32 +30,61 @@ use crate::{resolve_socket_path, ControlClient};
 /// Shared handle to a running daemon's control endpoint.
 pub struct SharedControlClient {
     /// Serializes management calls: the request half is one channel.
-    requests: Mutex<ControlClient>,
-    /// Path used to open the event connection; kept so the subscriber can
-    /// dial the daemon again after a reconnect.
+    ///
+    /// `None` when the client has not dialed yet (or the daemon went away).
+    /// This lets the desktop start while the daemon is stopped and reconnect
+    /// on the next call.
+    requests: Mutex<Option<ControlClient>>,
+    /// Path used to open the connection; kept so the client can dial the
+    /// daemon again after a restart or after the daemon was started from the
+    /// desktop.
     socket: std::path::PathBuf,
 }
 
 impl SharedControlClient {
     /// Connect to the daemon and keep the connection for management calls.
     pub async fn connect(data_dir: Option<&Path>, socket: Option<&Path>) -> Result<Arc<Self>> {
-        let client = ControlClient::connect(data_dir, socket).await?;
         let socket = resolve_socket_path(data_dir, socket)?;
+        let client = ControlClient::connect(None, Some(socket.as_path())).await?;
         Ok(Arc::new(Self {
-            requests: Mutex::new(client),
+            requests: Mutex::new(Some(client)),
             socket,
         }))
     }
 
+    /// Build a client that dials on first use instead of now.
+    ///
+    /// This is what the desktop uses in attached mode: the app must start even
+    /// when the daemon is stopped (so the UI can offer to start it), and every
+    /// call simply fails until the daemon is reachable.
+    pub fn connect_lazy(data_dir: Option<&Path>, socket: Option<&Path>) -> Result<Arc<Self>> {
+        let socket = resolve_socket_path(data_dir, socket)?;
+        Ok(Arc::new(Self {
+            requests: Mutex::new(None),
+            socket,
+        }))
+    }
+
+    /// The control endpoint this client dials.
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+
     /// Issue one management call and return the raw payload.
     ///
-    /// If the daemon restarted, the persistent connection is dead and every
-    /// call would fail with a broken pipe. Detect that, dial a fresh
-    /// connection and retry once, so the desktop recovers on its own instead
-    /// of staying broken until the app is relaunched.
+    /// Dials the daemon on first use. If the connection dies (daemon
+    /// restarted, or was stopped and started), it reconnects and retries once,
+    /// so the desktop recovers on its own instead of staying broken until the
+    /// app is relaunched.
     pub async fn call(&self, method: Method, params: impl Serialize) -> Result<serde_json::Value> {
         let params = serde_json::to_value(params)?;
-        let mut client = self.requests.lock().await;
+        let mut guard = self.requests.lock().await;
+
+        if guard.is_none() {
+            *guard = Some(ControlClient::connect(None, Some(self.socket.as_path())).await?);
+        }
+
+        let client = guard.as_mut().expect("client was just dialed");
         match client.call(method, &params).await {
             Ok(value) => Ok(value),
             Err(err) if is_transport_error(&err) => {
@@ -64,8 +93,14 @@ impl SharedControlClient {
                 // a control call failing this way almost always means the
                 // socket was already gone, and the alternative is a desktop
                 // that stays broken after every daemon restart.
-                *client = ControlClient::connect(None, Some(self.socket.as_path())).await?;
-                client.call(method, &params).await
+                *guard = None;
+                let mut fresh = ControlClient::connect(None, Some(self.socket.as_path())).await?;
+                let result = fresh.call(method, &params).await;
+                *guard = match &result {
+                    Err(e) if is_transport_error(e) => None,
+                    _ => Some(fresh),
+                };
+                result
             }
             Err(err) => Err(err),
         }

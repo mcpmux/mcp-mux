@@ -5,6 +5,7 @@ import {
   restartGateway,
   parsePortInUseError,
 } from '@/lib/api/gateway';
+import { getServiceStatus } from '@/lib/api/service';
 
 /**
  * Shape of the outcome returned by start/restart helpers.
@@ -44,6 +45,20 @@ export function useGatewayControl() {
     invoker: (allowFallback: boolean) => Promise<string>,
     probePort?: number
   ): Promise<GatewayStartOutcome> => {
+    // Attached: the gateway is the daemon's. Its port is in use by the daemon
+    // itself, so the free-port probe would wrongly prompt. Start/restart the
+    // service directly.
+    const svc = await getServiceStatus().catch(() => null);
+    if (svc?.attached && svc.configured) {
+      const url = await invoker(false);
+      return {
+        status: 'started',
+        url,
+        port: parsePortFromUrl(url) ?? probePort ?? 0,
+        fellBackToDynamic: false,
+      };
+    }
+
     console.log('[Gateway] probeGatewayStart({port:', probePort, '})');
     const probe = await probeGatewayStart(probePort);
     console.log('[Gateway] probe result:', probe);

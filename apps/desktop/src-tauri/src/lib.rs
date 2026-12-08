@@ -1051,6 +1051,11 @@ pub fn run() {
             commands::start_gateway,
             commands::stop_gateway,
             commands::restart_gateway,
+            // McpMux service (daemon) control
+            commands::service_status,
+            commands::service_start,
+            commands::service_stop,
+            commands::service_restart,
             commands::generate_gateway_config,
             commands::connect_server,
             commands::disconnect_server,

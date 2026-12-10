@@ -489,8 +489,7 @@ fn resolve_cli_client_secret(
     prompt: bool,
 ) -> Result<Option<zeroize::Zeroizing<String>>> {
     if from_stdin {
-        let mut stdin = std::io::stdin().lock();
-        return Ok(Some(read_secret_from_reader(&mut stdin)?));
+        return Ok(Some(read_secret_from_stdin()?));
     }
     if let Some(var_name) = from_env {
         let raw = zeroize::Zeroizing::new(
@@ -507,6 +506,41 @@ fn resolve_cli_client_secret(
         return Ok(Some(prompt_secret_no_echo()?));
     }
     Ok(None)
+}
+
+/// Read the secret from stdin through a duplicate of its descriptor, so it
+/// never passes through std's process-wide stdin buffer, which is never
+/// wiped. (A Windows console keeps std's reader, which decodes console
+/// input; piped input is read directly there too.)
+fn read_secret_from_stdin() -> Result<zeroize::Zeroizing<String>> {
+    let stdin = std::io::stdin();
+    #[cfg(unix)]
+    let direct = {
+        use std::os::fd::AsFd;
+        stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from)
+    };
+    #[cfg(windows)]
+    let direct = if stdin.is_terminal() {
+        None
+    } else {
+        use std::os::windows::io::AsHandle;
+        stdin
+            .as_handle()
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let direct: Option<std::fs::File> = None;
+
+    match direct {
+        Some(mut file) => read_secret_from_reader(&mut file),
+        None => read_secret_from_reader(&mut stdin.lock()),
+    }
 }
 
 fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::Zeroizing<String>> {
@@ -777,10 +811,10 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
 
     // Sized for the capped input, so reading never reallocates.
     let mut input = zeroize::Zeroizing::new(String::with_capacity(MAX_SECRET_INPUT_BYTES + 1));
-    let mut locked = std::io::stdin()
+    // StdinLock is already buffered: no second, unwiped buffer on top.
+    let mut limited = std::io::stdin()
         .lock()
         .take((MAX_SECRET_INPUT_BYTES + 1) as u64);
-    let mut limited = std::io::BufReader::new(&mut locked);
     limited.read_line(&mut input)?;
     eprintln!();
 

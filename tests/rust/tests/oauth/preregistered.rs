@@ -1366,6 +1366,7 @@ async fn set_or_clear_during_discovery_supersedes_the_sign_in() {
             .unwrap()
             .expect_err("a superseded sign-in must not continue");
         assert!(err.to_string().contains("OAuth sign-in stopped"), "{err}");
+        assert!(mcpmux_gateway::pool::is_superseded(&err));
         let stored = oauth_repo.get(&space_id, SERVER_ID).await.unwrap();
         if clear {
             assert!(stored.is_none(), "a cleared client must not come back");
@@ -1377,6 +1378,146 @@ async fn set_or_clear_during_discovery_supersedes_the_sign_in() {
         assert!(!manager.is_pending(space_id, SERVER_ID));
         manager.shutdown_callback_server().await;
     }
+}
+
+/// A sign-in that starts after Set/Clear cancelled the server's flow, but
+/// reads the old client before Set/Clear writes, is superseded when Set/Clear
+/// releases its lock: it can't write the old client back.
+#[tokio::test]
+async fn a_sign_in_starting_between_the_cancel_and_the_write_is_superseded() {
+    for clear in [false, true] {
+        let mock_server = MockServer::start().await;
+        mount_slow_hubspot_like_metadata(&mock_server, Duration::from_millis(500)).await;
+        let base = mock_server.uri();
+
+        let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+        let oauth_repo: Arc<dyn OutboundOAuthRepository> =
+            Arc::new(MockOutboundOAuthRepository::new());
+        let manager = Arc::new(OutboundOAuthManager::new());
+        let space_id = Uuid::new_v4();
+        oauth_repo
+            .save(&user_client(space_id, &base, "client-a"))
+            .await
+            .unwrap();
+
+        // Set/Clear: lock, cancel...
+        let lock = manager.lock_client_registration(space_id, SERVER_ID).await;
+        manager.cancel_flow_for_space(space_id, SERVER_ID);
+
+        // ...a sign-in starts and reads client-a...
+        let flow = {
+            let (manager, cred_repo, oauth_repo, base) = (
+                manager.clone(),
+                cred_repo.clone(),
+                oauth_repo.clone(),
+                base.clone(),
+            );
+            tokio::spawn(async move {
+                manager
+                    .start_oauth_flow(cred_repo, oauth_repo, space_id, SERVER_ID, &base)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // ...then Set/Clear writes and releases.
+        if clear {
+            oauth_repo.delete(&space_id, SERVER_ID).await.unwrap();
+        } else {
+            oauth_repo
+                .save(&user_client(space_id, &base, "client-b"))
+                .await
+                .unwrap();
+        }
+        drop(lock);
+
+        let err = flow
+            .await
+            .unwrap()
+            .expect_err("a sign-in that read the old client must not continue");
+        assert!(mcpmux_gateway::pool::is_superseded(&err), "{err:#}");
+        let stored = oauth_repo.get(&space_id, SERVER_ID).await.unwrap();
+        if clear {
+            assert!(stored.is_none(), "a cleared client must not come back");
+        } else {
+            assert_eq!(stored.expect("new client kept").client_id, "client-b");
+        }
+        manager.shutdown_callback_server().await;
+    }
+}
+
+/// A sign-in superseded while it exchanges the code (e.g. the server was
+/// disconnected) stores no tokens and reports a cancel, not a failure, so the
+/// server's state stays what the disconnect set.
+#[tokio::test]
+async fn a_sign_in_superseded_during_the_code_exchange_reports_a_cancel() {
+    let mock_server = MockServer::start().await;
+    mount_hubspot_like_metadata(&mock_server, serde_json::json!({})).await;
+    Mock::given(method("POST"))
+        .and(path("/oauth/v3/token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "access_token": "late-access",
+                    "token_type": "Bearer",
+                    "expires_in": 3600,
+                    "refresh_token": "late-refresh",
+                }))
+                .set_delay(Duration::from_millis(800)),
+        )
+        .mount(&mock_server)
+        .await;
+    let base = mock_server.uri();
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let manager = Arc::new(OutboundOAuthManager::new());
+    let mut events = manager.subscribe();
+    let space_id = Uuid::new_v4();
+    oauth_repo
+        .save(&user_client(space_id, &base, "client-a"))
+        .await
+        .unwrap();
+
+    let auth_url = match manager
+        .start_oauth_flow(
+            cred_repo.clone(),
+            oauth_repo.clone(),
+            space_id,
+            SERVER_ID,
+            &base,
+        )
+        .await
+        .expect("sign-in starts")
+    {
+        OAuthInitResult::Initiated { auth_url } => url::Url::parse(&auth_url).unwrap(),
+        other => panic!("expected Initiated, got {other:?}"),
+    };
+
+    let completion = {
+        let auth_url = auth_url.clone();
+        tokio::spawn(async move { complete_callback(&auth_url, &mut events).await })
+    };
+    // The token request is in flight: disconnect the server meanwhile.
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    {
+        let _lock = manager.lock_client_registration(space_id, SERVER_ID).await;
+        manager.cancel_flow_for_space(space_id, SERVER_ID);
+        cred_repo.clear_tokens(&space_id, SERVER_ID).await.unwrap();
+    }
+
+    let event = completion.await.unwrap();
+    assert!(!event.success);
+    assert!(event.cancelled, "superseded, not failed: {:?}", event.error);
+    assert!(
+        cred_repo
+            .get(&space_id, SERVER_ID, &CredentialType::AccessToken)
+            .await
+            .unwrap()
+            .is_none(),
+        "no tokens stored after the disconnect"
+    );
+    manager.shutdown_callback_server().await;
 }
 
 /// A registration store that can't be read at all (e.g. SQLITE_BUSY), while

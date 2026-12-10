@@ -20,9 +20,9 @@ use mcpmux_core::{
     DomainEvent, InstalledServer, OutboundOAuthClientSummary, OutboundOAuthRegistration,
     TransportConfig,
 };
-use mcpmux_gateway::pool::checked_oauth_url;
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
-use mcpmux_gateway::{FeatureService, PoolService, ServerKey, ServerManager};
+use mcpmux_gateway::pool::{checked_oauth_url, RegistrationGuards, RegistrationLock};
+use mcpmux_gateway::{FeatureService, OutboundOAuthManager, PoolService, ServerKey, ServerManager};
 use thiserror::Error;
 use tracing::{info, warn};
 use uuid::Uuid;
@@ -90,34 +90,27 @@ pub struct OutboundOAuthRuntimeHandles<'a> {
     pub feature_service: Option<&'a FeatureService>,
 }
 
-/// Resolve the OAuth loopback callback port WITHOUT starting or binding a live
-/// TCP listener.
+/// Resolve the OAuth loopback callback port sign-ins use, for the redirect URI
+/// users register, without starting the callback server.
 ///
-/// Order:
-/// 1. Currently bound live callback server port (when a non-shutting-down pool
-///    already has an active listener).
-/// 2. Persisted non-zero `oauth.callback_port` setting.
-/// 3. Built-in default (`45819`).
+/// The live callback server's port when one is running; otherwise the port it
+/// would bind if it started now, in its own order (persisted
+/// `oauth.callback_port` or 45819, then 45819, then the saved fallback port),
+/// found by briefly binding each. When none is free a new fallback port is
+/// saved, which the server then binds.
 pub async fn resolve_oauth_callback_port(
     settings_repo: &dyn AppSettingsRepository,
     pool_service: Option<&PoolService>,
 ) -> u16 {
     if let Some(pool) = pool_service {
         if !pool.is_shutting_down() {
-            if let Some(port) = pool.oauth_manager().current_callback_port().await {
-                return port;
-            }
+            return pool
+                .oauth_manager()
+                .planned_callback_port(Some(settings_repo))
+                .await;
         }
     }
-
-    settings_repo
-        .get("oauth.callback_port")
-        .await
-        .ok()
-        .flatten()
-        .and_then(|s| s.parse::<u16>().ok())
-        .filter(|&p| p > 0)
-        .unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT)
+    OutboundOAuthManager::plan_callback_port(Some(settings_repo)).await
 }
 
 /// Verify that `installed`'s cached definition declares an HTTP transport,
@@ -193,21 +186,14 @@ async fn resolve_http_server_url(
     Ok(parsed.into())
 }
 
-/// Hold the server's client-registration lock when a gateway is running (no
-/// sign-in can be in progress without one).
-async fn lock_client_registration(
-    handles: &OutboundOAuthRuntimeHandles<'_>,
-    space_id: Uuid,
-    server_id: &str,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-    match handles.pool_service {
-        Some(pool) => Some(
-            pool.oauth_manager()
-                .lock_client_registration(space_id, server_id)
-                .await,
-        ),
-        None => None,
-    }
+/// Hold the server's client-registration lock (process-wide, so it also
+/// orders against a gateway that is starting or stopping). Releasing it
+/// supersedes any sign-in that started before, including one that read the
+/// registration before this change wrote it.
+async fn lock_client_registration(space_id: Uuid, server_id: &str) -> RegistrationLock {
+    RegistrationGuards::shared()
+        .lock_registration(space_id, server_id)
+        .await
 }
 
 /// Tear down live connections, pending OAuth flows, stored tokens, cached
@@ -336,7 +322,7 @@ pub async fn set_preregistered_oauth_client(
 
     // Held from the read of the current registration until the new one is
     // written: a sign-in that started earlier can't write in between.
-    let _registration_lock = lock_client_registration(&handles, space_id, server_id).await;
+    let _registration_lock = lock_client_registration(space_id, server_id).await;
 
     let repo = &runtime.repositories.backend_oauth;
     // Zero-decryption metadata lookup first so replacing or clearing an
@@ -498,7 +484,7 @@ pub async fn clear_preregistered_oauth_client(
     // Tear down live instance, pending OAuth flows, and tokens before deleting,
     // holding the registration lock so a sign-in that started earlier can't
     // write the registration back after it is deleted.
-    let _registration_lock = lock_client_registration(&handles, space_id, server_id).await;
+    let _registration_lock = lock_client_registration(space_id, server_id).await;
     reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
 
     runtime
@@ -615,26 +601,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_callback_port_never_binds_and_ignores_zero() {
+    async fn resolve_callback_port_follows_the_callback_server_order() {
         let (_dir, runtime, _space) = test_runtime().await;
         let settings = runtime.repositories.app_settings.as_ref();
+        let free_port = || {
+            std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port()
+        };
 
-        // Default when unset
-        assert_eq!(
-            resolve_oauth_callback_port(settings, None).await,
-            branding::DEFAULT_OAUTH_CALLBACK_PORT
-        );
-
-        // Ignores invalid "0"
+        // Ignores an invalid "0"
         settings.set("oauth.callback_port", "0").await.unwrap();
-        assert_eq!(
-            resolve_oauth_callback_port(settings, None).await,
-            branding::DEFAULT_OAUTH_CALLBACK_PORT
-        );
+        assert_ne!(resolve_oauth_callback_port(settings, None).await, 0);
 
-        // Honors valid persisted port
-        settings.set("oauth.callback_port", "45999").await.unwrap();
-        assert_eq!(resolve_oauth_callback_port(settings, None).await, 45999);
+        // A free persisted port is used, and nothing stays bound
+        let preferred = free_port();
+        settings
+            .set("oauth.callback_port", &preferred.to_string())
+            .await
+            .unwrap();
+        assert_eq!(resolve_oauth_callback_port(settings, None).await, preferred);
+        let held = std::net::TcpListener::bind(("127.0.0.1", preferred))
+            .expect("resolving keeps no listener");
+
+        // With the preferred and default ports taken, the saved fallback port
+        let _hold_default =
+            std::net::TcpListener::bind(("127.0.0.1", branding::DEFAULT_OAUTH_CALLBACK_PORT)).ok();
+        let fallback = free_port();
+        settings
+            .set("oauth.callback_fallback_port", &fallback.to_string())
+            .await
+            .unwrap();
+        assert_eq!(resolve_oauth_callback_port(settings, None).await, fallback);
+
+        // With no candidate free, a new port is saved as the fallback, so the
+        // callback server binds the port shown
+        let _hold_fallback = std::net::TcpListener::bind(("127.0.0.1", fallback)).unwrap();
+        let planned = resolve_oauth_callback_port(settings, None).await;
+        assert!(![preferred, fallback, branding::DEFAULT_OAUTH_CALLBACK_PORT].contains(&planned));
+        assert_eq!(
+            settings.get("oauth.callback_fallback_port").await.unwrap(),
+            Some(planned.to_string())
+        );
+        assert_eq!(
+            settings.get("oauth.callback_port").await.unwrap(),
+            Some(preferred.to_string()),
+            "the preferred port is never replaced"
+        );
+        drop(held);
     }
 
     #[tokio::test]

@@ -36,7 +36,7 @@ use uuid::Uuid;
 use super::credential_store::DatabaseCredentialStore;
 use super::oauth_registration::{self, RegisteredClient};
 use super::oauth_utils;
-use super::registration_guard::{FlowSuperseded, RegistrationGuards};
+use super::registration_guard::{FlowSuperseded, RegistrationGuards, RegistrationLock};
 
 /// Default OAuth timeout (5 minutes for user to complete browser auth)
 const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -125,6 +125,27 @@ pub struct OAuthCompleteEvent {
     pub cancelled: bool,
 }
 
+/// Read a non-zero port from app settings.
+async fn read_port_setting(
+    settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    key: &str,
+) -> Option<u16> {
+    settings?
+        .get(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
+/// Whether a `start_oauth_flow` error means the sign-in was superseded (it was
+/// cancelled, or the server's client changed, while it started), rather than
+/// failed. The caller that superseded it has set the server's state.
+pub fn is_superseded(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<FlowSuperseded>().is_some()
+}
+
 /// Safe prefix of an OAuth `state` parameter for log messages. Never panics on
 /// short strings or multibyte UTF-8 characters.
 fn state_prefix(state: &str) -> String {
@@ -141,11 +162,20 @@ fn is_ipv6_loopback_unavailable(err: &std::io::Error) -> bool {
     ) {
         return true;
     }
+    // EACCES/EPERM: a host policy (SELinux, a sandbox) denies IPv6 binds. On
+    // Unix a port another process holds fails with EADDRINUSE instead, so
+    // these never hide a squatter. (Windows reports both an excluded port
+    // range and an exclusively held port as WSAEACCES, so not there.)
     #[cfg(unix)]
     if let Some(code) = err.raw_os_error() {
         return matches!(
             code,
-            libc::EAFNOSUPPORT | libc::EPROTONOSUPPORT | libc::EADDRNOTAVAIL | libc::ENETUNREACH
+            libc::EAFNOSUPPORT
+                | libc::EPROTONOSUPPORT
+                | libc::EADDRNOTAVAIL
+                | libc::ENETUNREACH
+                | libc::EACCES
+                | libc::EPERM
         );
     }
     #[cfg(windows)]
@@ -230,20 +260,23 @@ impl OutboundOAuthManager {
             callback_server: Arc::new(Mutex::new(None)),
             settings_repo: None,
             space_repo: None,
-            registration_guards: RegistrationGuards::new(),
+            registration_guards: RegistrationGuards::shared(),
         }
     }
 
-    /// Hold the server's client-registration lock. Changing or clearing a
-    /// pre-registered client holds it while it cancels the server's flow and
-    /// writes, so a sign-in that started earlier can neither overwrite the
-    /// new registration nor bring a cleared one back.
+    /// Hold the server's client-registration lock. Changing or clearing the
+    /// server's client, logging out or disconnecting hold it while they cancel
+    /// the server's flow and write, so a sign-in that started before the lock
+    /// is released can neither overwrite the new state nor bring cleared
+    /// credentials back.
     pub async fn lock_client_registration(
         &self,
         space_id: Uuid,
         server_id: &str,
-    ) -> tokio::sync::OwnedMutexGuard<()> {
-        self.registration_guards.lock(space_id, server_id).await
+    ) -> RegistrationLock {
+        self.registration_guards
+            .lock_registration(space_id, server_id)
+            .await
     }
 
     pub fn with_log_manager(mut self, log_manager: Arc<ServerLogManager>) -> Self {
@@ -721,37 +754,119 @@ impl OutboundOAuthManager {
 
     /// Allocate an ephemeral loopback port where both IPv4 and (when supported)
     /// IPv6 loopback bind cleanly on the same port.
+    ///
+    /// Tries other ports whenever `[::1]` refuses one. If it refuses every
+    /// port for a reason other than `AddrInUse`, that is the host's policy
+    /// (e.g. Windows reporting WSAEACCES), not another listener, and the
+    /// server listens on 127.0.0.1 only rather than not at all.
     async fn bind_dynamic_loopback_pair(
     ) -> Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>)> {
-        let mut last_err = None;
+        use tokio::net::TcpListener;
+
+        let bind_v4 = || async {
+            TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .context("Failed to bind loopback callback server")
+        };
+        let mut last_v6_err = None;
         for _ in 0..16 {
-            match Self::bind_loopback_pair(0).await {
-                Ok(pair) => return Ok(pair),
-                Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                    last_err = Some(e);
-                    continue;
-                }
-                Err(e) => {
-                    return Err(e).context("Failed to bind loopback callback server");
-                }
+            let v4 = bind_v4().await?;
+            let port = v4.local_addr()?.port();
+            match TcpListener::bind(("::1", port)).await {
+                Ok(v6) => return Ok((v4, Some(v6))),
+                Err(e) if is_ipv6_loopback_unavailable(&e) => return Ok((v4, None)),
+                Err(e) => last_v6_err = Some(e),
             }
         }
-        Err(anyhow::anyhow!(
-            "Failed to bind loopback callback server after retries: {:?}",
-            last_err
-        ))
+        match last_v6_err {
+            Some(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                warn!(
+                    "[OAuth] IPv6 loopback refuses every port ({}); \
+                     listening on 127.0.0.1 only",
+                    e
+                );
+                Ok((bind_v4().await?, None))
+            }
+            e => Err(anyhow::anyhow!(
+                "Failed to bind loopback callback server after retries: {:?}",
+                e
+            )),
+        }
     }
 
-    /// Read a non-zero port from app settings.
-    async fn read_port_setting(&self, key: &str) -> Option<u16> {
-        let settings = self.settings_repo.as_ref()?;
-        settings
-            .get(key)
-            .await
-            .ok()
-            .flatten()
-            .and_then(|s| s.parse::<u16>().ok())
-            .filter(|&p| p > 0)
+    /// The callback ports to try, in order, and the persisted preferred port:
+    /// 1. Persisted preferred port (`oauth.callback_port`, 45819 by default)
+    /// 2. Default port (45819), when the persisted one differs
+    /// 3. Saved fallback port (`oauth.callback_fallback_port`)
+    async fn callback_port_candidates(
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> (Option<u16>, Vec<(u16, &'static str)>) {
+        let persisted_port = read_port_setting(settings, CALLBACK_PORT_SETTING).await;
+        let fallback_port = read_port_setting(settings, CALLBACK_FALLBACK_PORT_SETTING).await;
+
+        let preferred_port = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let mut candidates = vec![(preferred_port, "preferred")];
+        if preferred_port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
+            candidates.push((branding::DEFAULT_OAUTH_CALLBACK_PORT, "default"));
+        }
+        if let Some(port) = fallback_port.filter(|p| candidates.iter().all(|(c, _)| c != p)) {
+            candidates.push((port, "fallback"));
+        }
+        (persisted_port, candidates)
+    }
+
+    /// The port the callback server listens on, or, when it isn't running,
+    /// the port it would bind if it started now (see
+    /// [`Self::plan_callback_port`]). Shown as the redirect URI to register.
+    pub async fn planned_callback_port(
+        &self,
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> u16 {
+        // Held so the server can't start (and take a candidate) mid-probe
+        let server = self.callback_server.lock().await;
+        if let Some(state) = server.as_ref() {
+            return state.port;
+        }
+        Self::plan_callback_port(settings.or(self.settings_repo.as_deref())).await
+    }
+
+    /// The port the callback server would bind if it started now, keeping no
+    /// listener: the candidates of `ensure_callback_server` are bound and
+    /// released in turn. When none is free, a new port is found the same way
+    /// and saved as the fallback, which the server tries when it starts.
+    pub async fn plan_callback_port(
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> u16 {
+        let (persisted_port, candidates) = Self::callback_port_candidates(settings).await;
+        for (port, _) in &candidates {
+            if Self::bind_loopback_pair(*port).await.is_ok() {
+                return *port;
+            }
+        }
+        let preferred = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let port = match Self::bind_dynamic_loopback_pair().await {
+            Ok((v4, _)) => match v4.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(_) => return preferred,
+            },
+            Err(e) => {
+                warn!("[OAuth] No callback port is free: {}", e);
+                return preferred;
+            }
+        };
+        if let Some(settings) = settings {
+            if let Err(e) = settings
+                .set(CALLBACK_FALLBACK_PORT_SETTING, &port.to_string())
+                .await
+            {
+                warn!(
+                    "[OAuth] Failed to persist fallback callback port {}: {}",
+                    port, e
+                );
+                return preferred;
+            }
+        }
+        port
     }
 
     /// Get or start the shared callback server
@@ -791,19 +906,10 @@ impl OutboundOAuthManager {
             return Ok(state.port);
         }
 
-        let persisted_port = self.read_port_setting(CALLBACK_PORT_SETTING).await;
-        let fallback_port = self.read_port_setting(CALLBACK_FALLBACK_PORT_SETTING).await;
-
         // Port resolution: persisted (or default) > default > saved fallback >
         // new dynamic port, saved as the fallback for later runs
-        let preferred_port = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
-        let mut candidates = vec![(preferred_port, "preferred")];
-        if preferred_port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
-            candidates.push((branding::DEFAULT_OAUTH_CALLBACK_PORT, "default"));
-        }
-        if let Some(port) = fallback_port.filter(|p| candidates.iter().all(|(c, _)| c != p)) {
-            candidates.push((port, "fallback"));
-        }
+        let (persisted_port, candidates) =
+            Self::callback_port_candidates(self.settings_repo.as_deref()).await;
 
         let mut bound = None;
         for (port, source) in candidates {
@@ -2350,13 +2456,17 @@ impl OutboundOAuthManager {
                             }
                         }
 
+                        // Cancelled (or its client changed) during the exchange: the
+                        // canceller has set the server's state, so report a cancel,
+                        // not a failure that would overwrite it.
+                        let superseded = !flow_ticket.is_current();
                         let _ = completion_tx.send(OAuthCompleteEvent {
                             space_id,
                             server_id: server_id_clone.clone(),
                             success: false,
                             error: Some(format!("Token exchange failed: {}", e)),
                             flow_state: state_clone.clone(),
-                            cancelled: false,
+                            cancelled: superseded,
                         });
                     } else {
                         info!("[OAuth] Token exchange completed for {}", server_id_clone);
@@ -2469,8 +2579,8 @@ impl OutboundOAuthManager {
         Ok(OAuthInitResult::Initiated { auth_url })
     }
 
-    /// Extract state parameter from auth URL
     /// Log and build the error for a sign-in superseded while it was starting.
+    /// The error downcasts to [`FlowSuperseded`] (see [`is_superseded`]).
     async fn superseded(
         &self,
         space_id: &str,
@@ -2481,9 +2591,10 @@ impl OutboundOAuthManager {
         info!("[OAuth] {} ({}/{})", msg, space_id, server_id);
         self.log(space_id, server_id, LogLevel::Info, msg.clone(), None)
             .await;
-        anyhow::anyhow!("{}", msg)
+        anyhow::Error::new(reason).context(msg)
     }
 
+    /// Extract state parameter from auth URL
     fn extract_state_from_url(url: &str) -> Option<String> {
         url::Url::parse(url)
             .ok()?
@@ -2610,5 +2721,43 @@ mod resource_param_tests {
              got {resource_values:?} in {auth_url}"
         );
         assert_eq!(resource_values[0], base_url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_bind_errors_other_than_addr_in_use_mean_ipv6_is_unavailable_on_unix() {
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(
+            !is_ipv6_loopback_unavailable(&in_use),
+            "another listener holding [::1] must never be ignored"
+        );
+        assert!(is_ipv6_loopback_unavailable(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        #[cfg(unix)]
+        for code in [libc::EACCES, libc::EPERM, libc::EAFNOSUPPORT] {
+            assert!(is_ipv6_loopback_unavailable(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        #[cfg(unix)]
+        assert!(!is_ipv6_loopback_unavailable(
+            &std::io::Error::from_raw_os_error(libc::EADDRINUSE)
+        ));
+    }
+
+    #[tokio::test]
+    async fn superseded_errors_are_recognised_through_their_context() {
+        let manager = OutboundOAuthManager::new();
+        let err = manager
+            .superseded(&Uuid::new_v4().to_string(), "srv", FlowSuperseded)
+            .await;
+        assert!(is_superseded(&err));
+        assert!(err.to_string().starts_with("OAuth sign-in stopped"));
+        assert!(!is_superseded(&anyhow::anyhow!("OAuth sign-in stopped")));
     }
 }

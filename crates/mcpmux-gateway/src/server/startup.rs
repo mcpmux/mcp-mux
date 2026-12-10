@@ -290,6 +290,10 @@ impl StartupOrchestrator {
                 }
                 Err(anyhow::anyhow!("Connection failed: {}", error))
             }
+            // A newer action set the server's state; leave it.
+            ConnectionResult::Superseded { reason } => {
+                Err(anyhow::anyhow!("Connection superseded: {}", reason))
+            }
         }
     }
 }

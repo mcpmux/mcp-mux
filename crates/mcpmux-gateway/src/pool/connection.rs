@@ -46,6 +46,14 @@ pub enum ConnectionResult {
         /// Error message
         error: String,
     },
+    /// The OAuth sign-in this connect started was stopped by a newer action
+    /// (the server's OAuth client was changed or cleared, or the server was
+    /// disconnected, disabled or logged out). That action has set the
+    /// server's state, so callers leave it alone.
+    Superseded {
+        /// Why the sign-in stopped
+        reason: String,
+    },
 }
 
 /// Connection Service handles server connection lifecycle
@@ -669,6 +677,9 @@ impl ConnectionService {
             }
             Ok(OAuthInitResult::NotSupported(reason)) => ConnectionResult::Failed {
                 error: format!("OAuth not supported: {}", reason),
+            },
+            Err(e) if super::oauth::is_superseded(&e) => ConnectionResult::Superseded {
+                reason: e.to_string(),
             },
             Err(e) => ConnectionResult::Failed {
                 error: format!("OAuth flow failed: {}", e),

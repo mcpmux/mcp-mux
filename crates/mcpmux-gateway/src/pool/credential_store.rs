@@ -18,7 +18,7 @@ use rmcp::transport::auth::{AuthError, CredentialStore, OAuthTokenResponse, Stor
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use super::registration_guard::FlowTicket;
+use super::registration_guard::{FlowTicket, RegistrationGuards};
 
 /// Database-backed credential store for rmcp OAuth integration.
 ///
@@ -34,9 +34,12 @@ pub struct DatabaseCredentialStore {
     server_url: String,
     credential_repo: Arc<dyn CredentialRepository>,
     backend_oauth_repo: Arc<dyn OutboundOAuthRepository>,
-    /// Set for the store of one sign-in: its writes are refused once the
-    /// sign-in has been cancelled or its client changed.
-    flow_ticket: Option<FlowTicket>,
+    /// The server's generation when this store was created (or its sign-in
+    /// started). Writes are refused once the server's client or credentials
+    /// were changed since: the client saved or cleared, a logout, disconnect,
+    /// disable or removal. Those also drop the connection that owns this store,
+    /// so a refresh still in flight can't put back what they deleted.
+    ticket: FlowTicket,
 }
 
 impl DatabaseCredentialStore {
@@ -47,13 +50,14 @@ impl DatabaseCredentialStore {
         credential_repo: Arc<dyn CredentialRepository>,
         backend_oauth_repo: Arc<dyn OutboundOAuthRepository>,
     ) -> Self {
+        let server_id = server_id.into();
         Self {
+            ticket: RegistrationGuards::shared().ticket(space_id, &server_id),
             space_id,
-            server_id: server_id.into(),
+            server_id,
             server_url: server_url.into(),
             credential_repo,
             backend_oauth_repo,
-            flow_ticket: None,
         }
     }
 
@@ -61,7 +65,7 @@ impl DatabaseCredentialStore {
     /// the sign-in was cancelled (e.g. the user saved or cleared the server's
     /// OAuth client meanwhile) stores neither tokens nor a registration.
     pub fn with_flow_ticket(mut self, ticket: FlowTicket) -> Self {
-        self.flow_ticket = Some(ticket);
+        self.ticket = ticket;
         self
     }
 
@@ -85,18 +89,16 @@ impl DatabaseCredentialStore {
 
     /// Save SDK's StoredCredentials to our typed credential rows.
     async fn save_to_database(&self, creds: &StoredCredentials) -> Result<(), AuthError> {
-        // A sign-in's writes run under the server's registration lock, and only
-        // while the sign-in is still current.
-        let _registration_lock = match &self.flow_ticket {
-            Some(ticket) => Some(ticket.lock_for_write().await.map_err(|e| {
-                warn!(
-                    "[CredentialStore] Not saving OAuth credentials for {}/{}: {}",
-                    self.space_id, self.server_id, e
-                );
-                AuthError::InternalError(format!("OAuth sign-in superseded: {e}"))
-            })?),
-            None => None,
-        };
+        // Every write runs under the server's registration lock, which changes
+        // of its client or credentials hold too, and only while nothing has
+        // changed them since this store was created (see `ticket`).
+        let _registration_lock = self.ticket.lock_for_write().await.map_err(|e| {
+            warn!(
+                "[CredentialStore] Not saving OAuth credentials for {}/{}: {}",
+                self.space_id, self.server_id, e
+            );
+            AuthError::InternalError(format!("Not saving OAuth credentials: {e}"))
+        })?;
 
         // Inspect the stored registration via zero-decryption summary BEFORE
         // persisting tokens or registration. If an in-flight OAuth exchange or
@@ -338,13 +340,9 @@ impl CredentialStore for DatabaseCredentialStore {
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
-        // A superseded sign-in must not clear tokens a newer one stored.
-        let _registration_lock = match &self.flow_ticket {
-            Some(ticket) => match ticket.lock_for_write().await {
-                Ok(lock) => Some(lock),
-                Err(_) => return Ok(()),
-            },
-            None => None,
+        // A superseded store must not clear tokens stored since.
+        let Ok(_registration_lock) = self.ticket.lock_for_write().await else {
+            return Ok(());
         };
         self.credential_repo
             .clear_tokens(&self.space_id, &self.server_id)
@@ -776,6 +774,73 @@ mod tests {
         // Verify registration
         let saved_reg = oauth_repo.get(&space_id, server_id).await.unwrap().unwrap();
         assert_eq!(saved_reg.client_id, "new-client-id");
+    }
+
+    /// A refresh by a connection made before the server's client or credentials
+    /// changed (client saved or cleared, logout, disconnect, removal) can't
+    /// save: its tokens would belong to the old client, or come back after a
+    /// logout. A store created after the change saves normally.
+    #[tokio::test]
+    async fn test_save_refused_after_a_registration_change_since_creation() {
+        let space_id = Uuid::new_v4();
+        let server_id = "test-server";
+        let server_url = "https://test.example.com";
+
+        let cred_repo = Arc::new(MockCredentialRepo::new());
+        let oauth_repo = Arc::new(MockOAuthRepo::new());
+        let store = |cred_repo: &Arc<MockCredentialRepo>, oauth_repo: &Arc<MockOAuthRepo>| {
+            DatabaseCredentialStore::new(
+                space_id,
+                server_id,
+                server_url,
+                Arc::clone(cred_repo) as Arc<dyn CredentialRepository>,
+                Arc::clone(oauth_repo) as Arc<dyn OutboundOAuthRepository>,
+            )
+        };
+        let credentials = || {
+            StoredCredentials::new(
+                "client-a".to_string(),
+                Some(build_token_response(
+                    "refreshed".to_string(),
+                    Some("rotated".to_string()),
+                    Some(std::time::Duration::from_secs(3600)),
+                )),
+                Vec::new(),
+                None,
+            )
+        };
+
+        let old_connection = store(&cred_repo, &oauth_repo);
+        // e.g. a logout: lock, cancel, delete, release
+        drop(
+            RegistrationGuards::shared()
+                .lock_registration(space_id, server_id)
+                .await,
+        );
+
+        assert!(old_connection.save(credentials()).await.is_err());
+        assert!(cred_repo
+            .get(&space_id, server_id, &CredentialType::AccessToken)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(oauth_repo
+            .get(&space_id, server_id)
+            .await
+            .unwrap()
+            .is_none());
+        // Its clear is a no-op too
+        old_connection.clear().await.unwrap();
+
+        store(&cred_repo, &oauth_repo)
+            .save(credentials())
+            .await
+            .expect("a store created after the change saves");
+        assert!(cred_repo
+            .get(&space_id, server_id, &CredentialType::AccessToken)
+            .await
+            .unwrap()
+            .is_some());
     }
 
     #[tokio::test]

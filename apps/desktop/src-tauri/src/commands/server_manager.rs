@@ -8,6 +8,7 @@
 
 use crate::AppState;
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config; // Import from gateway
+use mcpmux_gateway::pool::RegistrationGuards;
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, ServerKey, ServerManager,
 };
@@ -212,6 +213,8 @@ pub async fn enable_server_v2(
 
             Err(error)
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { .. } => Ok(()),
     }
 }
 
@@ -233,6 +236,11 @@ pub async fn disable_server_v2(
         .await
         .map_err(|e| format!("Failed to get server: {}", e))?
         .ok_or_else(|| format!("Server {} not installed", server_id))?;
+
+    // A sign-in still running can't store tokens for the disabled server.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock_registration(space_uuid, &server_id)
+        .await;
 
     // The gateway may be stopped (no manager or pool): disabling then only
     // updates storage.
@@ -370,6 +378,15 @@ pub async fn start_auth_v2(
             manager.set_error(&key, error.clone()).await;
             Err(error)
         }
+        // A newer action (the client was saved or cleared, the server was
+        // disconnected, ...) stopped this sign-in and set the server's state.
+        ConnectionResult::Superseded { reason } => {
+            info!(
+                "[ServerManager] Sign-in for {} superseded: {}",
+                server_id, reason
+            );
+            Ok(())
+        }
     }
 }
 
@@ -482,6 +499,11 @@ pub async fn logout_server(
 
     // The gateway may be stopped (no manager or pool): logging out then only
     // updates storage.
+    // Held while cancelling and deleting: a sign-in saving tokens finishes
+    // first, and one still running can't save any afterwards.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock_registration(space_uuid, &server_id)
+        .await;
     let live = server_manager_state.read().await.live();
     let key = ServerKey::new(space_uuid, &server_id);
 
@@ -568,6 +590,9 @@ pub async fn disconnect_server_v2(
     };
 
     let key = ServerKey::new(space_uuid, &server_id);
+    let _registration_lock = RegistrationGuards::shared()
+        .lock_registration(space_uuid, &server_id)
+        .await;
 
     // 1. Close active connection only
     pool_service.remove_instance(space_uuid, &server_id);

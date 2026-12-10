@@ -415,6 +415,12 @@ pub(crate) async fn init_gateway_runtime(
                                     );
                                     sm.set_error(&key, error).await;
                                 }
+                                ConnectionResult::Superseded { reason } => {
+                                    info!(
+                                        "[OAuth Handler] Reconnect of {} superseded: {}",
+                                        server_id, reason
+                                    );
+                                }
                             }
                         });
                     } else {
@@ -1704,6 +1710,7 @@ pub async fn connect_server(
                 auth_url
             ))
         }
+        ConnectionResult::Superseded { reason } => Err(reason),
     }
 }
 
@@ -1955,6 +1962,9 @@ pub async fn connect_all_enabled_servers(
             ConnectionResult::Failed { error } => {
                 result.failed += 1;
                 result.errors.push(format!("{}: {}", server_id, error));
+            }
+            ConnectionResult::Superseded { reason } => {
+                info!("[Gateway] Connect of {} superseded: {}", server_id, reason);
             }
         }
     }

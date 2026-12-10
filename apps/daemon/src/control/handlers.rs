@@ -1407,6 +1407,8 @@ async fn library_save(
                             state.server_manager.set_error(&key, error).await;
                             mark_unavailable(state, space_uuid, &installed.server_id).await;
                         }
+                        // Auto connects start no sign-in to supersede
+                        ConnectionResult::Superseded { .. } => {}
                     }
                 }
             }
@@ -1974,6 +1976,8 @@ async fn enable_and_connect_server(
             mark_unavailable(state, space, &installed.server_id).await;
             Err(ApiError::conflict(error))
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { reason } => Err(ApiError::conflict(reason)),
     }
 }
 
@@ -2001,6 +2005,12 @@ async fn servers_disable(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
+    // A sign-in still running can't store tokens for the disabled server.
+    let _registration_lock = state
+        .pool_service
+        .oauth_manager()
+        .lock_client_registration(space, &p.server_id)
+        .await;
     state.pool_service.remove_instance(space, &p.server_id);
     state
         .pool_service
@@ -2033,6 +2043,13 @@ async fn servers_remove(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
+    // Held through the uninstall, which deletes the server's credentials, so
+    // a sign-in still running can't store them again afterwards.
+    let _registration_lock = state
+        .pool_service
+        .oauth_manager()
+        .lock_client_registration(space, &p.server_id)
+        .await;
     state.pool_service.remove_instance(space, &p.server_id);
     state
         .pool_service
@@ -2107,6 +2124,9 @@ async fn servers_authenticate(
             state.server_manager.set_error(&key, error.clone()).await;
             Err(ApiError::conflict(error))
         }
+        // A newer action (client changed or cleared, disconnect, ...) stopped
+        // the sign-in and set the server's state: report it, leave the state.
+        ConnectionResult::Superseded { reason } => Err(ApiError::conflict(reason)),
     }
 }
 
@@ -2951,8 +2971,29 @@ async fn config_import(
 
     // The import is committed: only now delete the tokens and OAuth clients of
     // the servers it removed (an undone import must give them back intact).
+    // Their connections and sign-ins stop first, and their registration locks
+    // are held through the purge, so a refresh or sign-in still in flight
+    // can't store their credentials again.
+    let mut registration_locks = Vec::with_capacity(result.removed.len());
+    for server_id in &result.removed {
+        registration_locks.push(
+            state
+                .pool_service
+                .oauth_manager()
+                .lock_client_registration(space, server_id)
+                .await,
+        );
+        state.pool_service.remove_instance(space, server_id);
+        state
+            .pool_service
+            .oauth_manager()
+            .cancel_flow_for_space(space, server_id);
+        let key = ServerKey::new(space, server_id.clone());
+        state.server_manager.set_disconnected(&key).await;
+    }
     sync.purge_removed_server_credentials(&space.to_string(), &result.removed)
         .await;
+    drop(registration_locks);
 
     Ok(serde_json::to_value(ConfigImportResponse {
         space_id: space.to_string(),

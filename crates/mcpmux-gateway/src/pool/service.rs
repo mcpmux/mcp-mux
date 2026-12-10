@@ -345,9 +345,14 @@ impl PoolService {
             .connect_with_instance(ctx, &instance, &self.feature_service)
             .await;
 
-        // If connection failed completely, remove the instance
-        if let ConnectionResult::Failed { .. } = &result {
-            self.instances.remove(&key);
+        // If connection failed completely (or its sign-in was superseded),
+        // remove the instance, unless a newer connect has replaced it
+        if matches!(
+            result,
+            ConnectionResult::Failed { .. } | ConnectionResult::Superseded { .. }
+        ) {
+            self.instances
+                .remove_if(&key, |_, current| Arc::ptr_eq(current, &instance));
         }
 
         self.reap_if_shutting_down(&key, &instance, result).await
@@ -464,6 +469,14 @@ impl PoolService {
 
     /// Disconnect a server (logout - clears tokens but keeps DCR)
     pub async fn disconnect_server(&self, space_id: Uuid, server_id: &str) -> Result<()> {
+        // Held until the tokens are cleared: a sign-in saving tokens finishes
+        // first, and one that is still running can't save them afterwards.
+        let _registration_lock = self
+            .connection_service
+            .oauth_manager()
+            .lock_client_registration(space_id, server_id)
+            .await;
+
         // Cancel any pending OAuth flows first
         self.connection_service
             .oauth_manager()
@@ -646,6 +659,13 @@ impl PoolService {
                     result
                         .failed
                         .push((server.server_id, server.space_id, error));
+                }
+                // Only a manual connect starts a sign-in that can be superseded
+                ConnectionResult::Superseded { reason } => {
+                    debug!(
+                        "[PoolService] Reconnect of {} superseded: {}",
+                        server.server_id, reason
+                    );
                 }
             }
         }

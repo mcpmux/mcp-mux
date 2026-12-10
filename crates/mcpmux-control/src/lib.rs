@@ -1341,6 +1341,10 @@ pub struct DaemonStatus {
     /// [`ATTACH_API_VERSION`]). `0` for daemons that predate it.
     #[serde(default)]
     pub attach_api: u32,
+    /// The external origin advertised in OAuth metadata
+    /// (`--public-base-url`), when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
 }
 
 /// Level of the management surface a desktop app needs to attach to a daemon.

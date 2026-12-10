@@ -533,7 +533,19 @@ mod imp {
     /// The program and arguments `pid` was started with, so a restart keeps
     /// its flags (`--log-dir`, `--key-provider`, ...), as `mcpmux-cli daemon
     /// restart` does.
-    fn command_line(pid: u32) -> Option<(PathBuf, Vec<String>)> {
+    /// How a running daemon was started: enough to start it again the same
+    /// way.
+    struct Launch {
+        exe: PathBuf,
+        args: Vec<String>,
+        /// Its working directory: a relative `--data-dir ./mm` resolves
+        /// against it, not against this app's.
+        cwd: Option<PathBuf>,
+        /// The variables the daemon reads, as it had them (`None`: unset).
+        env: Vec<(&'static str, Option<std::ffi::OsString>)>,
+    }
+
+    fn command_line(pid: u32) -> Option<Launch> {
         let proc = PathBuf::from(format!("/proc/{pid}"));
         let exe = std::fs::read_link(proc.join("exe")).ok()?;
         // After an upgrade the running binary was replaced: the link reads
@@ -552,7 +564,31 @@ mod imp {
             .skip(1)
             .map(|a| String::from_utf8_lossy(a).into_owned())
             .collect();
-        Some((exe, args))
+        let cwd = std::fs::read_link(proc.join("cwd")).ok();
+        let env = std::fs::read(proc.join("environ"))
+            .ok()
+            .map(|raw| {
+                use std::os::unix::ffi::OsStrExt;
+                super::DAEMON_ENV
+                    .iter()
+                    .map(|name| {
+                        let value = raw.split(|b| *b == 0).find_map(|entry| {
+                            entry
+                                .strip_prefix(name.as_bytes())
+                                .and_then(|rest| rest.strip_prefix(b"="))
+                                .map(|v| std::ffi::OsStr::from_bytes(v).to_os_string())
+                        });
+                        (*name, value)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Some(Launch {
+            exe,
+            args,
+            cwd,
+            env,
+        })
     }
 
     fn daemon_bin() -> Option<PathBuf> {
@@ -677,7 +713,7 @@ mod imp {
         let original = process.target()?.and_then(command_line);
         stop(None, process)?;
         match original {
-            Some((exe, args)) => spawn(&exe, &args),
+            Some(launch) => spawn(&launch),
             None => spawn_daemon(data_dir),
         }
     }
@@ -691,15 +727,28 @@ mod imp {
             .ok_or_else(|| "the daemon data directory is unknown".to_string())?
             .to_string_lossy()
             .into_owned();
-        spawn(&bin, &["--data-dir".to_string(), dir])
+        spawn(&Launch {
+            exe: bin,
+            args: vec!["--data-dir".to_string(), dir],
+            cwd: None,
+            env: Vec::new(),
+        })
     }
 
-    fn spawn(bin: &Path, args: &[String]) -> Result<(), String> {
+    fn spawn(launch: &Launch) -> Result<(), String> {
         // `setsid -f` detaches the daemon from this process/terminal.
-        std::process::Command::new("setsid")
-            .arg("-f")
-            .arg(bin)
-            .args(args)
+        let mut command = std::process::Command::new("setsid");
+        command.arg("-f").arg(&launch.exe).args(&launch.args);
+        if let Some(cwd) = launch.cwd.as_deref().filter(|d| d.is_dir()) {
+            command.current_dir(cwd);
+        }
+        for (name, value) in &launch.env {
+            match value {
+                Some(value) => command.env(name, value),
+                None => command.env_remove(name),
+            };
+        }
+        command
             .status()
             .map(|s| {
                 if s.success() {
@@ -856,12 +905,95 @@ mod imp {
         // lock.
         spawn_check.clone()?;
         let original = process.target()?.and_then(command_line);
+        // Windows does not tell another process's working directory, so a
+        // relative path could not be resolved as the daemon resolved it.
+        if let Some((flag, value)) = original
+            .as_ref()
+            .and_then(|(_, args)| super::relative_path_flag(args))
+        {
+            return Err(format!(
+                "mcpmuxd.exe was started with a relative path ({flag} {value}), which a \
+                 restart from here could resolve to another directory. Restart it where it \
+                 was started, or start it with an absolute path."
+            ));
+        }
         stop(None, process)?;
         match original {
             Some((exe, args)) => spawn_raw(&exe, &args),
             None => start(data_dir, spawn_check),
         }
     }
+}
+
+/// Environment variables mcpmuxd reads: a relaunch passes them as the
+/// running daemon had them (its data and runtime dirs, its `PATH` for the
+/// servers it spawns, its log filter).
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+const DAEMON_ENV: &[&str] = &[
+    "MCPMUX_DATA_DIR",
+    "MCPMUX_REGISTRY_URL",
+    "RUST_LOG",
+    "XDG_RUNTIME_DIR",
+    "XDG_STATE_HOME",
+    "XDG_CONFIG_HOME",
+    "PATH",
+];
+
+/// The first path-valued daemon flag in a Windows argument string whose
+/// value is relative, as `(flag, value)`.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn relative_path_flag(args: &str) -> Option<(&'static str, String)> {
+    // Split as Windows does for the common cases: whitespace outside double
+    // quotes separates; the quotes themselves are dropped.
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut quoted = false;
+    let mut any = false;
+    for c in args.chars() {
+        match c {
+            '"' => {
+                quoted = !quoted;
+                any = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if any {
+                    words.push(std::mem::take(&mut word));
+                    any = false;
+                }
+            }
+            c => {
+                word.push(c);
+                any = true;
+            }
+        }
+    }
+    if any {
+        words.push(word);
+    }
+    let absolute = |p: &str| {
+        let b = p.as_bytes();
+        p.starts_with(r"\\")
+            || p.starts_with("//")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/'))
+    };
+    for (i, w) in words.iter().enumerate() {
+        for flag in ["--data-dir", "--log-dir"] {
+            let value = if w == flag {
+                words.get(i + 1).cloned()
+            } else {
+                w.strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            if let Some(value) = value.filter(|v| !absolute(v)) {
+                return Some((flag, value));
+            }
+        }
+    }
+    None
 }
 
 /// The arguments part of a Windows command line: what follows the program,
@@ -953,7 +1085,25 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments_of, job_is_running, job_pid};
+    use super::{arguments_of, job_is_running, job_pid, relative_path_flag};
+
+    #[test]
+    fn relative_daemon_paths_are_found_in_windows_arguments() {
+        assert_eq!(
+            relative_path_flag(r#"--data-dir .\mm --port 5000"#),
+            Some(("--data-dir", r".\mm".to_string()))
+        );
+        assert_eq!(
+            relative_path_flag(r#"--log-dir=logs"#),
+            Some(("--log-dir", "logs".to_string()))
+        );
+        assert_eq!(
+            relative_path_flag(r#"--data-dir "C:\Users\me\mm data" --log-dir \\srv\logs"#),
+            None
+        );
+        assert_eq!(relative_path_flag("--data-dir=D:/mm --port 1"), None);
+        assert_eq!(relative_path_flag(""), None);
+    }
 
     #[test]
     fn a_loaded_job_is_running_only_with_a_running_state() {

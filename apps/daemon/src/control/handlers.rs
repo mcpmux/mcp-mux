@@ -396,7 +396,10 @@ async fn status(state: &ControlState) -> Result<serde_json::Value, ApiError> {
     let enabled = installed.iter().filter(|s| s.enabled).count();
     let connected = state.server_manager.connected_count().await;
     // Report what the running gateway enforces, not a settings row.
-    let auth_disabled = state.gateway_state.read().await.auth_disabled();
+    let (auth_disabled, public_base_url) = {
+        let gateway = state.gateway_state.read().await;
+        (gateway.auth_disabled(), gateway.public_base_url.clone())
+    };
 
     let status = DaemonStatus {
         pid: state.pid,
@@ -409,6 +412,7 @@ async fn status(state: &ControlState) -> Result<serde_json::Value, ApiError> {
         enabled_servers: enabled,
         log_dir: Some(state.runtime.logs_dir.to_string_lossy().to_string()),
         attach_api: mcpmux_control::ATTACH_API_VERSION,
+        public_base_url,
     };
     Ok(serde_json::to_value(status).expect("DaemonStatus is serializable"))
 }
@@ -3965,6 +3969,12 @@ async fn apply_profile_change(state: &ControlState, queued: &mcpmux_core::Instal
         {
             warn!(error = %e, server_id = %installed.server_id, "[control] failed to disable server after its credential profile lost a required key");
         }
+        // The event at the top went out before this write: tell the UI
+        // again, or it keeps showing the server as enabled.
+        state.emit(DomainEvent::ServerDisabled {
+            space_id: space,
+            server_id: installed.server_id.clone(),
+        });
         return;
     }
     if let Err(e) = enable_and_connect_server(state, space, installed).await {

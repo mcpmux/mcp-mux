@@ -447,7 +447,10 @@ pub fn run() {
             //
             // The repositories are trait objects, so the same code works
             // whether the app owns the database or talks to a daemon.
-            {
+            // Attached, the daemon backfills at its own startup, and these
+            // calls would go over the socket and block the window on a busy
+            // daemon.
+            if !app.state::<AppState>().is_attached() {
                 let app_state_for_backfill: tauri::State<'_, AppState> = app.state();
                 // We can't borrow `app_state_for_backfill` across the await
                 // inside block_on, so snapshot the two repo handles we need.

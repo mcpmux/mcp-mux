@@ -1382,7 +1382,23 @@ pub const GATEWAY_AUTH_DISABLED_KEY: &str = "gateway.auth_disabled";
 /// the default (off while only this machine can reach the gateway).
 #[tauri::command]
 pub async fn get_gateway_auth_disabled(app_state: State<'_, AppState>) -> Result<bool, String> {
+    if app_state.is_attached() {
+        // What the daemon's gateway enforces, not a settings row it ignores.
+        return daemon_gateway_status(&app_state)
+            .await
+            .map(|status| status.auth_disabled);
+    }
     Ok(load_gateway_auth_disabled(&app_state).await)
+}
+
+/// The daemon takes its exposure settings from its command line, not from
+/// the settings this page writes: refuse instead of saving a value it would
+/// never apply.
+fn attached_flag_only(what: &str, flag: &str) -> String {
+    format!(
+        "McpMux is attached to the mcpmuxd daemon, which takes {what} from its {flag} flag. \
+         Set it there and restart the service."
+    )
 }
 
 /// Enable/disable system-wide inbound auth. Persists the setting AND mirrors it
@@ -1395,6 +1411,12 @@ pub async fn set_gateway_auth_disabled(
     app_state: State<'_, AppState>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<bool, String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only(
+            "inbound authentication",
+            "--auth-disabled",
+        ));
+    }
     if disabled {
         let configured = gateway_exposure_configured(&app_state.settings_repository).await;
         let running = {
@@ -1440,6 +1462,14 @@ pub async fn get_gateway_public_url_settings(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     app_state: State<'_, AppState>,
 ) -> Result<GatewayPublicUrlSettings, String> {
+    if app_state.is_attached() {
+        let status = daemon_gateway_status(&app_state).await?;
+        return Ok(GatewayPublicUrlSettings {
+            configured_public_base_url: status.public_base_url.clone(),
+            active_public_base_url: status.public_base_url.or(Some(status.gateway_url)),
+            local_base_url: Some(format!("http://localhost:{}", status.port)),
+        });
+    }
     let configured_public_base_url = load_public_base_url(&app_state).await;
     let (active_public_base_url, local_base_url) = {
         let state = gateway_state.read().await;
@@ -1471,6 +1501,9 @@ pub async fn set_gateway_public_base_url(
     public_base_url: Option<String>,
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only("its public URL", "--public-base-url"));
+    }
     let normalized = match public_base_url.as_deref() {
         Some(raw) => normalize_public_base_url(raw)?,
         None => None,
@@ -1500,6 +1533,9 @@ pub async fn set_gateway_public_base_url(
 
 #[tauri::command]
 pub async fn reset_gateway_public_base_url(app_state: State<'_, AppState>) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only("its public URL", "--public-base-url"));
+    }
     app_state
         .settings_repository
         .delete(GATEWAY_PUBLIC_BASE_URL_KEY)
@@ -1513,6 +1549,10 @@ pub async fn reset_gateway_public_base_url(app_state: State<'_, AppState>) -> Re
 /// Whether the gateway is configured to bind all network interfaces (`0.0.0.0`).
 #[tauri::command]
 pub async fn get_gateway_network_access(app_state: State<'_, AppState>) -> Result<bool, String> {
+    // The daemon's gateway listens on 127.0.0.1 only.
+    if app_state.is_attached() {
+        return Ok(false);
+    }
     Ok(load_network_access(&app_state).await)
 }
 
@@ -1524,6 +1564,13 @@ pub async fn set_gateway_network_access(
     enabled: bool,
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(
+            "McpMux is attached to the mcpmuxd daemon, whose gateway listens on \
+                    127.0.0.1 only: network access is not available while attached."
+                .to_string(),
+        );
+    }
     app_state
         .settings_repository
         .set(

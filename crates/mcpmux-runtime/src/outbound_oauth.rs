@@ -481,6 +481,32 @@ pub async fn clear_preregistered_oauth_client(
     // profile (e.g. after a master key reset) must not block clearing the client.
     ensure_http_transport(&installed, server_id)?;
 
+    let callback_port = || async {
+        resolve_oauth_callback_port(
+            runtime.repositories.app_settings.as_ref(),
+            handles.pool_service,
+        )
+        .await
+    };
+
+    // Without a custom client there is nothing to clear: an automatic
+    // (DCR/CIMD) client and its tokens stay, and so does the connection.
+    let has_custom_client = runtime
+        .repositories
+        .backend_oauth
+        .get_summary(&space_id, server_id)
+        .await
+        .map_err(|e| OutboundOAuthError::Internal(format!("Failed to read OAuth client: {e}")))?
+        .is_some_and(|summary| summary.user_configured);
+    if !has_custom_client {
+        info!(
+            space_id = %space_id,
+            server_id = %server_id,
+            "[OutboundOAuth] No custom OAuth client to clear"
+        );
+        return Ok(callback_port().await);
+    }
+
     // Tear down live instance, pending OAuth flows, and tokens before deleting,
     // holding the registration lock so a sign-in that started earlier can't
     // write the registration back after it is deleted.
@@ -510,12 +536,7 @@ pub async fn clear_preregistered_oauth_client(
             server_id: server_id.to_string(),
         });
 
-    let callback_port = resolve_oauth_callback_port(
-        runtime.repositories.app_settings.as_ref(),
-        handles.pool_service,
-    )
-    .await;
-    Ok(callback_port)
+    Ok(callback_port().await)
 }
 
 #[cfg(test)]
@@ -892,6 +913,65 @@ mod tests {
         // Empty: removed (request the advertised scopes again)
         let (summary, _) = set(Some("")).await.unwrap();
         assert_eq!(summary.scopes, None);
+    }
+
+    #[tokio::test]
+    async fn clear_without_a_custom_client_keeps_the_automatic_client_and_tokens() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "auto",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        OutboundOAuthRepository::save(
+            runtime.repositories.backend_oauth.as_ref(),
+            &OutboundOAuthRegistration::new(
+                space.id,
+                "auto",
+                "https://mcp.example.com/",
+                "dcr-client",
+                "http://127.0.0.1:45819/oauth2redirect",
+            ),
+        )
+        .await
+        .unwrap();
+        mcpmux_core::CredentialRepository::save(
+            runtime.repositories.credential.as_ref(),
+            &mcpmux_core::Credential::access_token(space.id, "auto", "live-token", None),
+        )
+        .await
+        .unwrap();
+
+        clear_preregistered_oauth_client(
+            &runtime,
+            space.id,
+            "auto",
+            OutboundOAuthRuntimeHandles::default(),
+        )
+        .await
+        .expect("clearing without a custom client is a no-op");
+
+        let reg = runtime
+            .repositories
+            .backend_oauth
+            .get(&space.id, "auto")
+            .await
+            .unwrap()
+            .expect("the automatic client stays");
+        assert_eq!(reg.client_id, "dcr-client");
+        assert!(mcpmux_core::CredentialRepository::get(
+            runtime.repositories.credential.as_ref(),
+            &space.id,
+            "auto",
+            &mcpmux_core::CredentialType::AccessToken,
+        )
+        .await
+        .unwrap()
+        .is_some());
     }
 
     #[tokio::test]

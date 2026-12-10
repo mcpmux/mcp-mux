@@ -34,11 +34,14 @@ pub struct DatabaseCredentialStore {
     server_url: String,
     credential_repo: Arc<dyn CredentialRepository>,
     backend_oauth_repo: Arc<dyn OutboundOAuthRepository>,
-    /// The server's generation when this store was created (or its sign-in
+    /// The server's generations when this store was created (or its sign-in
     /// started). Writes are refused once the server's client or credentials
-    /// were changed since: the client saved or cleared, a logout, disconnect,
-    /// disable or removal. Those also drop the connection that owns this store,
-    /// so a refresh still in flight can't put back what they deleted.
+    /// changed since: the client saved or cleared, a logout, a disconnect that
+    /// clears tokens, removal. Those also drop the connection that owns this
+    /// store, so a refresh still in flight can't put back what they deleted.
+    /// A disconnect or disable that keeps the tokens doesn't stop a refresh
+    /// from storing its rotated tokens. A sign-in's store (see
+    /// [`Self::with_flow_ticket`]) is also stopped by any cancel.
     ticket: FlowTicket,
 }
 
@@ -52,7 +55,7 @@ impl DatabaseCredentialStore {
     ) -> Self {
         let server_id = server_id.into();
         Self {
-            ticket: RegistrationGuards::shared().ticket(space_id, &server_id),
+            ticket: RegistrationGuards::shared().connection_ticket(space_id, &server_id),
             space_id,
             server_id,
             server_url: server_url.into(),
@@ -841,6 +844,49 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// A disconnect or disable keeps the tokens and only cancels the sign-in:
+    /// a refresh by the connection that was open then still stores the
+    /// rotated refresh token (the provider already invalidated the old one).
+    #[tokio::test]
+    async fn test_refresh_saved_after_a_cancel_that_keeps_the_tokens() {
+        let space_id = Uuid::new_v4();
+        let server_id = "test-server";
+        let cred_repo = Arc::new(MockCredentialRepo::new());
+        let oauth_repo = Arc::new(MockOAuthRepo::new());
+        let connection = DatabaseCredentialStore::new(
+            space_id,
+            server_id,
+            "https://test.example.com",
+            Arc::clone(&cred_repo) as Arc<dyn CredentialRepository>,
+            Arc::clone(&oauth_repo) as Arc<dyn OutboundOAuthRepository>,
+        );
+
+        // Disconnect: lock, cancel the sign-in, release
+        let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
+        RegistrationGuards::shared().bump(space_id, server_id);
+        drop(lock);
+
+        connection
+            .save(StoredCredentials::new(
+                "client-a".to_string(),
+                Some(build_token_response(
+                    "refreshed".to_string(),
+                    Some("rotated".to_string()),
+                    Some(std::time::Duration::from_secs(3600)),
+                )),
+                Vec::new(),
+                None,
+            ))
+            .await
+            .expect("a refresh after a disconnect keeps its rotated tokens");
+        let refresh = cred_repo
+            .get(&space_id, server_id, &CredentialType::RefreshToken)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(refresh.value, "rotated");
     }
 
     #[tokio::test]

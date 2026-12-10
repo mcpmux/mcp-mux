@@ -237,9 +237,10 @@ pub async fn disable_server_v2(
         .map_err(|e| format!("Failed to get server: {}", e))?
         .ok_or_else(|| format!("Server {} not installed", server_id))?;
 
-    // A sign-in still running can't store tokens for the disabled server.
+    // Disabling keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
     let _registration_lock = RegistrationGuards::shared()
-        .lock_registration(space_uuid, &server_id)
+        .lock(space_uuid, &server_id)
         .await;
 
     // The gateway may be stopped (no manager or pool): disabling then only
@@ -590,8 +591,10 @@ pub async fn disconnect_server_v2(
     };
 
     let key = ServerKey::new(space_uuid, &server_id);
+    // Disconnecting keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
     let _registration_lock = RegistrationGuards::shared()
-        .lock_registration(space_uuid, &server_id)
+        .lock(space_uuid, &server_id)
         .await;
 
     // 1. Close active connection only

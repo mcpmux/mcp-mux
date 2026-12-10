@@ -1,19 +1,28 @@
-//! Per-server ordering between an OAuth sign-in and changes to its client.
+//! Per-server ordering between an OAuth sign-in, token refreshes and changes
+//! to the server's client or credentials.
 //!
 //! A sign-in reads the server's client registration, then spends seconds on
 //! network discovery before it writes anything. Meanwhile the user can save a
-//! different pre-registered client, clear it, or disconnect the server. Those
-//! actions cancel the server's flow, which bumps the server's *generation*.
-//! A sign-in remembers the generation it started under and makes each of its
-//! writes (registration, tokens, the pending-flow entry) only while holding the
-//! server's registration lock and only if the generation is unchanged.
+//! different pre-registered client, clear it, log out, or disconnect or
+//! disable the server. Each server has two generations:
 //!
-//! Set, Clear, logout and disconnect hold a [`RegistrationLock`] while they
-//! cancel and write. Taking it and releasing it each bump the generation, so a
-//! sign-in that started before the release, even one that read the
-//! registration between the cancel and the write, can't write afterwards.
-//! Token refreshes outside a sign-in take the same lock for their writes, so
-//! their check of the stored client and their write happen together.
+//! - The *flow* generation, bumped by every cancel of the server's sign-in
+//!   (disconnect, disable, cancel, and all credential changes).
+//! - The *credential* generation, bumped only when the server's client or
+//!   credentials change or are deleted (Set/Clear of the client, logout, a
+//!   disconnect that clears tokens, removal, an import purge).
+//!
+//! A sign-in's [`FlowTicket`] needs both unchanged; a connection's ticket
+//! (for its token refreshes) only the credential generation, so a refresh in
+//! flight when the server is disconnected or disabled, which keep the
+//! tokens, still stores the rotated refresh token. Each write happens only
+//! while holding the server's registration lock and only with a current
+//! ticket.
+//!
+//! Credential changes hold a [`RegistrationLock`] while they cancel and write.
+//! Taking it and releasing it each bump both generations, so a sign-in that
+//! started before the release, even one that read the registration between
+//! the cancel and the write, can't write afterwards.
 //!
 //! The guards are process-wide ([`RegistrationGuards::shared`]): every OAuth
 //! manager and credential store of the process orders against the same locks,
@@ -30,8 +39,19 @@ type ServerKey = (Uuid, String);
 /// Shared generation counters and registration locks, keyed by Space and server.
 #[derive(Clone, Default)]
 pub struct RegistrationGuards {
-    generations: Arc<DashMap<ServerKey, u64>>,
+    flow_generations: Arc<DashMap<ServerKey, u64>>,
+    credential_generations: Arc<DashMap<ServerKey, u64>>,
     locks: Arc<DashMap<ServerKey, Arc<Mutex<()>>>>,
+}
+
+fn read_generation(map: &DashMap<ServerKey, u64>, space_id: Uuid, server_id: &str) -> u64 {
+    map.get(&(space_id, server_id.to_string()))
+        .map(|g| *g)
+        .unwrap_or(0)
+}
+
+fn bump_generation(map: &DashMap<ServerKey, u64>, space_id: Uuid, server_id: &str) {
+    *map.entry((space_id, server_id.to_string())).or_insert(0) += 1;
 }
 
 impl RegistrationGuards {
@@ -46,28 +66,25 @@ impl RegistrationGuards {
         SHARED.get_or_init(Self::new).clone()
     }
 
-    /// The server's current generation.
-    pub fn generation(&self, space_id: Uuid, server_id: &str) -> u64 {
-        self.generations
-            .get(&(space_id, server_id.to_string()))
-            .map(|g| *g)
-            .unwrap_or(0)
+    /// Invalidate every sign-in that started before this call (a cancel).
+    /// Connections keep saving refreshed tokens.
+    pub fn bump(&self, space_id: Uuid, server_id: &str) {
+        bump_generation(&self.flow_generations, space_id, server_id);
     }
 
-    /// Invalidate every sign-in that started before this call.
-    pub fn bump(&self, space_id: Uuid, server_id: &str) {
-        *self
-            .generations
-            .entry((space_id, server_id.to_string()))
-            .or_insert(0) += 1;
+    /// Invalidate every sign-in and every connection's token writes that
+    /// started before this call (the server's credentials change).
+    pub fn bump_credentials(&self, space_id: Uuid, server_id: &str) {
+        bump_generation(&self.credential_generations, space_id, server_id);
+        self.bump(space_id, server_id);
     }
 
     /// Hold the server's registration lock for a change to its client or
-    /// credentials. Supersedes every sign-in started before the lock is
-    /// released.
+    /// credentials. Supersedes every sign-in, and every connection's token
+    /// writes, started before the lock is released.
     pub async fn lock_registration(&self, space_id: Uuid, server_id: &str) -> RegistrationLock {
         let guard = self.lock(space_id, server_id).await;
-        self.bump(space_id, server_id);
+        self.bump_credentials(space_id, server_id);
         RegistrationLock {
             guards: self.clone(),
             space_id,
@@ -76,8 +93,9 @@ impl RegistrationGuards {
         }
     }
 
-    /// Hold the server's registration lock (for a write that checks a ticket
-    /// or the stored client itself).
+    /// Hold the server's registration lock without changing a generation:
+    /// for a write that checks a ticket, or an action that keeps the server's
+    /// credentials (disconnect, disable) and only cancels its sign-in.
     pub async fn lock(&self, space_id: Uuid, server_id: &str) -> OwnedMutexGuard<()> {
         let lock = self
             .locks
@@ -87,13 +105,28 @@ impl RegistrationGuards {
         lock.lock_owned().await
     }
 
-    /// A ticket for a sign-in starting now.
+    /// A ticket for a sign-in starting now: superseded by any cancel or
+    /// credential change.
     pub fn ticket(&self, space_id: Uuid, server_id: &str) -> FlowTicket {
+        FlowTicket {
+            flow_generation: Some(read_generation(&self.flow_generations, space_id, server_id)),
+            ..self.connection_ticket(space_id, server_id)
+        }
+    }
+
+    /// A ticket for a connection's token writes (refreshes): superseded only
+    /// by a credential change.
+    pub fn connection_ticket(&self, space_id: Uuid, server_id: &str) -> FlowTicket {
         FlowTicket {
             guards: self.clone(),
             space_id,
             server_id: server_id.to_string(),
-            generation: self.generation(space_id, server_id),
+            flow_generation: None,
+            credential_generation: read_generation(
+                &self.credential_generations,
+                space_id,
+                server_id,
+            ),
         }
     }
 }
@@ -111,17 +144,30 @@ pub struct RegistrationLock {
 
 impl Drop for RegistrationLock {
     fn drop(&mut self) {
-        self.guards.bump(self.space_id, &self.server_id);
+        self.guards.bump_credentials(self.space_id, &self.server_id);
     }
 }
 
-/// The generation a sign-in started under.
+/// The generations a sign-in (or a connection) started under.
 #[derive(Clone)]
 pub struct FlowTicket {
     guards: RegistrationGuards,
     space_id: Uuid,
     server_id: String,
-    generation: u64,
+    /// `None` for a connection, which cancels don't supersede.
+    flow_generation: Option<u64>,
+    credential_generation: u64,
+}
+
+impl std::fmt::Debug for FlowTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FlowTicket")
+            .field("space_id", &self.space_id)
+            .field("server_id", &self.server_id)
+            .field("flow_generation", &self.flow_generation)
+            .field("credential_generation", &self.credential_generation)
+            .finish()
+    }
 }
 
 /// The sign-in was cancelled, or its client changed, after it started.
@@ -140,9 +186,22 @@ impl std::fmt::Display for FlowSuperseded {
 impl std::error::Error for FlowSuperseded {}
 
 impl FlowTicket {
-    /// Whether no cancel has happened since the sign-in started.
+    /// Whether nothing has superseded the sign-in (or connection) since it
+    /// started.
     pub fn is_current(&self) -> bool {
-        self.guards.generation(self.space_id, &self.server_id) == self.generation
+        let credentials_unchanged = read_generation(
+            &self.guards.credential_generations,
+            self.space_id,
+            &self.server_id,
+        ) == self.credential_generation;
+        let not_cancelled = self.flow_generation.is_none_or(|generation| {
+            read_generation(
+                &self.guards.flow_generations,
+                self.space_id,
+                &self.server_id,
+            ) == generation
+        });
+        credentials_unchanged && not_cancelled
     }
 
     /// Fail when the sign-in has been superseded.
@@ -229,6 +288,29 @@ mod tests {
         assert!(!blocked.await.unwrap(), "its write waits, then is refused");
         assert!(!during.is_current());
         assert!(guards.ticket(space, "srv").is_current());
+    }
+
+    #[tokio::test]
+    async fn a_cancel_supersedes_sign_ins_but_not_connections() {
+        let guards = RegistrationGuards::new();
+        let space = Uuid::new_v4();
+        let sign_in = guards.ticket(space, "srv");
+        let connection = guards.connection_ticket(space, "srv");
+
+        // Disconnect or disable: keeps the tokens, cancels the sign-in
+        let lock = guards.lock(space, "srv").await;
+        guards.bump(space, "srv");
+        drop(lock);
+        assert!(!sign_in.is_current());
+        assert!(
+            connection.lock_for_write().await.is_ok(),
+            "a refresh in flight still stores its rotated tokens"
+        );
+
+        // Logout or a client change supersedes both
+        drop(guards.lock_registration(space, "srv").await);
+        assert!(!connection.is_current());
+        assert!(guards.connection_ticket(space, "srv").is_current());
     }
 
     #[test]

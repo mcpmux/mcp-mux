@@ -36,7 +36,7 @@ use uuid::Uuid;
 use super::credential_store::DatabaseCredentialStore;
 use super::oauth_registration::{self, RegisteredClient};
 use super::oauth_utils;
-use super::registration_guard::{FlowSuperseded, RegistrationGuards, RegistrationLock};
+use super::registration_guard::{FlowSuperseded, FlowTicket, RegistrationGuards, RegistrationLock};
 
 /// Default OAuth timeout (5 minutes for user to complete browser auth)
 const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -123,6 +123,19 @@ pub struct OAuthCompleteEvent {
     /// True when the flow ended because it was explicitly cancelled (e.g. by
     /// disconnect, cancel_auth, or updating OAuth client credentials).
     pub cancelled: bool,
+    /// The sign-in's ticket. A consumer acting on a success checks it with
+    /// [`Self::is_current`] while holding the server's registration lock, so a
+    /// logout, disable or client change that ran after the sign-in isn't
+    /// undone.
+    pub ticket: Option<FlowTicket>,
+}
+
+impl OAuthCompleteEvent {
+    /// Whether nothing (a cancel, logout or client change) has superseded the
+    /// sign-in since it started. Check it under the registration lock.
+    pub fn is_current(&self) -> bool {
+        self.ticket.as_ref().is_none_or(FlowTicket::is_current)
+    }
 }
 
 /// Read a non-zero port from app settings.
@@ -2267,6 +2280,7 @@ impl OutboundOAuthManager {
                             success: false,
                             error: Some(error_msg),
                             flow_state: state_clone.clone(),
+                            ticket: Some(flow_ticket.clone()),
                             cancelled: false,
                         });
                         oauth_states.remove(&state_clone);
@@ -2300,6 +2314,7 @@ impl OutboundOAuthManager {
                                 success: false,
                                 error: Some("Missing authorization code".to_string()),
                                 flow_state: state_clone.clone(),
+                                ticket: Some(flow_ticket.clone()),
                                 cancelled: false,
                             });
                             oauth_states.remove(&state_clone);
@@ -2345,6 +2360,7 @@ impl OutboundOAuthManager {
                                 success: false,
                                 error: Some("OAuth state not found".to_string()),
                                 flow_state: state_clone.clone(),
+                                ticket: Some(flow_ticket.clone()),
                                 cancelled: false,
                             });
                             active_by_server.remove_if(
@@ -2476,6 +2492,7 @@ impl OutboundOAuthManager {
                             success: false,
                             error: Some(format!("Token exchange failed: {}", e)),
                             flow_state: state_clone.clone(),
+                            ticket: Some(flow_ticket.clone()),
                             cancelled: superseded,
                         });
                     } else {
@@ -2495,6 +2512,7 @@ impl OutboundOAuthManager {
                                     success: false,
                                     error: Some(format!("OAuth sign-in stopped: {}", e)),
                                     flow_state: state_clone.clone(),
+                                    ticket: Some(flow_ticket.clone()),
                                     cancelled: true,
                                 });
                             }
@@ -2550,6 +2568,7 @@ impl OutboundOAuthManager {
                                     success: true,
                                     error: None,
                                     flow_state: state_clone.clone(),
+                                    ticket: Some(flow_ticket.clone()),
                                     cancelled: false,
                                 });
                             }
@@ -2577,6 +2596,7 @@ impl OutboundOAuthManager {
                         success: false,
                         error: Some("Flow cancelled".to_string()),
                         flow_state: state_clone.clone(),
+                        ticket: Some(flow_ticket.clone()),
                         cancelled: true,
                     });
                 }
@@ -2605,6 +2625,7 @@ impl OutboundOAuthManager {
                         success: false,
                         error: Some(format!("Timeout after {}s", timeout.as_secs())),
                         flow_state: state_clone.clone(),
+                        ticket: Some(flow_ticket.clone()),
                         cancelled: false,
                     });
                 }

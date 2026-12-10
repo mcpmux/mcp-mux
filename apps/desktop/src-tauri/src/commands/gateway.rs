@@ -6,6 +6,7 @@ use crate::commands::server_manager::ServerManagerState;
 use crate::AppState;
 use mcpmux_core::service::{allocate_dynamic_port, is_port_available};
 use mcpmux_core::DomainEvent;
+use mcpmux_gateway::pool::RegistrationGuards;
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, FeatureService, InstalledServerInfo, OAuthCompleteEvent,
     PoolService, ResolvedTransport, ServerKey, ServerManager,
@@ -386,9 +387,36 @@ pub(crate) async fn init_gateway_runtime(
                         let space_id = event.space_id;
                         tokio::spawn(async move {
                             let key = ServerKey::new(space_id, &server_id);
+                            // State is written under the registration lock and only
+                            // while the sign-in is current: a logout, disable or
+                            // client change that ran after it set the state that
+                            // must stand.
+                            {
+                                let _lock = RegistrationGuards::shared()
+                                    .lock(space_id, &server_id)
+                                    .await;
+                                if !event.is_current() {
+                                    info!(
+                                        "[OAuth Handler] Sign-in for {} superseded, not reconnecting",
+                                        server_id
+                                    );
+                                    return;
+                                }
+                                sm.set_connecting(&key).await;
+                            }
                             info!("[OAuth Handler] Reconnecting {} after OAuth", server_id);
-                            sm.set_connecting(&key).await;
-                            match pool.reconnect_instance(space_id, &server_id).await {
+                            let result = pool.reconnect_instance(space_id, &server_id).await;
+                            let _lock = RegistrationGuards::shared()
+                                .lock(space_id, &server_id)
+                                .await;
+                            if !event.is_current() {
+                                info!(
+                                    "[OAuth Handler] Sign-in for {} superseded while reconnecting",
+                                    server_id
+                                );
+                                return;
+                            }
+                            match result {
                                 ConnectionResult::Connected { features, .. } => {
                                     info!(
                                         "[OAuth Handler] Reconnected {} — {} features",

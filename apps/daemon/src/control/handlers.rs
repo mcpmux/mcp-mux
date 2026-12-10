@@ -2005,11 +2005,10 @@ async fn servers_disable(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
-    // A sign-in still running can't store tokens for the disabled server.
-    let _registration_lock = state
-        .pool_service
-        .oauth_manager()
-        .lock_client_registration(space, &p.server_id)
+    // Disabling keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
+    let _registration_lock = mcpmux_gateway::pool::RegistrationGuards::shared()
+        .lock(space, &p.server_id)
         .await;
     state.pool_service.remove_instance(space, &p.server_id);
     state

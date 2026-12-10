@@ -120,7 +120,17 @@ impl DatabaseCredentialStore {
                 ))
             })?;
 
-        if !creds.client_id.is_empty() {
+        // A current sign-in may replace an automatic (DCR/CIMD) client stored
+        // earlier, e.g. when saving the client it just registered failed. A
+        // refresh by an older connection may not: a newer sign-in stored the
+        // row. A user-configured client is never replaced here.
+        let replace_registration = existing_summary.as_ref().is_some_and(|summary| {
+            !creds.client_id.is_empty()
+                && summary.client_id != creds.client_id
+                && !summary.user_configured
+                && self.ticket.is_sign_in()
+        });
+        if !creds.client_id.is_empty() && !replace_registration {
             if let Some(ref summary) = existing_summary {
                 if summary.client_id != creds.client_id {
                     warn!(
@@ -183,15 +193,27 @@ impl DatabaseCredentialStore {
             );
         }
 
-        // Save bare client registration only when none exists yet (when a full
-        // registration was already stored, existing_summary matched above).
-        if !creds.client_id.is_empty() && existing_summary.is_none() {
+        // Save a bare client registration when none exists yet, or when this
+        // sign-in replaces an automatic one (keeping its redirect URI). A full
+        // registration already stored for this client_id matched above.
+        if !creds.client_id.is_empty() && (existing_summary.is_none() || replace_registration) {
+            let redirect_uri = if replace_registration {
+                self.backend_oauth_repo
+                    .get(&self.space_id, &self.server_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .and_then(|reg| reg.redirect_uri.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
             let registration = OutboundOAuthRegistration::new(
                 self.space_id,
                 &self.server_id,
                 &self.server_url,
                 &creds.client_id,
-                String::new(),
+                redirect_uri,
             );
 
             self.backend_oauth_repo
@@ -844,6 +866,71 @@ mod tests {
             .await
             .unwrap()
             .is_some());
+    }
+
+    /// A sign-in whose own registration save failed finds an older automatic
+    /// client stored: its tokens and client replace it (keeping the redirect
+    /// URI). A refresh by an older connection never replaces a newer client,
+    /// and nothing here replaces a user-configured one.
+    #[tokio::test]
+    async fn test_a_current_sign_in_replaces_an_older_automatic_client() {
+        let space_id = Uuid::new_v4();
+        let server_id = "test-server";
+        let redirect = "http://127.0.0.1:45819/oauth2redirect";
+        let cred_repo = Arc::new(MockCredentialRepo::new());
+        let oauth_repo = Arc::new(MockOAuthRepo::new());
+        let store = || {
+            DatabaseCredentialStore::new(
+                space_id,
+                server_id,
+                "https://test.example.com",
+                Arc::clone(&cred_repo) as Arc<dyn CredentialRepository>,
+                Arc::clone(&oauth_repo) as Arc<dyn OutboundOAuthRepository>,
+            )
+        };
+        let credentials = |client_id: &str| {
+            StoredCredentials::new(
+                client_id.to_string(),
+                Some(build_token_response(
+                    "access".to_string(),
+                    Some("refresh".to_string()),
+                    Some(std::time::Duration::from_secs(3600)),
+                )),
+                Vec::new(),
+                None,
+            )
+        };
+        let stored = |client: &str, user_configured: bool| {
+            OutboundOAuthRegistration::new(
+                space_id,
+                server_id,
+                "https://test.example.com",
+                client,
+                redirect,
+            )
+            .with_user_configured(user_configured)
+        };
+        let sign_in =
+            || store().with_flow_ticket(RegistrationGuards::shared().ticket(space_id, server_id));
+
+        oauth_repo.save(&stored("dcr-old", false)).await.unwrap();
+        assert!(
+            store().save(credentials("dcr-new")).await.is_err(),
+            "a connection's refresh never replaces the stored client"
+        );
+        sign_in()
+            .save(credentials("dcr-new"))
+            .await
+            .expect("a current sign-in replaces an older automatic client");
+        let reg = oauth_repo.get(&space_id, server_id).await.unwrap().unwrap();
+        assert_eq!(reg.client_id, "dcr-new");
+        assert_eq!(reg.redirect_uri.as_deref(), Some(redirect));
+        assert!(!reg.user_configured);
+
+        oauth_repo.save(&stored("custom", true)).await.unwrap();
+        assert!(sign_in().save(credentials("dcr-new")).await.is_err());
+        let reg = oauth_repo.get(&space_id, server_id).await.unwrap().unwrap();
+        assert_eq!(reg.client_id, "custom");
     }
 
     /// A disconnect or disable keeps the tokens and only cancels the sign-in:

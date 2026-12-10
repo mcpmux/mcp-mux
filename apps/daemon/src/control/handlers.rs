@@ -2973,8 +2973,13 @@ async fn config_import(
     // Their connections and sign-ins stop first, and their registration locks
     // are held through the purge, so a refresh or sign-in still in flight
     // can't store their credentials again.
-    let mut registration_locks = Vec::with_capacity(result.removed.len());
-    for server_id in &result.removed {
+    // Taken in one order (sorted, once each), so imports running at the same
+    // time can't each hold a lock the other waits for.
+    let mut lock_order: Vec<&String> = result.removed.iter().collect();
+    lock_order.sort();
+    lock_order.dedup();
+    let mut registration_locks = Vec::with_capacity(lock_order.len());
+    for server_id in lock_order {
         registration_locks.push(
             state
                 .pool_service

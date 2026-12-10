@@ -875,43 +875,27 @@ impl OutboundOAuthManager {
         Self::plan_callback_port(settings.or(self.settings_repo.as_deref())).await
     }
 
-    /// The port the callback server would bind if it started now, keeping no
-    /// listener: the candidates of `ensure_callback_server` are bound and
-    /// released in turn. When none is free, a new port is found the same way
-    /// and saved as the fallback, which the server tries when it starts.
+    /// The port the callback server would bind if it started now. Its
+    /// candidates are bound and released in turn; nothing is kept or saved.
+    /// When none is free now (taken by another app, or still held by a stopping
+    /// gateway), this is the saved fallback, else the preferred port: a
+    /// sign-in started then would pick and save a new port, which is shown from
+    /// then on.
     pub async fn plan_callback_port(
         settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
     ) -> u16 {
-        let (persisted_port, candidates) = Self::callback_port_candidates(settings).await;
+        let (_, candidates) = Self::callback_port_candidates(settings).await;
         for (port, _) in &candidates {
             if Self::bind_loopback_pair(*port).await.is_ok() {
                 return *port;
             }
         }
-        let preferred = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
-        let port = match Self::bind_dynamic_loopback_pair().await {
-            Ok((v4, _)) => match v4.local_addr() {
-                Ok(addr) => addr.port(),
-                Err(_) => return preferred,
-            },
-            Err(e) => {
-                warn!("[OAuth] No callback port is free: {}", e);
-                return preferred;
-            }
-        };
-        if let Some(settings) = settings {
-            if let Err(e) = settings
-                .set(CALLBACK_FALLBACK_PORT_SETTING, &port.to_string())
-                .await
-            {
-                warn!(
-                    "[OAuth] Failed to persist fallback callback port {}: {}",
-                    port, e
-                );
-                return preferred;
-            }
-        }
-        port
+        candidates
+            .iter()
+            .find(|(_, source)| *source == "fallback")
+            .or(candidates.first())
+            .map(|(port, _)| *port)
+            .unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT)
     }
 
     /// Get or start the shared callback server

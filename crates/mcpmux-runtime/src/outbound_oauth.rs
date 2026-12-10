@@ -2,12 +2,14 @@
 //! desktop app and the headless `mcpmuxd` daemon.
 //!
 //! Centralizes:
-//! - Non-binding callback port resolution (never eagerly binds `45819` on reads)
+//! - Callback port resolution for reads: the port a sign-in would bind, probed
+//!   (bound and released) and never kept or saved
 //! - PR #299 credential-profile-aware HTTP transport URL resolution + HTTPS/loopback check
 //! - Zero-decryption `get_summary()` lookups before `get()` (prevents master-key-reset lockout)
 //! - Same-`client_id` guard on secret preservation (prevents silent cross-app secret carryover)
 //! - Partial-update preservation of `token_endpoint_auth_method` and `redirect_host`
-//! - Teardown-before-write ordering (prevents in-flight OAuth exchange/refresh clobbering)
+//! - Changes under the server's registration lock (an in-flight OAuth exchange or
+//!   refresh can't clobber them), saving before the teardown
 //! - Unconditional `ServerManager` + feature-availability reset (works for disabled servers
 //!   and when the gateway is stopped)
 
@@ -199,9 +201,9 @@ async fn lock_client_registration(space_id: Uuid, server_id: &str) -> Registrati
 /// Tear down live connections, pending OAuth flows, stored tokens, cached
 /// availability, and in-memory `ServerManager` state for `server_id`.
 ///
-/// Always invoked BEFORE persisting or deleting the `outbound_oauth_clients` row
-/// so an in-flight OAuth exchange or refresh cannot race and clobber the new
-/// registration.
+/// Call it while holding [`lock_client_registration`]: an OAuth exchange or
+/// refresh in flight then can't write until the change is done, and is
+/// superseded when the lock is released.
 async fn reset_server_oauth_runtime(
     runtime: &Runtime,
     space_id: Uuid,
@@ -406,10 +408,6 @@ pub async fn set_preregistered_oauth_client(
     .await;
     let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
 
-    // Tear down live instance, pending OAuth flows, and old tokens BEFORE saving
-    // the new registration so an in-flight flow cannot race and overwrite it.
-    reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
-
     let now = chrono::Utc::now();
     let registration = OutboundOAuthRegistration {
         id: Uuid::new_v4(),
@@ -431,6 +429,12 @@ pub async fn set_preregistered_oauth_client(
     repo.save(&registration).await.map_err(|e| {
         OutboundOAuthError::Internal(format!("Failed to save OAuth client credentials: {e}"))
     })?;
+
+    // Then tear down the live instance, pending OAuth flows and the old client's
+    // tokens. Saved first so a failed save leaves the server signed in with its
+    // old client; the registration lock keeps a sign-in or refresh in flight
+    // from writing in between.
+    reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
 
     info!(
         space_id = %space_id,
@@ -489,6 +493,11 @@ pub async fn clear_preregistered_oauth_client(
         .await
     };
 
+    // Read under the server's lock, so a Set still writing is seen. Upgraded to
+    // a registration lock only when there is a client to clear: that
+    // supersedes the server's sign-ins and connections.
+    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
+
     // Without a custom client there is nothing to clear: an automatic
     // (DCR/CIMD) client and its tokens stay, and so does the connection.
     let has_custom_client = runtime
@@ -499,6 +508,7 @@ pub async fn clear_preregistered_oauth_client(
         .map_err(|e| OutboundOAuthError::Internal(format!("Failed to read OAuth client: {e}")))?
         .is_some_and(|summary| summary.user_configured);
     if !has_custom_client {
+        drop(lock);
         info!(
             space_id = %space_id,
             server_id = %server_id,
@@ -506,11 +516,11 @@ pub async fn clear_preregistered_oauth_client(
         );
         return Ok(callback_port().await);
     }
+    let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
 
     // Tear down live instance, pending OAuth flows, and tokens before deleting,
     // holding the registration lock so a sign-in that started earlier can't
     // write the registration back after it is deleted.
-    let _registration_lock = lock_client_registration(space_id, server_id).await;
     reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
 
     runtime
@@ -657,14 +667,28 @@ mod tests {
             .unwrap();
         assert_eq!(resolve_oauth_callback_port(settings, None).await, fallback);
 
-        // With no candidate free, a new port is saved as the fallback, so the
-        // callback server binds the port shown
+        // With no candidate free (e.g. a stopping gateway still holds them), the
+        // saved fallback is shown and nothing is saved: only the callback server
+        // picks and saves a new port
         let _hold_fallback = std::net::TcpListener::bind(("127.0.0.1", fallback)).unwrap();
-        let planned = resolve_oauth_callback_port(settings, None).await;
-        assert!(![preferred, fallback, branding::DEFAULT_OAUTH_CALLBACK_PORT].contains(&planned));
+        assert_eq!(resolve_oauth_callback_port(settings, None).await, fallback);
         assert_eq!(
             settings.get("oauth.callback_fallback_port").await.unwrap(),
-            Some(planned.to_string())
+            Some(fallback.to_string())
+        );
+        settings
+            .delete("oauth.callback_fallback_port")
+            .await
+            .unwrap();
+        assert_eq!(
+            resolve_oauth_callback_port(settings, None).await,
+            preferred,
+            "without a saved fallback, the preferred port"
+        );
+        assert_eq!(
+            settings.get("oauth.callback_fallback_port").await.unwrap(),
+            None,
+            "reading the redirect URL saves no port"
         );
         assert_eq!(
             settings.get("oauth.callback_port").await.unwrap(),
@@ -913,6 +937,60 @@ mod tests {
         // Empty: removed (request the advertised scopes again)
         let (summary, _) = set(Some("")).await.unwrap();
         assert_eq!(summary.scopes, None);
+    }
+
+    #[tokio::test]
+    async fn clear_waits_for_a_set_in_progress_and_clears_what_it_saved() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+
+        // A Set holds the lock and hasn't written yet when Clear arrives
+        let set_lock = lock_client_registration(space.id, "srv").await;
+        let clear = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                clear_preregistered_oauth_client(
+                    &runtime,
+                    space.id,
+                    "srv",
+                    OutboundOAuthRuntimeHandles::default(),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert!(!clear.is_finished(), "Clear waits for the Set");
+        OutboundOAuthRepository::save(
+            runtime.repositories.backend_oauth.as_ref(),
+            &OutboundOAuthRegistration::new(
+                space.id,
+                "srv",
+                "https://mcp.example.com/",
+                "custom",
+                "http://localhost:45819/oauth2redirect",
+            )
+            .with_user_configured(true),
+        )
+        .await
+        .unwrap();
+        drop(set_lock);
+
+        clear.await.unwrap().expect("clear");
+        assert!(runtime
+            .repositories
+            .backend_oauth
+            .get_summary(&space.id, "srv")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

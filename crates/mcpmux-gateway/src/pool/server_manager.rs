@@ -1177,6 +1177,16 @@ impl ServerManager {
                 );
                 return;
             }
+            // A sign-in started on a connected server records its URL (handled
+            // above), so this is an abandoned flow timing out or failing late:
+            // the connection is fine.
+            None if state.status == ConnectionStatus::Connected => {
+                debug!(
+                    server_id = %key.server_id,
+                    "[ServerManager] Ignoring OAuth failure from an abandoned flow; server is connected"
+                );
+                return;
+            }
             None => {}
         }
         drop(state);

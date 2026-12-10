@@ -514,3 +514,21 @@ fn assert_event_status(
         expected_server_id, expected_status
     );
 }
+
+#[tokio::test]
+async fn oauth_failure_of_an_abandoned_flow_leaves_a_connected_server_connected() {
+    let harness = ServerManagerTestHarness::new().await;
+    let key = test_key("server-1");
+
+    // E.g. a bulk connect's flow (no URL recorded) times out after the server
+    // connected another way.
+    harness
+        .manager
+        .set_connected(&key, Default::default())
+        .await;
+    harness
+        .manager
+        .handle_oauth_failure(&key, "abandoned", "Flow timed out".to_string(), false)
+        .await;
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Connected);
+}

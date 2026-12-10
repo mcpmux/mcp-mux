@@ -24,6 +24,7 @@ use super::context::ConnectionContext;
 use super::features::{CachedFeatures, FeatureService};
 use super::instance::{InstanceKey, InstanceState, ServerInstance};
 use super::oauth::OutboundOAuthManager;
+use super::registration_guard::{FlowTicket, RegistrationGuards};
 use super::token::TokenService;
 use super::transport::{ResolvedTransport, TransportType};
 
@@ -307,9 +308,14 @@ impl PoolService {
             }
 
             // Existing instance but not healthy - reconnect through it
+            let ticket =
+                RegistrationGuards::shared().connection_ticket(ctx.space_id, &ctx.server_id);
             let result = self
                 .connection_service
                 .connect_with_instance(ctx, &instance, &self.feature_service)
+                .await;
+            let result = self
+                .reap_if_superseded(&key, &instance, &ticket, result)
                 .await;
             return self.reap_if_shutting_down(&key, &instance, result).await;
         }
@@ -340,9 +346,13 @@ impl PoolService {
         self.instances.insert(key.clone(), instance.clone());
 
         // Connect through connection service
+        let ticket = RegistrationGuards::shared().connection_ticket(ctx.space_id, &ctx.server_id);
         let result = self
             .connection_service
             .connect_with_instance(ctx, &instance, &self.feature_service)
+            .await;
+        let result = self
+            .reap_if_superseded(&key, &instance, &ticket, result)
             .await;
 
         // If connection failed completely (or its sign-in was superseded),
@@ -356,6 +366,49 @@ impl PoolService {
         }
 
         self.reap_if_shutting_down(&key, &instance, result).await
+    }
+
+    /// Drop a connection that completed after a change to the server's
+    /// credentials (client Set/Clear, logout, removal) began, or after an
+    /// action that removed its instance (disable, disconnect).
+    ///
+    /// Its credential store took its ticket during the change, so it could
+    /// never save a refreshed token; and an instance no longer in the pool has
+    /// nothing that would close it. Checked under the server's registration
+    /// lock, which a change holds until it has superseded such tickets.
+    async fn reap_if_superseded(
+        &self,
+        key: &(Uuid, String),
+        instance: &Arc<ServerInstance>,
+        ticket: &FlowTicket,
+        result: ConnectionResult,
+    ) -> ConnectionResult {
+        if !matches!(result, ConnectionResult::Connected { .. }) {
+            return result;
+        }
+        let superseded = {
+            let _lock = RegistrationGuards::shared().lock(key.0, &key.1).await;
+            let in_pool = self
+                .instances
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), instance));
+            !ticket.is_current() || !in_pool
+        };
+        if !superseded {
+            return result;
+        }
+        info!(
+            "[PoolService] Dropping the connection to {}/{}: its server was changed while it connected",
+            key.0, key.1
+        );
+        instance.shutdown().await;
+        self.instances
+            .remove_if(key, |_, current| Arc::ptr_eq(current, instance));
+        ConnectionResult::Superseded {
+            reason: "the server was disconnected, or its OAuth client or sign-in changed, \
+                     while it was connecting"
+                .to_string(),
+        }
     }
 
     /// Drop a connection that completed after [`PoolService::shutdown`] began.
@@ -565,9 +618,13 @@ impl PoolService {
         );
 
         // Reconnect using connection service with OAuth tokens
+        let ticket = RegistrationGuards::shared().connection_ticket(space_id, server_id);
         let result = self
             .connection_service
             .reconnect_after_oauth(space_id, server_id, &instance, &self.feature_service)
+            .await;
+        let result = self
+            .reap_if_superseded(&key, &instance, &ticket, result)
             .await;
         // Not serialized with shutdown() via the connect lock, so a reconnect
         // that finishes after the drain closes its own client here.

@@ -84,6 +84,18 @@ impl RegistrationGuards {
     /// writes, started before the lock is released.
     pub async fn lock_registration(&self, space_id: Uuid, server_id: &str) -> RegistrationLock {
         let guard = self.lock(space_id, server_id).await;
+        self.upgrade(space_id, server_id, guard)
+    }
+
+    /// Turn the server's held plain lock (from [`Self::lock`]) into a
+    /// registration lock, e.g. once a read under it shows there is a change to
+    /// make.
+    pub fn upgrade(
+        &self,
+        space_id: Uuid,
+        server_id: &str,
+        guard: OwnedMutexGuard<()>,
+    ) -> RegistrationLock {
         self.bump_credentials(space_id, server_id);
         RegistrationLock {
             guards: self.clone(),
@@ -202,6 +214,11 @@ impl FlowTicket {
             ) == generation
         });
         credentials_unchanged && not_cancelled
+    }
+
+    /// Whether this is a sign-in's ticket (not a connection's).
+    pub fn is_sign_in(&self) -> bool {
+        self.flow_generation.is_some()
     }
 
     /// Fail when the sign-in has been superseded.

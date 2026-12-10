@@ -7,9 +7,9 @@
 //! - `client_secret` is NEVER returned over IPC (`ServerOAuthClientInfo` structurally
 //!   omits it and only reports `hasClientSecret`).
 //! - `client_secret` is NEVER written to logs (redacted in `Debug`, zeroized on `Drop`).
-//! - Read commands use `get_summary` / `list_summaries_for_space` and non-binding port
-//!   resolution so stored secrets are not decrypted and callback port `45819` is never
-//!   eagerly bound on read calls.
+//! - Read commands use `get_summary` / `list_summaries_for_space`, so stored secrets
+//!   are not decrypted, and resolve the callback port by probing: candidate ports are
+//!   bound and released, never kept, and no port setting is saved on a read.
 
 use std::collections::HashMap;
 use std::sync::Arc;

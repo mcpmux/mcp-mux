@@ -20,8 +20,7 @@ use mcpmux_core::{
     branding, normalize_preregistered_redirect_host, normalize_preregistered_scopes,
     normalize_token_endpoint_auth_method, validate_auth_method_secret_combination,
     validate_preregistered_client_id, validate_preregistered_client_secret, AppSettingsRepository,
-    DomainEvent, InstalledServer, OutboundOAuthClientSummary, OutboundOAuthRegistration,
-    TransportConfig,
+    InstalledServer, OutboundOAuthClientSummary, OutboundOAuthRegistration, TransportConfig,
 };
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
 use mcpmux_gateway::pool::{checked_oauth_url, RegistrationGuards};
@@ -211,27 +210,30 @@ async fn reset_server_oauth_runtime(
             .cancel_flow_for_space(space_id, server_id);
     }
 
-    runtime
+    // Every step runs even when an earlier one fails; the first failure is
+    // returned at the end.
+    let mut failure = None;
+    if let Err(e) = runtime
         .repositories
         .credential
         .clear_tokens(&space_id, server_id)
         .await
-        .map_err(|e| {
-            OutboundOAuthError::Internal(format!(
-                "Failed to clear OAuth tokens for '{server_id}': {e}"
-            ))
-        })?;
+    {
+        failure.get_or_insert(OutboundOAuthError::Internal(format!(
+            "Failed to clear OAuth tokens for '{server_id}': {e}"
+        )));
+    }
 
-    runtime
+    if let Err(e) = runtime
         .repositories
         .installed_server
         .set_oauth_connected(&installed.id, false)
         .await
-        .map_err(|e| {
-            OutboundOAuthError::Internal(format!(
-                "Failed to reset OAuth connection state for '{server_id}': {e}"
-            ))
-        })?;
+    {
+        failure.get_or_insert(OutboundOAuthError::Internal(format!(
+            "Failed to reset OAuth connection state for '{server_id}': {e}"
+        )));
+    }
 
     // Mark cached server features unavailable unconditionally — including when
     // the server is disabled or the desktop gateway is stopped.
@@ -272,7 +274,7 @@ async fn reset_server_oauth_runtime(
         }
     }
 
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
 
 /// Save or update a pre-registered OAuth client for an installed HTTP server.
@@ -285,6 +287,13 @@ pub async fn set_preregistered_oauth_client(
     input: SetOutboundOAuthClientInput,
     handles: OutboundOAuthRuntimeHandles<'_>,
 ) -> Result<(OutboundOAuthClientSummary, u16), OutboundOAuthError> {
+    // Held from the reads of the server and its current client until the new
+    // client is written: a sign-in, refresh, disable or logout can't change
+    // them in between. Upgraded to a registration lock (superseding the
+    // server's sign-ins and connections) only once a changed client is saved,
+    // so a rejected or failed Set leaves them alone.
+    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
+
     let space_id_str = space_id.to_string();
     let installed = runtime
         .repositories
@@ -314,13 +323,6 @@ pub async fn set_preregistered_oauth_client(
         None => None,
     };
 
-    // Held from the read of the current registration until the new one is
-    // written: a sign-in or refresh can't write in between. Upgraded to a
-    // registration lock (superseding the server's sign-ins and connections)
-    // only once the new client is saved, so a rejected or failed Set leaves
-    // them alone.
-    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
-
     let repo = &runtime.repositories.backend_oauth;
     // Zero-decryption metadata lookup first so replacing or clearing an
     // undecryptable secret (e.g. after a master key reset) is never blocked.
@@ -329,6 +331,7 @@ pub async fn set_preregistered_oauth_client(
     })?;
 
     let existing_is_user = existing_summary.as_ref().is_some_and(|s| s.user_configured);
+    let secret_from_input = validated_secret.is_some();
 
     let effective_secret: Option<Zeroizing<String>> = if input.clear_client_secret {
         None
@@ -410,6 +413,24 @@ pub async fn set_preregistered_oauth_client(
     .await;
     let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
 
+    // Whether the tokens stored now were issued to the client being saved: same
+    // client_id, secret, auth method and scopes as the saved custom client.
+    let existing_user_client = existing_summary.as_ref().filter(|s| s.user_configured);
+    let mut credentials_unchanged = existing_user_client.is_some_and(|s| {
+        s.client_id == client_id
+            && s.token_endpoint_auth_method == auth_method
+            && s.scopes == scopes
+            && s.has_client_secret == effective_secret.is_some()
+    });
+    if credentials_unchanged && secret_from_input {
+        // A secret was entered: unchanged only if it is the one saved
+        let saved = repo.get(&space_id, server_id).await.ok().flatten();
+        let saved_secret = saved.as_ref().and_then(|r| r.client_secret.as_deref());
+        credentials_unchanged = saved_secret == effective_secret.as_deref().map(String::as_str);
+    }
+    let redirect_changed = existing_user_client
+        .is_none_or(|s| s.redirect_uri.as_deref() != Some(redirect_uri.as_str()));
+
     let now = chrono::Utc::now();
     let registration = OutboundOAuthRegistration {
         id: Uuid::new_v4(),
@@ -432,12 +453,34 @@ pub async fn set_preregistered_oauth_client(
         OutboundOAuthError::Internal(format!("Failed to save OAuth client credentials: {e}"))
     })?;
 
-    // Then tear down the live instance, pending OAuth flows and the old client's
-    // tokens. Saved first so a failed save leaves the server signed in with its
-    // old client; the lock keeps a sign-in or refresh in flight from writing in
-    // between.
-    let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
-    reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
+    if credentials_unchanged {
+        // The tokens were issued to this same client: the connection and sign-in
+        // stay. A sign-in in progress still redirects to the old URL, so it is
+        // cancelled when that changed.
+        if redirect_changed {
+            match handles.pool_service {
+                Some(pool) => pool
+                    .oauth_manager()
+                    .cancel_flow_for_space(space_id, server_id),
+                None => RegistrationGuards::shared().bump(space_id, server_id),
+            }
+        }
+        drop(lock);
+    } else {
+        // Then tear down the live instance, pending OAuth flows and the old
+        // client's tokens. Saved first so a failed save leaves the server signed
+        // in with its old client; the lock keeps a sign-in or refresh in flight
+        // from writing in between.
+        let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
+        reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles)
+            .await
+            .map_err(|e| {
+                OutboundOAuthError::Internal(format!(
+                    "Saved the new OAuth client, but signing out of the previous one did not \
+                     finish ({e}); log out of the server to finish"
+                ))
+            })?;
+    }
 
     info!(
         space_id = %space_id,
@@ -447,14 +490,9 @@ pub async fn set_preregistered_oauth_client(
         "[OutboundOAuth] Saved pre-registered OAuth client"
     );
 
-    runtime
-        .event_bus
-        .sender()
-        .emit(DomainEvent::ServerConfigUpdated {
-            space_id,
-            server_id: server_id.to_string(),
-        });
-
+    // Callers announce the change (ServerConfigUpdated) on the gateway's event
+    // channel, which also reaches the runtime bus: emitting here too would
+    // deliver it twice.
     let summary = OutboundOAuthClientSummary::from(registration);
     Ok((summary, callback_port))
 }
@@ -469,6 +507,11 @@ pub async fn clear_preregistered_oauth_client(
     server_id: &str,
     handles: OutboundOAuthRuntimeHandles<'_>,
 ) -> Result<u16, OutboundOAuthError> {
+    // Reads under the server's lock, so a Set still writing, or a disable, is
+    // seen. Upgraded to a registration lock only when there is a client to
+    // clear: that supersedes the server's sign-ins and connections.
+    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
+
     let space_id_str = space_id.to_string();
     let installed = runtime
         .repositories
@@ -495,11 +538,6 @@ pub async fn clear_preregistered_oauth_client(
         )
         .await
     };
-
-    // Read under the server's lock, so a Set still writing is seen. Upgraded to
-    // a registration lock only when there is a client to clear: that
-    // supersedes the server's sign-ins and connections.
-    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
 
     // Without a custom client there is nothing to clear: an automatic
     // (DCR/CIMD) client and its tokens stay, and so does the connection.
@@ -540,14 +578,6 @@ pub async fn clear_preregistered_oauth_client(
         server_id = %server_id,
         "[OutboundOAuth] Cleared OAuth client registration"
     );
-
-    runtime
-        .event_bus
-        .sender()
-        .emit(DomainEvent::ServerConfigUpdated {
-            space_id,
-            server_id: server_id.to_string(),
-        });
 
     Ok(callback_port().await)
 }
@@ -902,7 +932,7 @@ mod tests {
             )
         };
 
-        let (summary, _) = set(Some("contacts.read, offline_access contacts.read"))
+        let (summary, _) = set(Some("contacts.read  offline_access\ncontacts.read"))
             .await
             .unwrap();
         assert_eq!(
@@ -1011,6 +1041,76 @@ mod tests {
 
         // An explicit contradiction is still rejected
         assert!(set(None, true, Some("client_secret_basic")).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn re_saving_the_same_client_keeps_the_sign_in() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        let set = |secret: Option<&str>, redirect_host: Option<&str>, scopes: Option<&str>| {
+            set_preregistered_oauth_client(
+                &runtime,
+                space.id,
+                "srv",
+                SetOutboundOAuthClientInput {
+                    client_id: "cid".to_string(),
+                    client_secret: secret.map(|s| Zeroizing::new(s.to_string())),
+                    clear_client_secret: false,
+                    token_endpoint_auth_method: None,
+                    redirect_host: redirect_host.map(str::to_string),
+                    scopes: scopes.map(str::to_string),
+                },
+                OutboundOAuthRuntimeHandles::default(),
+            )
+        };
+        let sign_in = || async {
+            mcpmux_core::CredentialRepository::save(
+                runtime.repositories.credential.as_ref(),
+                &mcpmux_core::Credential::access_token(space.id, "srv", "live", None),
+            )
+            .await
+            .unwrap();
+            RegistrationGuards::shared().connection_ticket(space.id, "srv")
+        };
+        let signed_in = || async {
+            mcpmux_core::CredentialRepository::get(
+                runtime.repositories.credential.as_ref(),
+                &space.id,
+                "srv",
+                &mcpmux_core::CredentialType::AccessToken,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        };
+
+        set(Some("s3cret"), None, None).await.unwrap();
+        let connection = sign_in().await;
+
+        // Saved again unchanged (the secret omitted or entered again), or with
+        // only another redirect host: the tokens and the connection stay
+        set(None, None, None).await.unwrap();
+        set(Some("s3cret"), None, None).await.unwrap();
+        set(None, Some("127.0.0.1"), None).await.unwrap();
+        assert!(signed_in().await);
+        assert!(connection.is_current());
+
+        // Another secret or other scopes: a new sign-in
+        set(Some("other"), None, None).await.unwrap();
+        assert!(!signed_in().await);
+        assert!(!connection.is_current());
+        let connection = sign_in().await;
+        set(None, None, Some("read")).await.unwrap();
+        assert!(!signed_in().await);
+        assert!(!connection.is_current());
     }
 
     #[tokio::test]
@@ -1352,12 +1452,9 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let ev = events.recv().await.unwrap();
-        assert!(matches!(
-            ev,
-            DomainEvent::ServerConfigUpdated { space_id, server_id }
-                if space_id == space.id && server_id == "disabled-http"
-        ));
+        // The callers announce the change on the gateway channel (bridged to
+        // this bus), so the helper itself emits nothing: no duplicate.
+        assert!(events.try_recv().is_none());
 
         clear_preregistered_oauth_client(
             &runtime,
@@ -1368,11 +1465,6 @@ mod tests {
         .await
         .unwrap();
 
-        let ev2 = events.recv().await.unwrap();
-        assert!(matches!(
-            ev2,
-            DomainEvent::ServerConfigUpdated { space_id, server_id }
-                if space_id == space.id && server_id == "disabled-http"
-        ));
+        assert!(events.try_recv().is_none());
     }
 }

@@ -279,11 +279,11 @@ pub const MAX_OAUTH_SCOPES_LEN: usize = 4096;
 
 /// Validate and normalize a pre-registered client's scope override.
 ///
-/// Accepts scopes separated by spaces or commas. Each must be an RFC 6749
-/// §3.3 scope token (printable ASCII except space, `"` and `\`). Commas
-/// always separate (people paste lists like `read, write`), so a scope
-/// containing a comma, which RFC 6749 allows but providers don't use, can't
-/// be entered. Duplicates are dropped, order is kept. Returns the space-separated scopes, or `None`
+/// Accepts scopes separated by whitespace, as RFC 6749 §3.3 defines. Each must
+/// be a scope token (printable ASCII except space, `"` and `\`), which may
+/// contain a comma. A scope starting or ending with a comma is refused: that
+/// is a list like `read, write`, which must be separated by spaces.
+/// Duplicates are dropped, order is kept. Returns the space-separated scopes, or `None`
 /// when there are none (request the scopes the server advertises).
 pub fn normalize_preregistered_scopes(raw: &str) -> Result<Option<String>, String> {
     if raw.len() > MAX_OAUTH_SCOPES_LEN {
@@ -292,9 +292,12 @@ pub fn normalize_preregistered_scopes(raw: &str) -> Result<Option<String>, Strin
         ));
     }
     let mut scopes: Vec<&str> = Vec::new();
-    for scope in raw.split(|c: char| c.is_whitespace() || c == ',') {
-        if scope.is_empty() {
-            continue;
+    for scope in raw.split_whitespace() {
+        if scope.starts_with(',') || scope.ends_with(',') {
+            return Err(format!(
+                "scope '{}' starts or ends with a comma; separate scopes with spaces",
+                scope.escape_debug()
+            ));
         }
         if let Some(bad) = scope
             .chars()
@@ -597,15 +600,27 @@ mod tests {
     #[test]
     fn scope_override_normalization_and_use() {
         assert_eq!(normalize_preregistered_scopes("").unwrap(), None);
-        assert_eq!(normalize_preregistered_scopes(" , ").unwrap(), None);
+        assert_eq!(normalize_preregistered_scopes(" \t\n ").unwrap(), None);
         assert_eq!(
             normalize_preregistered_scopes(
-                "crm.objects.contacts.read, oauth  crm.objects.contacts.read"
+                "crm.objects.contacts.read oauth\n crm.objects.contacts.read"
             )
             .unwrap()
             .as_deref(),
             Some("crm.objects.contacts.read oauth")
         );
+        // A comma inside a scope token is part of it (RFC 6749 §3.3)...
+        assert_eq!(
+            normalize_preregistered_scopes("read:items,write openid")
+                .unwrap()
+                .as_deref(),
+            Some("read:items,write openid")
+        );
+        // ...but a comma-separated list is refused rather than sent as one scope
+        // ending in a comma
+        assert!(normalize_preregistered_scopes("read, write").is_err());
+        assert!(normalize_preregistered_scopes("read ,write").is_err());
+        assert!(normalize_preregistered_scopes(",").is_err());
         assert_eq!(
             normalize_preregistered_scopes("api://app-id/user_impersonation offline_access")
                 .unwrap()

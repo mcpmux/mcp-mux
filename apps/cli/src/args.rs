@@ -402,7 +402,7 @@ pub enum OAuthClientCommand {
         /// Loopback redirect host: localhost (default) or 127.0.0.1.
         #[arg(long, value_name = "HOST")]
         redirect_host: Option<String>,
-        /// Scopes to request, space- or comma-separated, as set in your OAuth
+        /// Scopes to request, separated by spaces, as set in your OAuth
         /// app. Omit to keep the saved scopes; pass "" to request the scopes
         /// the server advertises.
         #[arg(long, value_name = "SCOPES")]

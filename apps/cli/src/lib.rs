@@ -508,12 +508,19 @@ fn resolve_cli_client_secret(
     Ok(None)
 }
 
-/// Read the secret from stdin through a duplicate of its descriptor, so it
+/// Read a piped secret from stdin through a duplicate of its descriptor, so it
 /// never passes through std's process-wide stdin buffer, which is never
-/// wiped. (A Windows console keeps std's reader, which decodes console
-/// input; piped input is read directly there too.)
+/// wiped. A terminal is refused: typed there, the secret would be echoed.
 fn read_secret_from_stdin() -> Result<zeroize::Zeroizing<String>> {
     let stdin = std::io::stdin();
+    // Typed at a terminal, the secret would be echoed: that's what
+    // `--prompt-secret` is for.
+    if stdin.is_terminal() {
+        bail!(
+            "--client-secret-stdin reads a piped secret; to type it, use --prompt-secret \
+             (input is not echoed)"
+        );
+    }
     #[cfg(unix)]
     let direct = {
         use std::os::fd::AsFd;
@@ -524,9 +531,7 @@ fn read_secret_from_stdin() -> Result<zeroize::Zeroizing<String>> {
             .map(std::fs::File::from)
     };
     #[cfg(windows)]
-    let direct = if stdin.is_terminal() {
-        None
-    } else {
+    let direct = {
         use std::os::windows::io::AsHandle;
         stdin
             .as_handle()

@@ -423,10 +423,14 @@ pub async fn cancel_auth_v2(
         .lock(space_uuid, &server_id)
         .await;
 
-    // Cancel the pending OAuth flow in BackendOAuthManager
+    // Cancel the pending OAuth flow in BackendOAuthManager, and drop the
+    // server's instance: a post-sign-in reconnect still running on it then
+    // finishes on an orphan and is shut down instead of serving tools while
+    // the server shows "Authentication cancelled".
     pool_service
         .oauth_manager()
         .cancel_flow_for_space(space_uuid, &server_id);
+    pool_service.remove_instance(space_uuid, &server_id);
 
     // Clear oauth_connected flag - requires fresh approval
     if let Ok(Some(installed)) = app_state

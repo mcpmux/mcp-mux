@@ -91,12 +91,25 @@ impl WorkspaceBindingRepository for RemoteWorkspaceBindingRepository {
         &self,
         candidate_roots: &[String],
     ) -> RepoResult<Option<WorkspaceBinding>> {
-        Ok(self.list().await?.into_iter().find(|b| {
-            b.binding_type == BindingType::Path && candidate_roots.contains(&b.workspace_root)
+        // The SQLite repository's rule: the first candidate root (in the
+        // caller's order) that has an exact Path binding wins, not the first
+        // binding in list order.
+        if candidate_roots.is_empty() {
+            return Ok(None);
+        }
+        let bindings = self.list().await?;
+        Ok(candidate_roots.iter().find_map(|root| {
+            bindings
+                .iter()
+                .find(|b| b.binding_type == BindingType::Path && &b.workspace_root == root)
+                .cloned()
         }))
     }
 
     async fn find_by_id_key(&self, key: &str) -> RepoResult<Option<WorkspaceBinding>> {
+        if key.is_empty() {
+            return Ok(None);
+        }
         Ok(self
             .list()
             .await?

@@ -149,14 +149,21 @@ impl AppState {
         let resolved_data_dir = match (data_dir, status) {
             (Some(dir), _) => dir.to_path_buf(),
             (None, Some(status)) => PathBuf::from(&status.data_dir),
-            (None, None) => std::env::var_os("MCPMUX_DATA_DIR")
-                .map(PathBuf::from)
-                .ok_or_else(|| {
-                    anyhow::anyhow!(
-                        "the daemon's data directory is required; set MCPMUX_ATTACH to it or \
-                         pass MCPMUX_DATA_DIR"
-                    )
-                })?,
+            (None, None) => match std::env::var_os("MCPMUX_DATA_DIR") {
+                Some(dir) => PathBuf::from(dir),
+                // Only a socket was named and the daemon is not answering. The
+                // default data directory is right when its daemon would listen
+                // on exactly that socket; otherwise it cannot be guessed.
+                None => socket
+                    .and_then(default_data_dir_for_socket)
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "the McpMux daemon is not answering, so its data directory is \
+                             unknown; set MCPMUX_DATA_DIR to it (or set MCPMUX_ATTACH to the \
+                             data directory instead of the socket)"
+                        )
+                    })?,
+            },
         };
 
         // Lazy connection: dials on first use. The app keeps running while the
@@ -395,4 +402,13 @@ impl AppState {
                 .expect("the attached backend always builds an event bus"),
         }
     }
+}
+
+/// The default data directory, when the daemon using it would listen on
+/// `socket`.
+fn default_data_dir_for_socket(socket: &Path) -> Option<PathBuf> {
+    let dir = mcpmux_runtime::resolve_data_dir(None).ok()?;
+    let derived = mcpmux_control_client::resolve_socket_path(Some(&dir), None).ok()?;
+    let named = mcpmux_control_client::resolve_socket_path(None, Some(socket)).ok()?;
+    crate::commands::service::same_endpoint(&derived, &named).then_some(dir)
 }

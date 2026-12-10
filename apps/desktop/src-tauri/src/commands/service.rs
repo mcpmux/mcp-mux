@@ -115,8 +115,44 @@ pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
     if daemon_process(app_state).await != DaemonProcess::NotRunning {
         return Ok(());
     }
+    ensure_reachable_after_start(app_state)?;
     let data_dir = app_state.data_dir().to_path_buf();
     blocking(move || imp::start(Some(&data_dir))).await
+}
+
+/// Whether two control endpoints are the same. Windows pipe names are case
+/// insensitive.
+pub(crate) fn same_endpoint(a: &std::path::Path, b: &std::path::Path) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
+    }
+}
+
+/// Refuse to start a daemon this app would not reach.
+///
+/// A daemon listens on the socket derived from its data directory (and
+/// `XDG_RUNTIME_DIR`). When the app was attached to another socket, a daemon
+/// it starts would run, hold the lock, and never answer it.
+fn ensure_reachable_after_start(app_state: &AppState) -> Result<(), String> {
+    let Some(client) = app_state.control_client() else {
+        return Ok(());
+    };
+    let derived = mcpmux_control_client::resolve_socket_path(Some(app_state.data_dir()), None)
+        .map_err(|e| e.to_string())?;
+    if same_endpoint(&derived, client.socket_path()) {
+        Ok(())
+    } else {
+        Err(format!(
+            "this app is attached to {}, but a daemon it starts for {} would listen on {}. \
+             Start mcpmuxd the way it was started before.",
+            client.socket_path().display(),
+            app_state.data_dir().display(),
+            derived.display()
+        ))
+    }
 }
 
 /// Stop the daemon and, without a supervisor, wait for it to exit.
@@ -128,6 +164,7 @@ pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
 
 /// Restart the daemon so it picks up settings such as the port.
 pub(crate) async fn restart(app_state: &AppState) -> Result<(), String> {
+    ensure_reachable_after_start(app_state)?;
     let data_dir = app_state.data_dir().to_path_buf();
     let process = daemon_process(app_state).await;
     blocking(move || imp::restart(Some(&data_dir), process)).await

@@ -2038,11 +2038,86 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
         &request_with(
             "f2",
             "servers.save",
-            serde_json::json!({"server": flip, "fields": ["enabled"]}),
+            serde_json::json!({"server": flip, "fields": ["credential_profile_id"]}),
         ),
     )
     .await;
     assert!(!unknown.ok, "an unknown field must be refused");
+
+    // ── repository writes stay row- and flag-level, as in SQLite ────────
+    // `partial-server` has no cached definition, so `servers.enable` (which
+    // connects) would fail; the repository's set_enabled only sets the flag.
+    servers.set_enabled(&installed.id, true).await.unwrap();
+    assert!(servers.get(&installed.id).await.unwrap().unwrap().enabled);
+    servers.set_enabled(&installed.id, false).await.unwrap();
+    assert!(!servers.get(&installed.id).await.unwrap().unwrap().enabled);
+
+    let api_key = serde_json::json!({
+        "credential": {
+            "space_id": space_id,
+            "server_id": "partial-server",
+            "credential_type": "api_key",
+            "value": "kept-key",
+        }
+    });
+    let saved = call(&socket, &request_with("u1", "credentials.save", api_key)).await;
+    assert!(saved.ok, "credentials.save failed: {:?}", saved.error);
+    // The space-file sync moves rows with uninstall: it must not take the
+    // server's credentials (or its config-file entry) with it.
+    servers.uninstall(&installed.id).await.unwrap();
+    assert!(servers.get(&installed.id).await.unwrap().is_none());
+    let kept = call(
+        &socket,
+        &request_with(
+            "u2",
+            "credentials.get",
+            serde_json::json!({
+                "space_id": space_id,
+                "server_id": "partial-server",
+                "credential_type": "api_key",
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        !kept.data.unwrap()["credential"].is_null(),
+        "a row-only uninstall must keep the server's credentials"
+    );
+    servers
+        .uninstall(&installed.id)
+        .await
+        .expect("uninstalling a row that is already gone succeeds");
+
+    // ── the first candidate root wins, not the first binding listed ─────
+    let parent_root = workspaces.path().join("nested");
+    let child_root = parent_root.join("app");
+    std::fs::create_dir_all(&child_root).unwrap();
+    let parent_binding =
+        WorkspaceBinding::new_multi(parent_root.to_string_lossy().to_string(), space.id, vec![]);
+    bindings.create(&parent_binding).await.unwrap();
+    let child_binding = WorkspaceBinding::new_multi(
+        child_root.to_string_lossy().to_string(),
+        space.id,
+        vec![target.id.clone()],
+    );
+    bindings.create(&child_binding).await.unwrap();
+    let stored_roots: std::collections::HashMap<_, _> = bindings
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|b| (b.id, b.workspace_root))
+        .collect();
+    let candidates = vec![
+        stored_roots[&child_binding.id].clone(),
+        stored_roots[&parent_binding.id].clone(),
+    ];
+    let found = bindings
+        .find_exact_for_roots(&candidates)
+        .await
+        .unwrap()
+        .expect("a binding matches");
+    assert_eq!(found.id, child_binding.id);
 
     // ── base dirs match whole path segments ─────────────────────────────
     let base_dirs = RemoteSpaceBaseDirRepository::new(remote.clone());

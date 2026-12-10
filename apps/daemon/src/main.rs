@@ -232,6 +232,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         version: env!("CARGO_PKG_VERSION"),
         gateway_origin: format!("http://{}:{}", bind_host, preferred_port),
         port: preferred_port,
+        profile_changes: Default::default(),
     });
     let control_server = match control::ControlServer::spawn(control_state).await {
         Ok(server) => server,

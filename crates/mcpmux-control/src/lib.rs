@@ -1007,6 +1007,9 @@ pub mod server_fields {
     pub const INPUT_VALUES: &str = "input_values";
     /// `server_name` and `cached_definition`, written together.
     pub const CACHED_DEFINITION: &str = "cached_definition";
+    /// `enabled`, as a flag only: nothing is connected or disconnected
+    /// (`servers.enable` / `servers.disable` do that).
+    pub const ENABLED: &str = "enabled";
 }
 
 /// `registry.list` lists the catalog available to install. `query` and
@@ -1183,6 +1186,12 @@ pub struct ServersRemoveParams {
     pub server_id: String,
     #[serde(default)]
     pub space_id: Option<String>,
+    /// Delete only the database row, as the repository's `uninstall` does,
+    /// leaving the server's config-file entry, credentials and OAuth
+    /// registration alone. The space-file sync uses this to move a row.
+    /// Succeeds when the row is already gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row_only: bool,
 }
 
 /// `servers.authenticate` starts the outbound OAuth flow for an installed

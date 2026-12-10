@@ -963,6 +963,20 @@ mod tests {
     }
 
     #[test]
+    fn test_requires_oauth_rmcp_unchallenged_401() {
+        // A 401 without a WWW-Authenticate challenge keeps its status in
+        // rmcp 3.x (`HTTP {status}`) instead of becoming AuthRequired; it
+        // must still read as an OAuth challenge now that "channel closed"
+        // no longer does.
+        assert!(HttpTransport::requires_oauth(
+            "Send message error Transport [rmcp::transport::streamable_http_client::StreamableHttpClientTransport<reqwest::async_impl::client::Client>] error: HTTP 401 Unauthorized, when send initialize request"
+        ));
+        assert!(HttpTransport::requires_oauth(
+            "error: authorization required: Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\""
+        ));
+    }
+
+    #[test]
     fn test_requires_oauth_unexpected_content_type() {
         assert!(HttpTransport::requires_oauth(
             "Unexpected content type: Some(\"text/plain;charset=UTF-8\")"

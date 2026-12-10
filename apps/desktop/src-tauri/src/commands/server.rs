@@ -49,9 +49,31 @@ pub async fn install_server(
 #[tauri::command]
 pub async fn uninstall_server(
     app_service: State<'_, Arc<RwLock<Option<ServerAppService>>>>,
+    app_state: State<'_, crate::AppState>,
     id: String,
     space_id: String,
 ) -> Result<(), String> {
+    // Attached: the daemon uninstalls the server as a whole — it stops the
+    // running instance, edits the config file, drops the credentials and
+    // tells every client. The repository's `uninstall` deletes only the row.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersRemove,
+                mcpmux_control::ServersRemoveParams {
+                    server_id: id,
+                    space_id: Some(space_id),
+                    row_only: false,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let service_lock = app_service.read().await;
     let service = service_lock
         .as_ref()

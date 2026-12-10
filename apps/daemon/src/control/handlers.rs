@@ -116,6 +116,47 @@ pub struct ControlState {
     /// Locally bound gateway origin, e.g. `http://127.0.0.1:45818`.
     pub gateway_origin: String,
     pub port: u16,
+    /// Credential-profile changes still to apply to running servers.
+    pub profile_changes: ProfileChangeQueue,
+}
+
+/// Applies credential-profile changes to the servers that use them, one
+/// change at a time and in the order they were made.
+///
+/// Reconnecting the linked servers one after another can take minutes (cold
+/// `npx` starts), longer than a client waits for an answer, so the request
+/// answers once the profile is stored and this worker does the rest.
+#[derive(Default)]
+pub struct ProfileChangeQueue {
+    sender:
+        std::sync::OnceLock<tokio::sync::mpsc::UnboundedSender<Vec<mcpmux_core::InstalledServer>>>,
+}
+
+impl ProfileChangeQueue {
+    fn push(&self, state: &Arc<ControlState>, servers: Vec<mcpmux_core::InstalledServer>) {
+        if servers.is_empty() {
+            return;
+        }
+        let sender = self.sender.get_or_init(|| {
+            let (sender, mut receiver) =
+                tokio::sync::mpsc::unbounded_channel::<Vec<mcpmux_core::InstalledServer>>();
+            // A weak handle: the worker must not keep the daemon's state alive
+            // after shutdown.
+            let state = Arc::downgrade(state);
+            tokio::spawn(async move {
+                while let Some(servers) = receiver.recv().await {
+                    let Some(state) = state.upgrade() else {
+                        return;
+                    };
+                    for installed in &servers {
+                        apply_profile_change(&state, installed).await;
+                    }
+                }
+            });
+            sender
+        });
+        let _ = sender.send(servers);
+    }
 }
 
 impl ControlState {
@@ -235,7 +276,7 @@ async fn find_installed(
 /// Dispatch one request to its handler. `events.subscribe` is special-cased by
 /// the connection loop and never reaches here.
 pub async fn dispatch(
-    state: &ControlState,
+    state: &Arc<ControlState>,
     request: &RequestEnvelope,
 ) -> Result<serde_json::Value, ApiError> {
     let method = Method::parse(&request.method).ok_or_else(|| ApiError {
@@ -2136,6 +2177,20 @@ async fn servers_remove(
     p: ServersRemoveParams,
 ) -> Result<serde_json::Value, ApiError> {
     let space = resolve_space(state, p.space_id.as_deref()).await?;
+    if p.row_only {
+        let repo = &state.runtime.repositories.installed_server;
+        let removed = match repo
+            .get_by_server_id(&space.to_string(), &p.server_id)
+            .await?
+        {
+            Some(installed) => {
+                repo.uninstall(&installed.id).await?;
+                true
+            }
+            None => false,
+        };
+        return Ok(json!({"removed": removed, "server_id": p.server_id, "row_only": true}));
+    }
     let installed = find_installed(state, space, &p.server_id).await?;
 
     state.pool_service.remove_instance(space, &p.server_id);
@@ -2231,6 +2286,7 @@ async fn servers_save(
                 server_fields::OAUTH_CONNECTED,
                 server_fields::INPUT_VALUES,
                 server_fields::CACHED_DEFINITION,
+                server_fields::ENABLED,
             ]
             .contains(&f.as_str())
         }) {
@@ -2253,6 +2309,23 @@ async fn servers_save(
                 server_fields::INPUT_VALUES => {
                     repo.update_inputs(&p.server.id, p.server.input_values.clone())
                         .await?
+                }
+                server_fields::ENABLED => {
+                    repo.set_enabled(&p.server.id, p.server.enabled).await?;
+                    let space_id = Uuid::parse_str(&p.server.space_id)
+                        .map_err(|e| ApiError::invalid(format!("invalid space id: {e}")))?;
+                    let server_id = p.server.server_id.clone();
+                    state.emit(if p.server.enabled {
+                        DomainEvent::ServerEnabled {
+                            space_id,
+                            server_id,
+                        }
+                    } else {
+                        DomainEvent::ServerDisabled {
+                            space_id,
+                            server_id,
+                        }
+                    });
                 }
                 _ => {
                     repo.update_cached_definition(
@@ -3550,7 +3623,7 @@ async fn credential_profiles_get(
 /// restart: every enabled linked server is reconnected with the new values,
 /// or taken down when a required key is gone.
 async fn credential_profiles_save(
-    state: &ControlState,
+    state: &Arc<ControlState>,
     p: CredentialProfilesSaveParams,
 ) -> Result<serde_json::Value, ApiError> {
     state
@@ -3560,9 +3633,8 @@ async fn credential_profiles_save(
         .save(&p.profile)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    for installed in servers_linked_to_profile(state, &p.profile.id).await? {
-        apply_profile_change(state, &installed).await;
-    }
+    let linked = servers_linked_to_profile(state, &p.profile.id).await?;
+    state.profile_changes.push(state, linked);
     Ok(json!({"saved": true}))
 }
 
@@ -3664,7 +3736,7 @@ async fn credential_profiles_rename(
 /// Remove a credential profile and revoke its secrets from the servers that
 /// were linked to it.
 async fn credential_profiles_delete(
-    state: &ControlState,
+    state: &Arc<ControlState>,
     p: CredentialProfilesDeleteParams,
 ) -> Result<serde_json::Value, ApiError> {
     let id = parse_uuid_param(&p.id, "credential profile id")?;
@@ -3676,11 +3748,15 @@ async fn credential_profiles_delete(
         .delete(&id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
-    for mut installed in linked {
-        // The delete unlinked the rows (ON DELETE SET NULL); reflect it.
-        installed.credential_profile_id = None;
-        apply_profile_change(state, &installed).await;
-    }
+    // The delete unlinked the rows (ON DELETE SET NULL); reflect it.
+    let unlinked = linked
+        .into_iter()
+        .map(|mut installed| {
+            installed.credential_profile_id = None;
+            installed
+        })
+        .collect();
+    state.profile_changes.push(state, unlinked);
     Ok(json!({"deleted": true}))
 }
 

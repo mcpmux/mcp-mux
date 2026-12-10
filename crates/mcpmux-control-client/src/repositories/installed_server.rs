@@ -12,9 +12,7 @@
 //! in-memory state, so the desktop and the daemon keep one source of truth.
 
 use async_trait::async_trait;
-use mcpmux_control::{
-    server_fields, Method, ServersRemoveParams, ServersSaveParams, ServersTargetParams,
-};
+use mcpmux_control::{server_fields, Method, ServersRemoveParams, ServersSaveParams};
 use mcpmux_core::domain::InstalledServer;
 use mcpmux_core::repository::{InstalledServerRepository, RepoResult};
 use uuid::Uuid;
@@ -130,12 +128,14 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
     }
 
     async fn uninstall(&self, id: &Uuid) -> RepoResult<()> {
-        // The protocol addresses servers by (space, server_id); the id alone is
-        // not enough to build the call, so resolve it first.
-        let server = self
-            .get(id)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!("installed server {} not found", id))?;
+        // Row only, like the SQLite repository: the space-file sync calls this
+        // to move a row, and a full `servers.remove` would also strip the
+        // server from the config file being synced and drop its credentials.
+        // The protocol addresses servers by (space, server_id), so resolve the
+        // id first; a row that is already gone is not an error.
+        let Some(server) = self.get(id).await? else {
+            return Ok(());
+        };
         let _: serde_json::Value = self
             .remote
             .client()
@@ -144,6 +144,7 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
                 ServersRemoveParams {
                     server_id: server.server_id.clone(),
                     space_id: Some(server.space_id.clone()),
+                    row_only: true,
                 },
             )
             .await?;
@@ -169,27 +170,14 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
     }
 
     async fn set_enabled(&self, id: &Uuid, enabled: bool) -> RepoResult<()> {
-        let server = self
+        // The flag only, like the SQLite repository. Connecting is the job of
+        // `servers.enable`, which the enable/disable commands call directly.
+        let mut server = self
             .get(id)
             .await?
             .ok_or_else(|| anyhow::anyhow!("installed server {} not found", id))?;
-        let method = if enabled {
-            Method::ServersEnable
-        } else {
-            Method::ServersDisable
-        };
-        let _: serde_json::Value = self
-            .remote
-            .client()
-            .call(
-                method,
-                ServersTargetParams {
-                    server_id: server.server_id.clone(),
-                    space_id: Some(server.space_id.clone()),
-                },
-            )
-            .await?;
-        Ok(())
+        server.enabled = enabled;
+        self.save_fields(&server, &[server_fields::ENABLED]).await
     }
 
     async fn set_oauth_connected(&self, id: &Uuid, connected: bool) -> RepoResult<()> {

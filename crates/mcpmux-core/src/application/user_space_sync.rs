@@ -12,7 +12,7 @@ use tracing::{debug, info, warn};
 
 use crate::domain::config::UserSpaceConfig;
 use crate::domain::{InstallationSource, InstalledServer, ServerDefinition};
-use crate::repository::InstalledServerRepository;
+use crate::repository::{CredentialRepository, InstalledServerRepository, OutboundOAuthRepository};
 
 /// Result of a sync operation
 #[derive(Debug, Default)]
@@ -40,12 +40,87 @@ impl SyncResult {
 /// Service for syncing user space JSON config files to InstalledServer records
 pub struct UserSpaceSyncService {
     installed_repo: Arc<dyn InstalledServerRepository>,
+    credential_repo: Option<Arc<dyn CredentialRepository>>,
+    outbound_oauth_repo: Option<Arc<dyn OutboundOAuthRepository>>,
 }
 
 impl UserSpaceSyncService {
     /// Create a new sync service
     pub fn new(installed_repo: Arc<dyn InstalledServerRepository>) -> Self {
-        Self { installed_repo }
+        Self {
+            installed_repo,
+            credential_repo: None,
+            outbound_oauth_repo: None,
+        }
+    }
+
+    /// Attach a credential repository so
+    /// [`purge_removed_server_credentials`](Self::purge_removed_server_credentials)
+    /// can delete the stored OAuth/API credentials of removed servers.
+    pub fn with_credential_repo(mut self, repo: Arc<dyn CredentialRepository>) -> Self {
+        self.credential_repo = Some(repo);
+        self
+    }
+
+    /// Attach an outbound OAuth repository so
+    /// [`purge_removed_server_credentials`](Self::purge_removed_server_credentials)
+    /// can delete the pre-registered or DCR client of removed servers.
+    pub fn with_outbound_oauth_repo(mut self, repo: Arc<dyn OutboundOAuthRepository>) -> Self {
+        self.outbound_oauth_repo = Some(repo);
+        self
+    }
+
+    /// Delete the stored credentials and outbound OAuth client of servers a
+    /// sync removed from `space_id`.
+    ///
+    /// A sync never does this itself: a removal it applies may not last (an
+    /// import that is undone, an editor saving a half-edited file), and the
+    /// server's tokens and client secret must survive that. Call this once the
+    /// removal is committed. A server that is installed again by then is
+    /// skipped.
+    pub async fn purge_removed_server_credentials(&self, space_id: &str, server_ids: &[String]) {
+        let Ok(space_uuid) = uuid::Uuid::parse_str(space_id) else {
+            return;
+        };
+        for server_id in server_ids {
+            match self
+                .installed_repo
+                .get_by_server_id(space_id, server_id)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(e) => {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Not purging credentials: can't tell whether the server is installed"
+                    );
+                    continue;
+                }
+            }
+            if let Some(ref cred_repo) = self.credential_repo {
+                if let Err(e) = cred_repo.delete_all(&space_uuid, server_id).await {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Failed to delete credentials for removed user-config server"
+                    );
+                }
+            }
+            if let Some(ref oauth_repo) = self.outbound_oauth_repo {
+                if let Err(e) = oauth_repo.delete(&space_uuid, server_id).await {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Failed to delete outbound OAuth client for removed user-config server"
+                    );
+                }
+            }
+        }
     }
 
     /// Ensure no two user-config entries normalize to the same MCP server id.

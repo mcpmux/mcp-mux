@@ -243,6 +243,8 @@ pub async fn save_space_config(
     // Do not rely solely on the debounced file watcher. The UI reloads immediately
     // after this command returns, so sync the just-saved file into InstalledServer
     // records synchronously to avoid stale/missing custom-server state.
+    // Servers removed from the file keep their stored credentials, as with the
+    // file watcher: the edit may not last. Uninstalling a server deletes them.
     let sync_service = UserSpaceSyncService::new(state.installed_server_repository.clone());
     let sync_result = sync_service
         .sync_from_file(&space_id, &config_path)

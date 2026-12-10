@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::credential_store::DatabaseCredentialStore;
 use super::oauth_registration::{self, RegisteredClient};
 use super::oauth_utils;
+use super::registration_guard::{FlowSuperseded, FlowTicket, RegistrationGuards, RegistrationLock};
 
 /// Default OAuth timeout (5 minutes for user to complete browser auth)
 const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -95,6 +96,15 @@ impl OAuthTokenInfo {
     }
 }
 
+/// App setting holding the preferred OAuth callback port.
+const CALLBACK_PORT_SETTING: &str = "oauth.callback_port";
+/// App setting holding the port used while the preferred one is taken.
+const CALLBACK_FALLBACK_PORT_SETTING: &str = "oauth.callback_fallback_port";
+
+/// How long a stopping gateway's callback server may keep its port while it
+/// drains, before its listeners are aborted.
+const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Pending OAuth flow - keyed by state parameter for callback routing
 struct PendingOAuthFlow {
     space_id: Uuid,
@@ -112,6 +122,114 @@ pub struct OAuthCompleteEvent {
     pub server_id: String,
     pub success: bool,
     pub error: Option<String>,
+    /// OAuth `state` parameter identifying the flow that produced this event.
+    pub flow_state: String,
+    /// True when the flow ended because it was explicitly cancelled (e.g. by
+    /// disconnect, cancel_auth, or updating OAuth client credentials).
+    pub cancelled: bool,
+    /// The sign-in's ticket. A consumer acting on a success checks it with
+    /// [`Self::is_current`] while holding the server's registration lock, so a
+    /// logout, disable or client change that ran after the sign-in isn't
+    /// undone.
+    pub ticket: Option<FlowTicket>,
+}
+
+impl OAuthCompleteEvent {
+    /// Whether nothing (a cancel, logout or client change) has superseded the
+    /// sign-in since it started. Check it under the registration lock.
+    pub fn is_current(&self) -> bool {
+        self.ticket.as_ref().is_none_or(FlowTicket::is_current)
+    }
+}
+
+/// Read a non-zero port from app settings.
+async fn read_port_setting(
+    settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    key: &str,
+) -> Option<u16> {
+    settings?
+        .get(key)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|s| s.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+}
+
+/// Whether a `start_oauth_flow` error means the sign-in was superseded (it was
+/// cancelled, or the server's client changed, while it started), rather than
+/// failed. The caller that superseded it has set the server's state.
+pub fn is_superseded(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<FlowSuperseded>().is_some()
+}
+
+/// Safe prefix of an OAuth `state` parameter for log messages. Never panics on
+/// short strings or multibyte UTF-8 characters.
+fn state_prefix(state: &str) -> String {
+    state.chars().take(8).collect()
+}
+
+/// Whether an IPv6 loopback bind error means IPv6 loopback is unavailable on
+/// this host (as opposed to `AddrInUse` where another local listener holds the
+/// port).
+fn is_ipv6_loopback_unavailable(err: &std::io::Error) -> bool {
+    if matches!(
+        err.kind(),
+        std::io::ErrorKind::AddrNotAvailable | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    // EACCES/EPERM: a host policy (SELinux, a sandbox) denies IPv6 binds. On
+    // Unix a port another process holds fails with EADDRINUSE instead, so
+    // these never hide a squatter. (Windows reports both an excluded port
+    // range and an exclusively held port as WSAEACCES, so not there.)
+    #[cfg(unix)]
+    if let Some(code) = err.raw_os_error() {
+        return matches!(
+            code,
+            libc::EAFNOSUPPORT
+                | libc::EPROTONOSUPPORT
+                | libc::EADDRNOTAVAIL
+                | libc::ENETUNREACH
+                | libc::EACCES
+                | libc::EPERM
+        );
+    }
+    #[cfg(windows)]
+    if let Some(code) = err.raw_os_error() {
+        // WSAEAFNOSUPPORT (10047), WSAEPROTONOSUPPORT (10043),
+        // WSAEADDRNOTAVAIL (10049), WSAENETUNREACH (10051)
+        return matches!(code, 10047 | 10043 | 10049 | 10051);
+    }
+    false
+}
+
+/// Whether a failed `[::1]` bind means this host doesn't let McpMux listen on
+/// IPv6 loopback at all (listen on 127.0.0.1 only), rather than that the port
+/// is taken there (refuse the port).
+///
+/// Windows reports a port another process holds exclusively, a port in an
+/// excluded range and a policy denying every IPv6 bind all as WSAEACCES. Only
+/// the policy also refuses the port the OS picks, which `probe_any_port`
+/// tries. Without this, such a host never gets a fixed port, and the redirect
+/// URI would change on every start.
+async fn ipv6_loopback_refused<F, Fut>(err: &std::io::Error, probe_any_port: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if is_ipv6_loopback_unavailable(err) {
+        return true;
+    }
+    if err.kind() == std::io::ErrorKind::AddrInUse {
+        return false;
+    }
+    probe_any_port().await.is_err()
+}
+
+/// Bind and release `[::1]` on a port the OS picks.
+async fn probe_ipv6_loopback() -> std::io::Result<()> {
+    tokio::net::TcpListener::bind(("::1", 0)).await.map(drop)
 }
 
 /// Backend OAuth manager - handles OAuth flows for server connections
@@ -121,8 +239,8 @@ pub struct OAuthCompleteEvent {
 ///
 /// The callback server is started once and shared across all concurrent OAuth flows,
 /// ensuring consistent port usage (like VS Code's 33418) for DCR registration.
-/// If the preferred port is unavailable, a dynamic port is allocated and persisted
-/// for future use.
+/// If the preferred port is unavailable, a fallback port is used, and kept for
+/// later runs while the preferred port stays taken.
 pub struct OutboundOAuthManager {
     /// Pending flows keyed by OAuth state parameter (for callback routing)
     pending_by_state: Arc<DashMap<String, PendingOAuthFlow>>,
@@ -146,6 +264,8 @@ pub struct OutboundOAuthManager {
     settings_repo: Option<Arc<dyn mcpmux_core::AppSettingsRepository>>,
     /// Space repository for looking up space names (for DCR client_name)
     space_repo: Option<Arc<dyn mcpmux_core::SpaceRepository>>,
+    /// Orders a sign-in's writes against cancels and client changes
+    registration_guards: RegistrationGuards,
 }
 
 /// Persistent callback server state
@@ -153,7 +273,22 @@ struct CallbackServerState {
     /// Port the server is listening on
     port: u16,
     /// Shutdown signal sender
-    _shutdown_tx: tokio::sync::watch::Sender<bool>,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    /// IPv4 loopback server task handle
+    v4_task: tokio::task::JoinHandle<()>,
+    /// Optional IPv6 loopback server task handle
+    v6_task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Outcome of handling an `invalid_client` error from the token endpoint.
+enum RejectedClientOutcome {
+    /// Dropped the rejected DCR/CIMD registration and its tokens.
+    Dropped,
+    /// Another client registration replaced it meanwhile; kept the newer one.
+    KeptDifferentClient,
+    /// User-configured pre-registered credentials must not be silently deleted;
+    /// cleared stale tokens only so the user can inspect or update credentials.
+    KeptUserConfigured,
 }
 
 impl OutboundOAuthManager {
@@ -170,7 +305,23 @@ impl OutboundOAuthManager {
             callback_server: Arc::new(Mutex::new(None)),
             settings_repo: None,
             space_repo: None,
+            registration_guards: RegistrationGuards::shared(),
         }
+    }
+
+    /// Hold the server's client-registration lock. Changing or clearing the
+    /// server's client, logging out or disconnecting hold it while they cancel
+    /// the server's flow and write, so a sign-in that started before the lock
+    /// is released can neither overwrite the new state nor bring cleared
+    /// credentials back.
+    pub async fn lock_client_registration(
+        &self,
+        space_id: Uuid,
+        server_id: &str,
+    ) -> RegistrationLock {
+        self.registration_guards
+            .lock_registration(space_id, server_id)
+            .await
     }
 
     pub fn with_log_manager(mut self, log_manager: Arc<ServerLogManager>) -> Self {
@@ -306,23 +457,33 @@ impl OutboundOAuthManager {
     /// Drop the stored client registration, and the tokens issued to it, after the
     /// server answered `invalid_client` for `client_id`. Only if that client is still
     /// the stored one: a sign-in started meanwhile may have registered another, and
-    /// its registration must stay. Returns whether anything was dropped.
+    /// its registration must stay. User-configured (pre-registered) credentials are
+    /// never silently deleted — only stale tokens are cleared.
     async fn drop_rejected_client(
         backend_oauth_repo: &dyn OutboundOAuthRepository,
         credential_repo: &dyn CredentialRepository,
         space_id: Uuid,
         server_id: &str,
         client_id: &str,
-    ) -> anyhow::Result<bool> {
-        let stored = backend_oauth_repo
-            .get_client_id(&space_id, server_id)
-            .await?;
-        if stored.as_deref() != Some(client_id) {
-            return Ok(false);
+    ) -> anyhow::Result<RejectedClientOutcome> {
+        // Check summary (zero secret decryption) and propagate repository errors
+        // rather than falling through to delete() — never risk deleting a
+        // user-configured registration on transient DB or read errors.
+        match backend_oauth_repo.get_summary(&space_id, server_id).await? {
+            None => Ok(RejectedClientOutcome::KeptDifferentClient),
+            Some(summary) if summary.client_id != client_id => {
+                Ok(RejectedClientOutcome::KeptDifferentClient)
+            }
+            Some(summary) if summary.user_configured => {
+                credential_repo.clear_tokens(&space_id, server_id).await?;
+                Ok(RejectedClientOutcome::KeptUserConfigured)
+            }
+            Some(_) => {
+                backend_oauth_repo.delete(&space_id, server_id).await?;
+                credential_repo.clear_tokens(&space_id, server_id).await?;
+                Ok(RejectedClientOutcome::Dropped)
+            }
         }
-        backend_oauth_repo.delete(&space_id, server_id).await?;
-        credential_repo.clear_tokens(&space_id, server_id).await?;
-        Ok(true)
     }
 
     /// Convert scope Vec to slice references for RMCP API
@@ -500,13 +661,16 @@ impl OutboundOAuthManager {
     /// Called when disconnecting to ensure a fresh flow can start on reconnect.
     /// Note: The persistent callback server keeps running - only the pending flow is removed.
     pub fn cancel_flow(&self, space_id: Uuid, server_id: &str) {
+        // Also stops a sign-in still discovering metadata, before it has a
+        // pending flow to remove: its next write sees the new generation.
+        self.registration_guards.bump(space_id, server_id);
         let key = (space_id, server_id.to_string());
         if let Some((_, state)) = self.active_by_server.remove(&key) {
             info!(
                 "[OAuth] Cancelled pending flow for {} (space={}) (state={})",
                 server_id,
                 space_id,
-                &state[..8]
+                state_prefix(&state)
             );
             // Remove from pending_by_state - this drops the oneshot sender,
             // causing the waiting task to get an error
@@ -518,6 +682,19 @@ impl OutboundOAuthManager {
                 debug!("[OAuth] Removed OAuth state for {}", server_id);
             }
         }
+    }
+
+    /// Whether the sign-in behind `auth_url` is still the server's pending one:
+    /// not cancelled (disconnect, disable, a client change, cancel) or replaced
+    /// since. Check it under the server's registration lock before recording
+    /// the sign-in as in progress.
+    pub fn is_flow_active(&self, space_id: Uuid, server_id: &str, auth_url: &str) -> bool {
+        let Some(state) = Self::extract_state_from_url(auth_url) else {
+            return false;
+        };
+        self.active_by_server
+            .get(&(space_id, server_id.to_string()))
+            .is_some_and(|active| *active == state)
     }
 
     /// Cancel any pending OAuth flow for a space/server pair
@@ -541,42 +718,242 @@ impl OutboundOAuthManager {
         branding::oauth_callback_uri_with_port(port)
     }
 
-    /// Try to bind to preferred port, fall back to dynamic port
+    /// Build the OAuth callback URI for a specific loopback host (`"localhost"`
+    /// or `"127.0.0.1"`) and port.
+    pub fn get_redirect_uri_for_host(host: &str, port: u16) -> String {
+        branding::oauth_callback_uri_for_host(host, port)
+    }
+
+    /// Return the port the shared loopback callback server is currently listening
+    /// on, without starting or binding a listener.
+    pub async fn current_callback_port(&self) -> Option<u16> {
+        self.callback_server.lock().await.as_ref().map(|s| s.port)
+    }
+
+    /// Ensure the shared loopback callback server is running and return the
+    /// port it is actively bound to.
+    pub async fn ensure_callback_port(&self) -> Result<u16> {
+        self.ensure_callback_server().await
+    }
+
+    /// Gracefully shut down the shared loopback callback server (both IPv4 and
+    /// IPv6 listeners) and wait briefly for the listening sockets to close so a
+    /// subsequent gateway restart can rebind the preferred port cleanly.
+    pub async fn shutdown_callback_server(&self) {
+        let state = { self.callback_server.lock().await.take() };
+        let Some(state) = state else {
+            return;
+        };
+
+        let port = state.port;
+        let _ = state.shutdown_tx.send(true);
+
+        let v4_abort = state.v4_task.abort_handle();
+        let v6_abort = state.v6_task.as_ref().map(|t| t.abort_handle());
+
+        let join_all = async move {
+            let _ = state.v4_task.await;
+            if let Some(v6) = state.v6_task {
+                let _ = v6.await;
+            }
+        };
+
+        if tokio::time::timeout(CALLBACK_DRAIN_TIMEOUT, join_all)
+            .await
+            .is_err()
+        {
+            warn!(
+                "[OAuth] Callback server on port {} did not drain within 1s; aborting listener tasks",
+                port
+            );
+            v4_abort.abort();
+            if let Some(abort) = v6_abort {
+                abort.abort();
+            }
+        } else {
+            info!("[OAuth] Released shared callback server on port {}", port);
+        }
+    }
+
+    /// Bind `127.0.0.1:{port}` and, whenever IPv6 loopback is supported on this
+    /// host, also bind `[::1]:{port}` on the same port.
     ///
-    /// Returns (listener, source_description)
-    async fn try_bind_with_fallback(
-        preferred_port: u16,
-    ) -> Result<(tokio::net::TcpListener, &'static str)> {
+    /// If `[::1]:{port}` fails while IPv6 loopback works on other ports
+    /// (another local listener holds the IPv6 loopback port), this returns
+    /// `Err` rather than silently ignoring it — otherwise browsers resolving
+    /// `localhost` to `::1` would deliver the OAuth `code` and `state` to the
+    /// other process. When the host refuses IPv6 loopback on every port, the
+    /// server listens on 127.0.0.1 only (see [`ipv6_loopback_refused`]).
+    async fn bind_loopback_pair(
+        port: u16,
+    ) -> std::io::Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>)> {
         use tokio::net::TcpListener;
 
-        match TcpListener::bind(format!("127.0.0.1:{}", preferred_port)).await {
-            Ok(l) => {
-                info!("[OAuth] Bound to preferred port {}", preferred_port);
-                Ok((l, "preferred"))
-            }
-            Err(_) => {
-                info!(
-                    "[OAuth] Preferred port {} unavailable, allocating dynamic port",
-                    preferred_port
+        let v4 = TcpListener::bind(("127.0.0.1", port)).await?;
+        let bound_port = v4.local_addr()?.port();
+
+        match TcpListener::bind(("::1", bound_port)).await {
+            Ok(v6) => Ok((v4, Some(v6))),
+            Err(e) if ipv6_loopback_refused(&e, probe_ipv6_loopback).await => {
+                debug!(
+                    "[OAuth] IPv6 loopback unavailable ({}); listening on 127.0.0.1:{} only",
+                    e, bound_port
                 );
-                let l = TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .context("Failed to bind loopback callback server")?;
-                Ok((l, "dynamic"))
+                Ok((v4, None))
+            }
+            Err(e) => {
+                warn!(
+                    "[OAuth] IPv6 loopback [::1]:{} could not be bound ({}); \
+                     refusing partially-bound localhost callback port",
+                    bound_port, e
+                );
+                Err(e)
             }
         }
+    }
+
+    /// Allocate an ephemeral loopback port where both IPv4 and (when supported)
+    /// IPv6 loopback bind cleanly on the same port.
+    ///
+    /// Tries other ports whenever `[::1]` refuses one. If it refuses every
+    /// port for a reason other than `AddrInUse`, that is the host's policy
+    /// (e.g. Windows reporting WSAEACCES), not another listener, and the
+    /// server listens on 127.0.0.1 only rather than not at all.
+    async fn bind_dynamic_loopback_pair(
+    ) -> Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>)> {
+        use tokio::net::TcpListener;
+
+        let bind_v4 = || async {
+            TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .context("Failed to bind loopback callback server")
+        };
+        let mut last_v6_err = None;
+        for _ in 0..16 {
+            let v4 = bind_v4().await?;
+            let port = v4.local_addr()?.port();
+            match TcpListener::bind(("::1", port)).await {
+                Ok(v6) => return Ok((v4, Some(v6))),
+                Err(e) if ipv6_loopback_refused(&e, probe_ipv6_loopback).await => {
+                    return Ok((v4, None))
+                }
+                Err(e) => last_v6_err = Some(e),
+            }
+        }
+        match last_v6_err {
+            Some(e) if e.kind() != std::io::ErrorKind::AddrInUse => {
+                warn!(
+                    "[OAuth] IPv6 loopback refuses every port ({}); \
+                     listening on 127.0.0.1 only",
+                    e
+                );
+                Ok((bind_v4().await?, None))
+            }
+            e => Err(anyhow::anyhow!(
+                "Failed to bind loopback callback server after retries: {:?}",
+                e
+            )),
+        }
+    }
+
+    /// The callback ports to try, in order, and the persisted preferred port:
+    /// 1. Persisted preferred port (`oauth.callback_port`, 45819 by default)
+    /// 2. Default port (45819), when the persisted one differs
+    /// 3. Saved fallback port (`oauth.callback_fallback_port`)
+    async fn callback_port_candidates(
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> (Option<u16>, Vec<(u16, &'static str)>) {
+        let persisted_port = read_port_setting(settings, CALLBACK_PORT_SETTING).await;
+        let fallback_port = read_port_setting(settings, CALLBACK_FALLBACK_PORT_SETTING).await;
+
+        let preferred_port = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let mut candidates = vec![(preferred_port, "preferred")];
+        if preferred_port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
+            candidates.push((branding::DEFAULT_OAUTH_CALLBACK_PORT, "default"));
+        }
+        if let Some(port) = fallback_port.filter(|p| candidates.iter().all(|(c, _)| c != p)) {
+            candidates.push((port, "fallback"));
+        }
+        (persisted_port, candidates)
+    }
+
+    /// The port the callback server listens on, or, when it isn't running,
+    /// the port it would bind if it started now (see
+    /// [`Self::plan_callback_port`]). Shown as the redirect URI to register.
+    pub async fn planned_callback_port(
+        &self,
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> u16 {
+        // Held so the server can't start (and take a candidate) mid-probe
+        let server = self.callback_server.lock().await;
+        if let Some(state) = server.as_ref() {
+            return state.port;
+        }
+        Self::plan_callback_port(settings.or(self.settings_repo.as_deref())).await
+    }
+
+    /// The port the callback server would bind if it started now. Its
+    /// candidates are bound and released in turn; no listener is kept.
+    ///
+    /// When none is free, this waits until a stopping gateway would have
+    /// released its port and tries again. When none is free then either
+    /// (another app holds them), a new port is reserved and saved as the
+    /// fallback, as a sign-in starting now would do, so the redirect URL shown
+    /// is the one the callback server binds.
+    pub async fn plan_callback_port(
+        settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
+    ) -> u16 {
+        let (persisted_port, candidates) = Self::callback_port_candidates(settings).await;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(CALLBACK_DRAIN_TIMEOUT + Duration::from_millis(250)).await;
+            }
+            for (port, _) in &candidates {
+                if Self::bind_loopback_pair(*port).await.is_ok() {
+                    return *port;
+                }
+            }
+        }
+        let preferred = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let port = match Self::bind_dynamic_loopback_pair().await {
+            Ok((v4, _)) => match v4.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(_) => return preferred,
+            },
+            Err(e) => {
+                warn!("[OAuth] No callback port is free: {}", e);
+                return preferred;
+            }
+        };
+        if let Some(settings) = settings {
+            if let Err(e) = settings
+                .set(CALLBACK_FALLBACK_PORT_SETTING, &port.to_string())
+                .await
+            {
+                warn!(
+                    "[OAuth] Failed to persist fallback callback port {}: {}",
+                    port, e
+                );
+                return preferred;
+            }
+        }
+        port
     }
 
     /// Get or start the shared callback server
     ///
     /// This ensures only ONE callback server runs at a time, shared across all
     /// concurrent OAuth flows. Like VS Code's consistent use of port 33418,
-    /// this minimizes DCR re-registration by keeping the redirect_uri stable.
+    /// this minimizes DCR re-registration and keeps pre-registered redirect URIs
+    /// stable across restarts.
     ///
-    /// Port resolution order:
-    /// 1. Persisted port (from previous run) - if available
-    /// 2. Default preferred port (45819) - if available
-    /// 3. Dynamic port allocation - always persist for next run
+    /// Port resolution order (a port counts as available when both 127.0.0.1
+    /// and, where IPv6 loopback exists, [::1] bind):
+    /// 1. Persisted preferred port (`oauth.callback_port`, 45819 by default)
+    /// 2. Default port (45819), when the persisted one differs
+    /// 3. Saved fallback port (`oauth.callback_fallback_port`)
+    /// 4. A new dynamic port, saved as the fallback. The preferred port is never
+    ///    overwritten, so later runs return to it once it is free.
     ///
     /// The server routes callbacks to the correct flow using the `state` parameter.
     ///
@@ -588,7 +965,6 @@ impl OutboundOAuthManager {
             routing::get,
             Router,
         };
-        use tokio::net::TcpListener;
 
         let mut server_guard = self.callback_server.lock().await;
 
@@ -601,36 +977,30 @@ impl OutboundOAuthManager {
             return Ok(state.port);
         }
 
-        // Try to get persisted port from settings
-        let persisted_port = if let Some(ref settings) = self.settings_repo {
-            settings
-                .get("oauth.callback_port")
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.parse::<u16>().ok())
-        } else {
-            None
-        };
+        // Port resolution: persisted (or default) > default > saved fallback >
+        // new dynamic port, saved as the fallback for later runs
+        let (persisted_port, candidates) =
+            Self::callback_port_candidates(self.settings_repo.as_deref()).await;
 
-        // Start new shared callback server
-        // Port resolution: persisted > default > dynamic
-        let (listener, port_source) = if let Some(port) = persisted_port {
-            match TcpListener::bind(format!("127.0.0.1:{}", port)).await {
-                Ok(l) => {
-                    info!("[OAuth] Using persisted callback port {}", port);
-                    (l, "persisted")
+        let mut bound = None;
+        for (port, source) in candidates {
+            match Self::bind_loopback_pair(port).await {
+                Ok((v4, v6)) => {
+                    bound = Some((v4, v6, source));
+                    break;
                 }
-                Err(_) => {
-                    info!(
-                        "[OAuth] Persisted port {} unavailable, trying default",
-                        port
-                    );
-                    Self::try_bind_with_fallback(branding::DEFAULT_OAUTH_CALLBACK_PORT).await?
-                }
+                Err(e) => warn!(
+                    "[OAuth] Callback port {} ({}) unavailable: {}",
+                    port, source, e
+                ),
             }
-        } else {
-            Self::try_bind_with_fallback(branding::DEFAULT_OAUTH_CALLBACK_PORT).await?
+        }
+        let (listener, v6_listener, port_source) = match bound {
+            Some(bound) => bound,
+            None => {
+                let (v4, v6) = Self::bind_dynamic_loopback_pair().await?;
+                (v4, v6, "dynamic")
+            }
         };
 
         let port = listener.local_addr()?.port();
@@ -639,13 +1009,22 @@ impl OutboundOAuthManager {
             port, port_source
         );
 
-        // Persist the port for future runs (if it's not already persisted at this value)
-        if persisted_port != Some(port) {
-            if let Some(ref settings) = self.settings_repo {
-                if let Err(e) = settings.set("oauth.callback_port", &port.to_string()).await {
-                    warn!("[OAuth] Failed to persist callback port {}: {}", port, e);
+        // Persist the preferred port on initial setup. A fallback never replaces
+        // it, so the port users register (45819 by default) comes back as soon
+        // as it is free; a new dynamic port is saved as the fallback, so while
+        // the preferred port stays taken every run uses the same other port
+        // (stable redirect URIs for DCR clients and pre-registered apps).
+        if let Some(ref settings) = self.settings_repo {
+            let save = match port_source {
+                "preferred" if persisted_port.is_none() => Some(CALLBACK_PORT_SETTING),
+                "dynamic" => Some(CALLBACK_FALLBACK_PORT_SETTING),
+                _ => None,
+            };
+            if let Some(key) = save {
+                if let Err(e) = settings.set(key, &port.to_string()).await {
+                    warn!("[OAuth] Failed to persist {} {}: {}", key, port, e);
                 } else {
-                    info!("[OAuth] Persisted callback port {} for future use", port);
+                    info!("[OAuth] Persisted {} {} for future use", key, port);
                 }
             }
         }
@@ -664,7 +1043,7 @@ impl OutboundOAuthManager {
                     |AxumState(pending): AxumState<Arc<DashMap<String, PendingOAuthFlow>>>,
                      Query(callback): Query<OAuthCallback>| async move {
                         let state = &callback.state;
-                        let state_short = if state.len() > 8 { &state[..8] } else { state };
+                        let state_short = state_prefix(state);
 
                         info!(
                             "[OAuth] Callback received on shared server, state={}",
@@ -775,8 +1154,27 @@ impl OutboundOAuthManager {
             )
             .with_state(pending_map);
 
-        // Spawn persistent server task
-        tokio::spawn(async move {
+        // Spawn IPv6 loopback listener if bound cleanly alongside IPv4.
+        let v6_task = v6_listener.map(|v6_listener| {
+            let v6_app = app.clone();
+            let mut v6_shutdown_rx = shutdown_tx.subscribe();
+            debug!(
+                "[OAuth] Shared callback server also listening on [::1]:{}",
+                port
+            );
+            tokio::spawn(async move {
+                let server = axum::serve(v6_listener, v6_app).with_graceful_shutdown(async move {
+                    let _ = v6_shutdown_rx.changed().await;
+                    debug!("[OAuth] IPv6 loopback callback server shutting down");
+                });
+                if let Err(e) = server.await {
+                    debug!("[OAuth] IPv6 loopback callback server error: {}", e);
+                }
+            })
+        });
+
+        // Spawn persistent IPv4 loopback server task
+        let v4_task = tokio::spawn(async move {
             let server = axum::serve(listener, app).with_graceful_shutdown(async move {
                 let _ = shutdown_rx.changed().await;
                 info!("[OAuth] Shared callback server shutting down");
@@ -790,7 +1188,9 @@ impl OutboundOAuthManager {
         // Store server state
         *server_guard = Some(CallbackServerState {
             port,
-            _shutdown_tx: shutdown_tx,
+            shutdown_tx,
+            v4_task,
+            v6_task,
         });
 
         Ok(port)
@@ -835,7 +1235,7 @@ impl OutboundOAuthManager {
     /// Routes the callback to the appropriate pending flow based on the state parameter.
     pub fn handle_callback(&self, callback: OAuthCallback) -> Result<(), String> {
         let state = &callback.state;
-        let state_short = if state.len() > 8 { &state[..8] } else { state };
+        let state_short = state_prefix(state);
 
         info!("[OAuth] Deep link callback received, state={}", state_short);
 
@@ -944,13 +1344,45 @@ impl OutboundOAuthManager {
         );
         manager.set_credential_store(store);
 
-        let registration = backend_oauth_repo
-            .get(&space_id, server_id)
-            .await
-            .unwrap_or_else(|e| {
+        let registration = match backend_oauth_repo.get(&space_id, server_id).await {
+            Ok(reg) => reg,
+            Err(e) => {
+                if backend_oauth_repo
+                    .get_summary(&space_id, server_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.user_configured)
+                {
+                    return Err(anyhow::anyhow!(
+                        "Stored pre-registered OAuth client secret could not be decrypted ({}). \
+                         Re-enter or clear OAuth Client credentials for this server to reconnect.",
+                        e
+                    ));
+                }
                 warn!("[OAuth] Failed to load client registration: {}", e);
                 None
-            });
+            }
+        };
+
+        if let Some(ref reg) = registration {
+            if reg.user_configured {
+                if !oauth_utils::is_acceptable_oauth_endpoint(server_url) {
+                    return Err(anyhow::anyhow!(
+                        "Refusing to use pre-registered OAuth client credentials over an insecure \
+                         server URL ({}). Server URL must use https:// (or http:// on localhost).",
+                        mcpmux_core::log_redact::url_for_log(server_url)
+                    ));
+                }
+                if !oauth_utils::registration_matches_server_origin(reg, server_url) {
+                    return Err(anyhow::anyhow!(
+                        "Server URL origin changed since pre-registered OAuth client credentials \
+                         were saved. Re-save or clear OAuth Client credentials for this server \
+                         before reconnecting."
+                    ));
+                }
+            }
+        }
 
         // Pin checked metadata, as the connect path does. Without it rmcp
         // re-discovers on refresh and would send the stored refresh token (and
@@ -960,17 +1392,18 @@ impl OutboundOAuthManager {
         let pin =
             oauth_utils::pin_checked_metadata(&mut manager, registration.as_ref(), server_url)
                 .await;
-        if !matches!(
-            pin,
-            oauth_utils::MetadataPin::Stored | oauth_utils::MetadataPin::Discovered
-        ) {
+        let Some(pinned_metadata) = pin.metadata() else {
             return Ok(manager);
-        }
+        };
 
         // Try to initialize from stored credentials, client secret included
-        if oauth_utils::initialize_from_store(&mut manager, registration.as_ref())
-            .await
-            .unwrap_or(false)
+        if oauth_utils::initialize_from_store(
+            &mut manager,
+            registration.as_ref(),
+            Some(pinned_metadata),
+        )
+        .await
+        .unwrap_or(false)
         {
             debug!(
                 "[OAuth] Initialized from stored credentials for {}/{}",
@@ -1021,12 +1454,13 @@ impl OutboundOAuthManager {
             space_id, server_id
         );
 
+        let safe_server_url = mcpmux_core::log_redact::url_for_log(server_url);
         self.log(
             &space_id_str,
             server_id,
             LogLevel::Info,
-            format!("Starting OAuth flow for server: {}", server_url),
-            Some(serde_json::json!({"server_url": server_url})),
+            format!("Starting OAuth flow for server: {}", safe_server_url),
+            Some(serde_json::json!({"server_url": safe_server_url})),
         )
         .await;
 
@@ -1046,6 +1480,10 @@ impl OutboundOAuthManager {
             "[OAuth] No pending flow for {}/{}; proceeding",
             space_id, server_id
         );
+
+        // Taken before the registration is read: any cancel from here on (a
+        // Set/Clear of the client, disconnect, disable) supersedes this sign-in.
+        let ticket = self.registration_guards.ticket(space_id, server_id);
 
         // Check for existing valid/refreshable credentials
         if let Some(token_info) = self
@@ -1077,6 +1515,95 @@ impl OutboundOAuthManager {
 
         info!("[OAuth] Starting OAuth flow for {}/{}", space_id, server_id);
 
+        // Check for existing client registration (user-configured pre-registered
+        // client or previous DCR) BEFORE starting callback server or network
+        // discovery so undecryptable or cross-origin user-configured rows fail
+        // fast without leaking secrets or falling back to DCR/CIMD.
+        let existing_registration = match backend_oauth_repo.get(&space_id, server_id).await {
+            Ok(reg) => reg,
+            Err(e) => {
+                // Without knowing whether the row is user-configured, a new DCR
+                // client could overwrite the user's pre-registered credentials.
+                let summary = match backend_oauth_repo.get_summary(&space_id, server_id).await {
+                    Ok(summary) => summary,
+                    Err(summary_err) => {
+                        let msg = format!(
+                            "Can't read the stored OAuth client registration ({}; {}). \
+                             Not registering a new client in its place; retry, or clear \
+                             OAuth Client credentials for this server.",
+                            e, summary_err
+                        );
+                        warn!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+                        self.log(&space_id_str, server_id, LogLevel::Error, msg.clone(), None)
+                            .await;
+                        return Err(anyhow::anyhow!("{}", msg));
+                    }
+                };
+                let is_user_configured_row = summary.is_some_and(|s| s.user_configured);
+                if is_user_configured_row {
+                    let msg = format!(
+                        "Stored pre-registered OAuth client secret could not be decrypted ({}). \
+                         Re-enter or clear OAuth Client credentials for this server to reconnect.",
+                        e
+                    );
+                    warn!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+                    self.log(&space_id_str, server_id, LogLevel::Error, msg.clone(), None)
+                        .await;
+                    return Err(anyhow::anyhow!("{}", msg));
+                }
+                warn!(
+                    "[OAuth] Can't read the client registration for {}/{}, \
+                     registering a new client: {}",
+                    space_id, server_id, e
+                );
+                None
+            }
+        };
+
+        let is_user_configured = existing_registration
+            .as_ref()
+            .is_some_and(|reg| reg.user_configured);
+
+        if is_user_configured {
+            let reg = existing_registration.as_ref().unwrap();
+            if !oauth_utils::is_acceptable_oauth_endpoint(server_url) {
+                let msg = format!(
+                    "Refusing to send pre-registered OAuth client credentials over an insecure \
+                     server URL ({}). Server URL must use https:// (or http:// on localhost).",
+                    safe_server_url
+                );
+                warn!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+                self.log(&space_id_str, server_id, LogLevel::Error, msg.clone(), None)
+                    .await;
+                return Err(anyhow::anyhow!("{}", msg));
+            }
+            if !oauth_utils::registration_matches_server_origin(reg, server_url) {
+                let saved_origin = oauth_utils::extract_origin(&reg.server_url)
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                let current_origin = oauth_utils::extract_origin(server_url)
+                    .unwrap_or_else(|| "<unknown>".to_string());
+                let msg = format!(
+                    "Server URL origin changed since pre-registered OAuth client credentials \
+                     were saved (saved: {}, current: {}). Re-save or clear OAuth Client \
+                     credentials for this server before reconnecting.",
+                    saved_origin, current_origin
+                );
+                warn!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+                self.log(
+                    &space_id_str,
+                    server_id,
+                    LogLevel::Error,
+                    msg.clone(),
+                    Some(serde_json::json!({
+                        "saved_origin": saved_origin,
+                        "current_origin": current_origin,
+                    })),
+                )
+                .await;
+                return Err(anyhow::anyhow!("{}", msg));
+            }
+        }
+
         // Ensure shared callback server is running (RFC 8252 Section 7.3)
         // This server is shared across all concurrent OAuth flows
         let callback_port = match self.ensure_callback_server().await {
@@ -1094,28 +1621,45 @@ impl OutboundOAuthManager {
             }
         };
 
-        // Use loopback redirect URI with the shared port
-        let redirect_uri = Self::get_redirect_uri_with_port(callback_port);
+        // Use loopback redirect URI with the shared port. Pre-registered clients
+        // honor their configured loopback host (`localhost` by default, required
+        // by providers like HubSpot that reject raw IP addresses); CIMD/DCR keep
+        // `127.0.0.1` per RFC 8252 Section 7.3 and the published CIMD document.
+        let redirect_uri = match existing_registration.as_ref() {
+            Some(reg) if reg.user_configured => {
+                let uri = Self::get_redirect_uri_for_host(reg.callback_host(), callback_port);
+                if reg.redirect_uri.as_deref() != Some(uri.as_str()) {
+                    warn!(
+                        "[OAuth] Callback port changed for pre-registered client {}/{}: \
+                         saved={:?}, active={}; keeping user-configured credentials",
+                        space_id, server_id, reg.redirect_uri, uri
+                    );
+                    self.log(
+                        &space_id_str,
+                        server_id,
+                        LogLevel::Warn,
+                        format!(
+                            "OAuth callback URL changed from {} to {}; update your OAuth app's \
+                             allowed Redirect URL if authorization reports redirect_uri_mismatch",
+                            reg.redirect_uri.as_deref().unwrap_or("<unset>"),
+                            uri
+                        ),
+                        Some(serde_json::json!({
+                            "saved_redirect_uri": reg.redirect_uri,
+                            "active_redirect_uri": uri,
+                        })),
+                    )
+                    .await;
+                }
+                uri
+            }
+            _ => Self::get_redirect_uri_with_port(callback_port),
+        };
 
         info!(
             "[OAuth] Using shared callback server on port {}, redirect_uri={}",
             callback_port, redirect_uri
         );
-
-        // Check for existing client_id (from previous DCR). A registration that can't
-        // be read (e.g. its client secret no longer decrypts) counts as none, so a
-        // fresh registration replaces it.
-        let existing_registration = backend_oauth_repo
-            .get(&space_id, server_id)
-            .await
-            .unwrap_or_else(|e| {
-                warn!(
-                    "[OAuth] Can't read the client registration for {}/{}, \
-                     registering a new client: {}",
-                    space_id, server_id, e
-                );
-                None
-            });
 
         // Create OAuthState using the SDK (this performs metadata discovery/handshake)
         self.log(
@@ -1123,7 +1667,7 @@ impl OutboundOAuthManager {
             server_id,
             LogLevel::Info,
             "Discovering OAuth metadata (RFC 8414 handshake)".to_string(),
-            Some(serde_json::json!({"server_url": server_url})),
+            Some(serde_json::json!({"server_url": safe_server_url})),
         )
         .await;
 
@@ -1160,7 +1704,8 @@ impl OutboundOAuthManager {
                 server_url,
                 credential_repo.clone(),
                 backend_oauth_repo.clone(),
-            );
+            )
+            .with_flow_ticket(ticket.clone());
             manager.set_credential_store(store);
         }
 
@@ -1169,13 +1714,16 @@ impl OutboundOAuthManager {
         let client_name = self.get_client_name_for_space(space_id).await;
 
         // Check if we can reuse existing DCR: redirect_uri must match, and a client
-        // secret must not expire before the code exchange, at most `timeout` away
+        // secret must not expire before the code exchange, at most `timeout` away.
+        // User-configured (pre-registered) clients ALWAYS bypass CIMD/DCR and are
+        // never silently replaced on port changes or expiry.
         let exchange_deadline =
             chrono::Utc::now() + chrono::Duration::from_std(self.timeout).unwrap_or_default();
         let secret_expired = existing_registration
             .as_ref()
             .is_some_and(|reg| reg.client_secret_expired_by(exchange_deadline));
-        let can_reuse_dcr = !secret_expired
+        let can_reuse_dcr = !is_user_configured
+            && !secret_expired
             && existing_registration
                 .as_ref()
                 .is_some_and(|reg| reg.matches_redirect_uri(&redirect_uri));
@@ -1186,27 +1734,45 @@ impl OutboundOAuthManager {
         // The client_id this sign-in uses, so a failed exchange drops only that client
         let flow_client_id: String;
 
-        if can_reuse_dcr {
-            // REUSE EXISTING CLIENT_ID - redirect_uri matches!
+        if is_user_configured || can_reuse_dcr {
+            // REUSE PRE-REGISTERED OR EXISTING DCR CLIENT (skipping CIMD/DCR)
             let reg = existing_registration.as_ref().unwrap();
             flow_client_id = reg.client_id.clone();
-            info!(
-                "[OAuth] Reusing existing client_id={} for {}/{} (redirect_uri matches)",
-                reg.client_id, space_id, server_id
-            );
-
-            self.log(
-                &space_id_str,
-                server_id,
-                LogLevel::Info,
-                format!("Reusing existing DCR client_id: {}", reg.client_id),
-                Some(serde_json::json!({
-                    "client_id": reg.client_id,
-                    "redirect_uri": redirect_uri,
-                    "action": "reuse_dcr"
-                })),
-            )
-            .await;
+            if is_user_configured {
+                info!(
+                    "[OAuth] Using pre-registered client_id={} for {}/{} (skipping CIMD/DCR)",
+                    reg.client_id, space_id, server_id
+                );
+                self.log(
+                    &space_id_str,
+                    server_id,
+                    LogLevel::Info,
+                    format!("Using pre-registered OAuth client_id: {}", reg.client_id),
+                    Some(serde_json::json!({
+                        "client_id": reg.client_id,
+                        "redirect_uri": redirect_uri,
+                        "action": "pre_registered"
+                    })),
+                )
+                .await;
+            } else {
+                info!(
+                    "[OAuth] Reusing existing client_id={} for {}/{} (redirect_uri matches)",
+                    reg.client_id, space_id, server_id
+                );
+                self.log(
+                    &space_id_str,
+                    server_id,
+                    LogLevel::Info,
+                    format!("Reusing existing DCR client_id: {}", reg.client_id),
+                    Some(serde_json::json!({
+                        "client_id": reg.client_id,
+                        "redirect_uri": redirect_uri,
+                        "action": "reuse_dcr"
+                    })),
+                )
+                .await;
+            }
 
             if let OAuthState::Unauthorized(ref mut manager) = oauth_state {
                 // Discover metadata and configure the existing client
@@ -1219,7 +1785,7 @@ impl OutboundOAuthManager {
                 )
                 .await;
 
-                // First discover OAuth metadata to get supported scopes
+                // First discover OAuth metadata to get endpoints, auth methods, and supported scopes
                 let discovered_metadata = match self
                     .ensure_metadata_with_origin_fallback(
                         manager,
@@ -1243,11 +1809,71 @@ impl OutboundOAuthManager {
                     }
                 };
 
-                // Get scopes from discovered metadata
-                let scopes = Self::get_scopes_from_metadata(&discovered_metadata);
+                if !Self::supports_authorization_code(&discovered_metadata) {
+                    let msg = "the authorization server doesn't support the authorization \
+                               code flow (response_types_supported lacks \"code\")";
+                    self.log(
+                        &space_id_str,
+                        server_id,
+                        LogLevel::Error,
+                        msg.to_string(),
+                        None,
+                    )
+                    .await;
+                    return Err(anyhow::anyhow!("OAuth flow failed: {}", msg));
+                }
 
-                // Configure the existing registration, with its client secret if the
-                // server issued one, and start the session without registering again
+                // Cache discovered metadata on user-configured registrations before the
+                // code exchange so reconnects and token refreshes after restart pin it
+                // without re-discovering. Preserve user_configured and client_secret,
+                // and the redirect URI the user registered: it changes only once a
+                // sign-in with the active one succeeds, so the port-change warning
+                // above repeats until then.
+                if is_user_configured {
+                    // The user may have saved or cleared the client during
+                    // discovery; then `reg` is stale and must not be written back.
+                    let _write = match ticket.lock_for_write().await {
+                        Ok(write) => write,
+                        Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                    };
+                    // Re-read under the lock: a save of the same client that kept
+                    // this sign-in (e.g. another redirect host) must not be undone
+                    // by the copy read before discovery.
+                    let mut updated = match backend_oauth_repo.get(&space_id, server_id).await {
+                        Ok(Some(current))
+                            if current.user_configured && current.client_id == reg.client_id =>
+                        {
+                            current
+                        }
+                        _ => reg.clone(),
+                    };
+                    updated.server_url = server_url.to_string();
+                    updated.metadata = Some(discovered_metadata.clone());
+                    updated.updated_at = chrono::Utc::now();
+                    if let Err(e) = self
+                        .save_registration(backend_oauth_repo.as_ref(), &updated)
+                        .await
+                    {
+                        warn!(
+                            "[OAuth] Failed to cache metadata on pre-registered client {}/{}: {}",
+                            space_id, server_id, e
+                        );
+                    }
+                }
+
+                // A pre-registered app's own scopes when the user set them, since
+                // the app may allow fewer than the server advertises; otherwise
+                // the scopes from discovered metadata
+                let scopes = match reg.scope_override() {
+                    Some(scopes) => {
+                        info!("[OAuth] Using the client's configured scopes: {:?}", scopes);
+                        scopes
+                    }
+                    None => Self::get_scopes_from_metadata(&discovered_metadata),
+                };
+
+                // Configure the existing registration, with its client secret if set,
+                // and start the session without registering again
                 let taken_manager = std::mem::replace(
                     manager,
                     AuthorizationManager::new(server_url)
@@ -1304,7 +1930,12 @@ impl OutboundOAuthManager {
                         reg.redirect_uri, redirect_uri
                     );
                 }
-                // Delete the old registration since it can't be reused
+                // Delete the old registration since it can't be reused, unless the
+                // user replaced or cleared it since this sign-in read it
+                let _write = match ticket.lock_for_write().await {
+                    Ok(write) => write,
+                    Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                };
                 if let Err(e) = backend_oauth_repo.delete(&space_id, server_id).await {
                     warn!("[OAuth] Failed to delete old DCR: {}", e);
                 }
@@ -1411,9 +2042,10 @@ impl OutboundOAuthManager {
                     .as_ref()
                     .and_then(|m| m.registration_endpoint.clone());
                 match (metadata_for_storage.as_ref(), registration_endpoint) {
-                    (_, None) | (None, _) => Err(AuthError::RegistrationFailed(
-                        "Dynamic client registration not supported".to_string(),
-                    )),
+                    (_, None) | (None, _) => Err(AuthError::RegistrationFailed(format!(
+                        "Dynamic client registration not supported [{}]",
+                        oauth_registration::DCR_NOT_SUPPORTED_CODE
+                    ))),
                     // Checked before registering, as rmcp's registration did: the
                     // session would fail afterwards and leave an unused client behind
                     (Some(metadata), Some(_)) if !Self::supports_authorization_code(metadata) => {
@@ -1477,9 +2109,14 @@ impl OutboundOAuthManager {
                         metadata_for_storage.as_ref(),
                         registered_client.as_ref(),
                     );
+                    let _write = match ticket.lock_for_write().await {
+                        Ok(write) => write,
+                        Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                    };
                     let saved = self
                         .save_registration(backend_oauth_repo.as_ref(), &registration)
                         .await;
+                    drop(_write);
                     // Without the saved registration, the tokens would be stored with a
                     // bare one and every refresh would go out without the secret. A
                     // public client loses nothing but its metadata, so it carries on.
@@ -1578,7 +2215,7 @@ impl OutboundOAuthManager {
 
         info!(
             "[OAuth] Auth URL ready, state={}: {}",
-            &state[..8.min(state.len())],
+            state_prefix(&state),
             mcpmux_core::log_redact::url_for_log(&auth_url)
         );
 
@@ -1594,12 +2231,15 @@ impl OutboundOAuthManager {
                 "auth_url": mcpmux_core::log_redact::url_for_log(&auth_url),
                 "redirect_uri": redirect_uri,
                 "callback_port": callback_port,
-                "state": &state[..8.min(state.len())]
+                "state": state_prefix(&state)
             })),
         )
         .await;
 
         // Register this flow for callback routing (shared server routes by state parameter)
+        if let Err(e) = ticket.check() {
+            return Err(self.superseded(&space_id_str, server_id, e).await);
+        }
         let callback_rx = self.register_pending_flow(
             state.clone(),
             space_id,
@@ -1611,18 +2251,38 @@ impl OutboundOAuthManager {
         self.oauth_states
             .insert(state.clone(), Arc::new(Mutex::new(oauth_state)));
 
+        // A cancel bumps the generation before it removes the pending flow, so
+        // one that ran between the check above and the insert is seen here.
+        if let Err(e) = ticket.check() {
+            self.pending_by_state.remove(&state);
+            self.oauth_states.remove(&state);
+            self.active_by_server
+                .remove_if(&(space_id, server_id.to_string()), |_, v| v == &state);
+            return Err(self.superseded(&space_id_str, server_id, e).await);
+        }
+
         // Spawn callback handler task (callback_rx will receive from shared server)
         let server_id_clone = server_id.to_string();
         let state_clone = state.clone();
         let completed = self.completed_flows.clone();
         let oauth_states = self.oauth_states.clone();
         let active_by_server = self.active_by_server.clone();
+        let pending_by_state = self.pending_by_state.clone();
         let space_id_for_cleanup = space_id;
         let server_id_for_cleanup = server_id.to_string();
         let timeout = self.timeout;
         let completion_tx = self.completion_tx.clone();
         let backend_oauth_repo_clone = backend_oauth_repo.clone();
         let flow_client_id_clone = flow_client_id.clone();
+        let flow_ticket = ticket;
+        // A pre-registered app's new redirect URI, recorded once the provider
+        // accepts it in a successful exchange
+        let accepted_redirect_uri = existing_registration
+            .as_ref()
+            .filter(|reg| {
+                reg.user_configured && reg.redirect_uri.as_deref() != Some(redirect_uri.as_str())
+            })
+            .map(|_| redirect_uri.clone());
 
         // Clone log manager for the spawned task
         let log_manager_clone = self.log_manager.clone();
@@ -1688,7 +2348,15 @@ impl OutboundOAuthManager {
                             server_id: server_id_clone.clone(),
                             success: false,
                             error: Some(error_msg),
+                            flow_state: state_clone.clone(),
+                            ticket: Some(flow_ticket.clone()),
+                            cancelled: false,
                         });
+                        oauth_states.remove(&state_clone);
+                        active_by_server
+                            .remove_if(&(space_id_for_cleanup, server_id_for_cleanup), |_, v| {
+                                v == &state_clone
+                            });
                         return;
                     }
 
@@ -1714,7 +2382,15 @@ impl OutboundOAuthManager {
                                 server_id: server_id_clone.clone(),
                                 success: false,
                                 error: Some("Missing authorization code".to_string()),
+                                flow_state: state_clone.clone(),
+                                ticket: Some(flow_ticket.clone()),
+                                cancelled: false,
                             });
+                            oauth_states.remove(&state_clone);
+                            active_by_server.remove_if(
+                                &(space_id_for_cleanup, server_id_for_cleanup),
+                                |_, v| v == &state_clone,
+                            );
                             return;
                         }
                     };
@@ -1734,7 +2410,7 @@ impl OutboundOAuthManager {
                         )
                         .with_metadata(serde_json::json!({
                             "code_length": code.len(),
-                            "state": &callback.state[..8.min(callback.state.len())],
+                            "state": state_prefix(&callback.state),
                             "has_error": callback.error.is_some(),
                         }));
                         let _ = log_manager
@@ -1752,7 +2428,14 @@ impl OutboundOAuthManager {
                                 server_id: server_id_clone.clone(),
                                 success: false,
                                 error: Some("OAuth state not found".to_string()),
+                                flow_state: state_clone.clone(),
+                                ticket: Some(flow_ticket.clone()),
+                                cancelled: false,
                             });
+                            active_by_server.remove_if(
+                                &(space_id_for_cleanup, server_id_for_cleanup),
+                                |_, v| v == &state_clone,
+                            );
                             return;
                         }
                     };
@@ -1802,22 +2485,55 @@ impl OutboundOAuthManager {
                         // exchange the same way. Drop the registration, and the tokens
                         // issued to it, so the next attempt registers a fresh client.
                         // Any other failure says nothing about the registration.
+                        // Cancelled (or its client changed) during the exchange: the
+                        // canceller has set the server's state, so report a cancel,
+                        // not a failure that would overwrite it. Read before dropping
+                        // a rejected client below supersedes this sign-in itself.
+                        let superseded = !flow_ticket.is_current();
                         if Self::is_invalid_client(&e) {
-                            let dropped = Self::drop_rejected_client(
-                                backend_oauth_repo_clone.as_ref(),
-                                credential_repo_clone.as_ref(),
-                                space_id,
-                                &server_id_clone,
-                                &flow_client_id_clone,
-                            )
-                            .await;
+                            // A superseded sign-in leaves whatever is stored now alone.
+                            let dropped = match flow_ticket.lock_for_write().await {
+                                // A connection still using the rejected client can't
+                                // store it back: only a sign-in creates a registration.
+                                Ok(_write) => {
+                                    Self::drop_rejected_client(
+                                        backend_oauth_repo_clone.as_ref(),
+                                        credential_repo_clone.as_ref(),
+                                        space_id,
+                                        &server_id_clone,
+                                        &flow_client_id_clone,
+                                    )
+                                    .await
+                                }
+                                Err(_) => Ok(RejectedClientOutcome::KeptDifferentClient),
+                            };
                             match dropped {
-                                Ok(false) => info!(
+                                Ok(RejectedClientOutcome::KeptDifferentClient) => info!(
                                     "[OAuth] Client rejected for {}/{}, but the stored \
                                      registration is another client now; keeping it",
                                     space_id, server_id_clone
                                 ),
-                                Ok(true) => {
+                                Ok(RejectedClientOutcome::KeptUserConfigured) => {
+                                    warn!(
+                                        "[OAuth] Server rejected pre-registered OAuth client for {}/{} \
+                                         with invalid_client; keeping user-configured credentials",
+                                        space_id, server_id_clone
+                                    );
+                                    if let Some(log_manager) = &log_manager_clone {
+                                        let log = ServerLog::new(
+                                            LogLevel::Warn,
+                                            LogSource::OAuth,
+                                            "The server rejected the configured OAuth client credentials \
+                                             (invalid_client). Check the Client ID, Client Secret, and \
+                                             token auth method in OAuth Client settings."
+                                                .to_string(),
+                                        );
+                                        let _ = log_manager
+                                            .append(&space_id_str_clone, &server_id_clone, log)
+                                            .await;
+                                    }
+                                }
+                                Ok(RejectedClientOutcome::Dropped) => {
                                     warn!(
                                         "[OAuth] Dropped client registration for {}/{} \
                                          after invalid_client",
@@ -1847,47 +2563,88 @@ impl OutboundOAuthManager {
                             server_id: server_id_clone.clone(),
                             success: false,
                             error: Some(format!("Token exchange failed: {}", e)),
+                            flow_state: state_clone.clone(),
+                            ticket: Some(flow_ticket.clone()),
+                            cancelled: superseded,
                         });
                     } else {
-                        info!("[OAuth] Token exchange completed for {}", server_id_clone);
+                        // Recorded under the registration lock and only while the
+                        // sign-in is current: a logout, disable or client change
+                        // that ran after the tokens were saved gets a cancel, not a
+                        // success that would reconnect the server.
+                        match flow_ticket.lock_for_write().await {
+                            Err(e) => {
+                                info!(
+                                    "[OAuth] Sign-in for {} stopped after its token exchange: {}",
+                                    server_id_clone, e
+                                );
+                                let _ = completion_tx.send(OAuthCompleteEvent {
+                                    space_id,
+                                    server_id: server_id_clone.clone(),
+                                    success: false,
+                                    error: Some(format!("OAuth sign-in stopped: {}", e)),
+                                    flow_state: state_clone.clone(),
+                                    ticket: Some(flow_ticket.clone()),
+                                    cancelled: true,
+                                });
+                            }
+                            Ok(_write) => {
+                                if let Some(uri) = &accepted_redirect_uri {
+                                    Self::record_accepted_redirect_uri(
+                                        backend_oauth_repo_clone.as_ref(),
+                                        space_id,
+                                        &server_id_clone,
+                                        &flow_client_id_clone,
+                                        uri,
+                                    )
+                                    .await;
+                                }
 
-                        if let Some(log_manager) = &log_manager_clone {
-                            let log = ServerLog::new(
-                                LogLevel::Info,
-                                LogSource::OAuth,
-                                "Token exchange completed successfully".to_string(),
-                            );
-                            let _ = log_manager
-                                .append(&space_id_str_clone, &server_id_clone, log)
-                                .await;
+                                info!("[OAuth] Token exchange completed for {}", server_id_clone);
+
+                                if let Some(log_manager) = &log_manager_clone {
+                                    let log = ServerLog::new(
+                                        LogLevel::Info,
+                                        LogSource::OAuth,
+                                        "Token exchange completed successfully".to_string(),
+                                    );
+                                    let _ = log_manager
+                                        .append(&space_id_str_clone, &server_id_clone, log)
+                                        .await;
+                                }
+
+                                // Mark as completed
+                                completed.insert(
+                                    (space_id, server_id_clone.clone()),
+                                    std::time::Instant::now(),
+                                );
+
+                                // Emit success event
+                                info!("[OAuth] Emitting success event for {}", server_id_clone);
+
+                                if let Some(log_manager) = &log_manager_clone {
+                                    let log = ServerLog::new(
+                                        LogLevel::Info,
+                                        LogSource::OAuth,
+                                        "OAuth flow completed successfully - ready to connect"
+                                            .to_string(),
+                                    );
+                                    let _ = log_manager
+                                        .append(&space_id_str_clone, &server_id_clone, log)
+                                        .await;
+                                }
+
+                                let _ = completion_tx.send(OAuthCompleteEvent {
+                                    space_id,
+                                    server_id: server_id_clone.clone(),
+                                    success: true,
+                                    error: None,
+                                    flow_state: state_clone.clone(),
+                                    ticket: Some(flow_ticket.clone()),
+                                    cancelled: false,
+                                });
+                            }
                         }
-
-                        // Mark as completed
-                        completed.insert(
-                            (space_id, server_id_clone.clone()),
-                            std::time::Instant::now(),
-                        );
-
-                        // Emit success event
-                        info!("[OAuth] Emitting success event for {}", server_id_clone);
-
-                        if let Some(log_manager) = &log_manager_clone {
-                            let log = ServerLog::new(
-                                LogLevel::Info,
-                                LogSource::OAuth,
-                                "OAuth flow completed successfully - ready to connect".to_string(),
-                            );
-                            let _ = log_manager
-                                .append(&space_id_str_clone, &server_id_clone, log)
-                                .await;
-                        }
-
-                        let _ = completion_tx.send(OAuthCompleteEvent {
-                            space_id,
-                            server_id: server_id_clone.clone(),
-                            success: true,
-                            error: None,
-                        });
                     }
                 }
                 Ok(Err(_)) => {
@@ -1910,6 +2667,9 @@ impl OutboundOAuthManager {
                         server_id: server_id_clone.clone(),
                         success: false,
                         error: Some("Flow cancelled".to_string()),
+                        flow_state: state_clone.clone(),
+                        ticket: Some(flow_ticket.clone()),
+                        cancelled: true,
                     });
                 }
                 Err(_) => {
@@ -1936,18 +2696,82 @@ impl OutboundOAuthManager {
                         server_id: server_id_clone.clone(),
                         success: false,
                         error: Some(format!("Timeout after {}s", timeout.as_secs())),
+                        flow_state: state_clone.clone(),
+                        ticket: Some(flow_ticket.clone()),
+                        cancelled: false,
                     });
                 }
             }
 
-            // Cleanup
+            // Cleanup — only remove active_by_server if it still points to this flow
+            // so a cancelled flow never deletes a newly started replacement flow.
             oauth_states.remove(&state_clone);
-            active_by_server.remove(&(space_id_for_cleanup, server_id_for_cleanup));
-            // Note: pending_by_state not used for loopback callback flows
+            active_by_server.remove_if(&(space_id_for_cleanup, server_id_for_cleanup), |_, v| {
+                v == &state_clone
+            });
+            // A redirect arriving after a timeout finds no flow (an expired
+            // sign-in) instead of a dead one.
+            pending_by_state.remove(&state_clone);
             info!("[OAuth] Callback handler completed for {}", server_id_clone);
         });
 
         Ok(OAuthInitResult::Initiated { auth_url })
+    }
+
+    /// Record the redirect URI a pre-registered app just accepted, so the next
+    /// sign-in warns only if the callback port changes again. Only a port
+    /// change is recorded: when the saved redirect host differs, the user chose
+    /// another one while this sign-in ran, and it stays.
+    async fn record_accepted_redirect_uri(
+        backend_oauth_repo: &dyn OutboundOAuthRepository,
+        space_id: Uuid,
+        server_id: &str,
+        client_id: &str,
+        redirect_uri: &str,
+    ) {
+        match backend_oauth_repo.get(&space_id, server_id).await {
+            Ok(Some(mut reg))
+                if reg.user_configured
+                    && reg.client_id == client_id
+                    && reg.redirect_uri.as_deref().is_none_or(|saved| {
+                        url::Url::parse(saved)
+                            .ok()
+                            .map(|u| u.host_str().map(str::to_owned))
+                            == url::Url::parse(redirect_uri)
+                                .ok()
+                                .map(|u| u.host_str().map(str::to_owned))
+                    }) =>
+            {
+                reg.redirect_uri = Some(redirect_uri.to_string());
+                reg.updated_at = chrono::Utc::now();
+                if let Err(e) = backend_oauth_repo.save(&reg).await {
+                    warn!(
+                        "[OAuth] Failed to record redirect URI for {}/{}: {}",
+                        space_id, server_id, e
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => warn!(
+                "[OAuth] Failed to read registration of {}/{}: {}",
+                space_id, server_id, e
+            ),
+        }
+    }
+
+    /// Log and build the error for a sign-in superseded while it was starting.
+    /// The error downcasts to [`FlowSuperseded`] (see [`is_superseded`]).
+    async fn superseded(
+        &self,
+        space_id: &str,
+        server_id: &str,
+        reason: FlowSuperseded,
+    ) -> anyhow::Error {
+        let msg = format!("OAuth sign-in stopped: {}", reason);
+        info!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+        self.log(space_id, server_id, LogLevel::Info, msg.clone(), None)
+            .await;
+        anyhow::Error::new(reason).context(msg)
     }
 
     /// Extract state parameter from auth URL
@@ -2077,5 +2901,158 @@ mod resource_param_tests {
              got {resource_values:?} in {auth_url}"
         );
         assert_eq!(resource_values[0], base_url);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipv6_bind_errors_other_than_addr_in_use_mean_ipv6_is_unavailable_on_unix() {
+        let in_use = std::io::Error::from(std::io::ErrorKind::AddrInUse);
+        assert!(
+            !is_ipv6_loopback_unavailable(&in_use),
+            "another listener holding [::1] must never be ignored"
+        );
+        assert!(is_ipv6_loopback_unavailable(&std::io::Error::from(
+            std::io::ErrorKind::AddrNotAvailable
+        )));
+        #[cfg(unix)]
+        for code in [libc::EACCES, libc::EPERM, libc::EAFNOSUPPORT] {
+            assert!(is_ipv6_loopback_unavailable(
+                &std::io::Error::from_raw_os_error(code)
+            ));
+        }
+        #[cfg(unix)]
+        assert!(!is_ipv6_loopback_unavailable(
+            &std::io::Error::from_raw_os_error(libc::EADDRINUSE)
+        ));
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_refusal_on_every_port_falls_back_to_ipv4_but_a_taken_port_does_not() {
+        // Windows reports a port held exclusively by another process and a
+        // policy refusing all IPv6 binds the same way (WSAEACCES).
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(
+            ipv6_loopback_refused(&denied(), || async { Err(denied()) }).await,
+            "IPv6 refused on every port: listen on 127.0.0.1 only"
+        );
+        assert!(
+            !ipv6_loopback_refused(&denied(), || async { Ok(()) }).await,
+            "only this port is refused on [::1]: another process may hold it"
+        );
+        assert!(
+            !ipv6_loopback_refused(
+                &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+                || async { panic!("AddrInUse never needs a probe") }
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_held_on_ipv6_loopback_only_is_refused() {
+        let Ok(v6) = tokio::net::TcpListener::bind(("::1", 0)).await else {
+            return; // no IPv6 loopback on this host
+        };
+        let port = v6.local_addr().unwrap().port();
+        assert!(
+            OutboundOAuthManager::bind_loopback_pair(port)
+                .await
+                .is_err(),
+            "a callback for localhost could reach the other listener"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_redirect_records_a_port_change_but_keeps_a_newer_host() {
+        use crate::pool::credential_store::tests::MockOAuthRepo;
+        use mcpmux_core::OutboundOAuthRegistration;
+        let repo = MockOAuthRepo::new();
+        let space_id = Uuid::new_v4();
+        let saved = |redirect: &str| {
+            OutboundOAuthRegistration::new(
+                space_id,
+                "srv",
+                "https://mcp.example.com/",
+                "cid",
+                redirect,
+            )
+            .with_user_configured(true)
+        };
+        let stored = || async {
+            repo.get(&space_id, "srv")
+                .await
+                .unwrap()
+                .unwrap()
+                .redirect_uri
+                .clone()
+                .unwrap()
+        };
+
+        // The callback port moved: the URI the app accepted is recorded
+        repo.save(&saved("http://localhost:45819/oauth2redirect"))
+            .await
+            .unwrap();
+        OutboundOAuthManager::record_accepted_redirect_uri(
+            &repo,
+            space_id,
+            "srv",
+            "cid",
+            "http://localhost:50123/oauth2redirect",
+        )
+        .await;
+        assert_eq!(stored().await, "http://localhost:50123/oauth2redirect");
+
+        // The user switched to 127.0.0.1 while a localhost sign-in ran: kept
+        repo.save(&saved("http://127.0.0.1:50123/oauth2redirect"))
+            .await
+            .unwrap();
+        OutboundOAuthManager::record_accepted_redirect_uri(
+            &repo,
+            space_id,
+            "srv",
+            "cid",
+            "http://localhost:50123/oauth2redirect",
+        )
+        .await;
+        assert_eq!(stored().await, "http://127.0.0.1:50123/oauth2redirect");
+    }
+
+    #[tokio::test]
+    async fn a_flow_is_active_until_it_is_cancelled() {
+        let manager = OutboundOAuthManager::new();
+        let space_id = Uuid::new_v4();
+        let _callback = manager.register_pending_flow(
+            "state-1".to_string(),
+            space_id,
+            "srv".to_string(),
+            "https://mcp.example.com/".to_string(),
+        );
+        let url = "https://auth.example.com/authorize?client_id=c&state=state-1";
+
+        assert!(manager.is_flow_active(space_id, "srv", url));
+        assert!(!manager.is_flow_active(
+            space_id,
+            "srv",
+            "https://auth.example.com/authorize?state=other"
+        ));
+        assert!(!manager.is_flow_active(space_id, "other", url));
+
+        manager.cancel_flow_for_space(space_id, "srv");
+        assert!(!manager.is_flow_active(space_id, "srv", url));
+    }
+
+    #[tokio::test]
+    async fn superseded_errors_are_recognised_through_their_context() {
+        let manager = OutboundOAuthManager::new();
+        let err = manager
+            .superseded(&Uuid::new_v4().to_string(), "srv", FlowSuperseded)
+            .await;
+        assert!(is_superseded(&err));
+        assert!(err.to_string().starts_with("OAuth sign-in stopped"));
+        assert!(!is_superseded(&anyhow::anyhow!("OAuth sign-in stopped")));
     }
 }

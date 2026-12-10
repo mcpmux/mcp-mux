@@ -37,6 +37,8 @@ import {
   Zap,
   KeyRound,
   ArrowRight,
+  Copy,
+  Check,
 } from 'lucide-react';
 import {
   useAppStore,
@@ -48,8 +50,10 @@ import {
 } from '@/stores';
 import { UpdateChecker } from './UpdateChecker';
 import { useGatewayControl } from '@/features/gateway/useGatewayControl';
+import { useGatewayEvents } from '@/hooks/useDomainEvents';
 import { CONTRIBUTE, openExternal } from '@/lib/contribute';
 import { getStarterAutoIncludeDefault, setStarterAutoIncludeDefault } from '@/lib/api/featureSets';
+import { getOAuthRedirectInfo, type OAuthRedirectInfo } from '@/lib/api/oauthClient';
 
 interface StartupSettings {
   autoLaunch: boolean;
@@ -157,6 +161,13 @@ export function SettingsPage() {
   const [savingPort, setSavingPort] = useState(false);
   const [resettingPort, setResettingPort] = useState(false);
 
+  // Outbound OAuth callback URLs (for pre-registered OAuth apps such as HubSpot)
+  const [oauthRedirectInfo, setOauthRedirectInfo] = useState<OAuthRedirectInfo | null>(null);
+  const [copiedRedirectUrl, setCopiedRedirectUrl] = useState(false);
+  const [copiedLoopbackIpUrl, setCopiedLoopbackIpUrl] = useState(false);
+  const copiedRedirectTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const copiedLoopbackIpTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
   // Public base URL — optional external HTTPS origin advertised to remote MCP
   // clients through OAuth metadata. Leave blank for local-only localhost mode.
   const [publicUrlSettings, setPublicUrlSettings] = useState<GatewayPublicUrlSettings | null>(null);
@@ -187,10 +198,61 @@ export function SettingsPage() {
     }
   };
 
+  const loadOAuthRedirectInfo = async () => {
+    try {
+      const info = await getOAuthRedirectInfo();
+      setOauthRedirectInfo(info);
+    } catch (err) {
+      console.error('Failed to load OAuth redirect info:', err);
+    }
+  };
+
   useEffect(() => {
     loadPortSettings();
     loadPublicUrlSettings();
+    loadOAuthRedirectInfo();
   }, []);
+
+  useEffect(() => {
+    return () => {
+      if (copiedRedirectTimeoutRef.current) clearTimeout(copiedRedirectTimeoutRef.current);
+      if (copiedLoopbackIpTimeoutRef.current) clearTimeout(copiedLoopbackIpTimeoutRef.current);
+    };
+  }, []);
+
+  useGatewayEvents(() => {
+    void loadPortSettings();
+    void loadPublicUrlSettings();
+    void loadOAuthRedirectInfo();
+  });
+
+  const handleCopyOAuthRedirectUrl = async () => {
+    if (!oauthRedirectInfo) return;
+    try {
+      await navigator.clipboard.writeText(oauthRedirectInfo.localhostRedirectUri);
+      setCopiedRedirectUrl(true);
+      success('Copied to clipboard', oauthRedirectInfo.localhostRedirectUri);
+      if (copiedRedirectTimeoutRef.current) clearTimeout(copiedRedirectTimeoutRef.current);
+      copiedRedirectTimeoutRef.current = setTimeout(() => setCopiedRedirectUrl(false), 2000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      error('Failed to copy OAuth redirect URL', msg);
+    }
+  };
+
+  const handleCopyLoopbackIpRedirectUrl = async () => {
+    if (!oauthRedirectInfo) return;
+    try {
+      await navigator.clipboard.writeText(oauthRedirectInfo.loopbackIpRedirectUri);
+      setCopiedLoopbackIpUrl(true);
+      success('Copied to clipboard', oauthRedirectInfo.loopbackIpRedirectUri);
+      if (copiedLoopbackIpTimeoutRef.current) clearTimeout(copiedLoopbackIpTimeoutRef.current);
+      copiedLoopbackIpTimeoutRef.current = setTimeout(() => setCopiedLoopbackIpUrl(false), 2000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      error('Failed to copy OAuth redirect URL', msg);
+    }
+  };
 
   const validatePort = (raw: string): { port: number } | { error: string } => {
     const trimmed = raw.trim();
@@ -199,6 +261,12 @@ export function SettingsPage() {
     const n = Number(trimmed);
     if (n < 1024 || n > 65535) {
       return { error: 'Port must be between 1024 and 65535' };
+    }
+    const reservedCallbackPort = oauthRedirectInfo?.callbackPort ?? 45819;
+    if (n === reservedCallbackPort) {
+      return {
+        error: `Port ${reservedCallbackPort} is reserved for OAuth callbacks. Choose a different gateway port.`,
+      };
     }
     return { port: n };
   };
@@ -325,6 +393,7 @@ export function SettingsPage() {
       const outcome = await gatewayControl.restart();
       await loadPortSettings();
       await loadPublicUrlSettings();
+      await loadOAuthRedirectInfo();
       if (outcome.status === 'cancelled') return;
       success(
         'Gateway restarted',
@@ -789,6 +858,80 @@ export function SettingsPage() {
                       ) : null}
                     </div>
                   </div>
+
+                  {oauthRedirectInfo && (
+                    <div className="border-t border-[rgb(var(--border-subtle))] pt-4">
+                      <div className="flex items-start gap-3">
+                        <KeyRound className="mt-0.5 h-5 w-5 flex-shrink-0 text-[rgb(var(--muted))]" />
+                        <div className="min-w-0 flex-1">
+                          <label className="text-sm font-medium">OAuth Redirect URL</label>
+                          <p className="mt-1 text-xs text-[rgb(var(--muted))]">
+                            Register this callback URL in external OAuth apps (such as HubSpot) that
+                            require pre-registered client credentials instead of automatic Dynamic
+                            Client Registration. Loopback IP alternative:{' '}
+                            <span className="font-mono">
+                              {oauthRedirectInfo.loopbackIpRedirectUri}
+                            </span>
+                            .
+                          </p>
+                          <div className="mt-3 flex flex-wrap items-center gap-2">
+                            <code
+                              className="min-w-[260px] flex-1 truncate rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface))] px-3 py-1.5 font-mono text-sm text-[rgb(var(--foreground))]"
+                              data-testid="settings-oauth-redirect-uri"
+                              title={oauthRedirectInfo.localhostRedirectUri}
+                            >
+                              {oauthRedirectInfo.localhostRedirectUri}
+                            </code>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={handleCopyOAuthRedirectUrl}
+                              data-testid="copy-oauth-redirect-url-btn"
+                            >
+                              {copiedRedirectUrl ? (
+                                <>
+                                  <Check className="mr-1.5 h-4 w-4 text-[rgb(var(--success))]" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="mr-1.5 h-4 w-4" />
+                                  Copy
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                          <div className="mt-2 flex flex-wrap items-center gap-2">
+                            <code
+                              className="min-w-[260px] flex-1 truncate rounded-lg border border-[rgb(var(--border))] bg-[rgb(var(--surface))] px-3 py-1.5 font-mono text-xs text-[rgb(var(--muted))]"
+                              data-testid="settings-oauth-loopback-ip-redirect-uri"
+                              title={oauthRedirectInfo.loopbackIpRedirectUri}
+                            >
+                              {oauthRedirectInfo.loopbackIpRedirectUri}
+                            </code>
+                            <Button
+                              variant="secondary"
+                              size="sm"
+                              onClick={handleCopyLoopbackIpRedirectUrl}
+                              data-testid="copy-oauth-loopback-ip-redirect-url-btn"
+                            >
+                              {copiedLoopbackIpUrl ? (
+                                <>
+                                  <Check className="mr-1.5 h-3.5 w-3.5 text-[rgb(var(--success))]" />
+                                  Copied
+                                </>
+                              ) : (
+                                <>
+                                  <Copy className="mr-1.5 h-3.5 w-3.5" />
+                                  Copy IP
+                                </>
+                              )}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="border-t border-[rgb(var(--border-subtle))] pt-4">
                     <div className="flex items-start gap-3">

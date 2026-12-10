@@ -168,6 +168,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "credential_profiles",
         sql: include_str!("migrations/027_credential_profiles.sql"),
     },
+    Migration {
+        version: 28,
+        name: "outbound_oauth_user_configured",
+        sql: include_str!("migrations/028_outbound_oauth_user_configured.sql"),
+    },
+    Migration {
+        version: 29,
+        name: "outbound_oauth_scopes",
+        sql: include_str!("migrations/029_outbound_oauth_scopes.sql"),
+    },
 ];
 
 /// A stored ciphertext with the context it is bound to (see

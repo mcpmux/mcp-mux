@@ -24,6 +24,7 @@ use super::context::ConnectionContext;
 use super::features::{CachedFeatures, FeatureService};
 use super::instance::{InstanceKey, InstanceState, ServerInstance};
 use super::oauth::OutboundOAuthManager;
+use super::registration_guard::{FlowTicket, RegistrationGuards};
 use super::token::TokenService;
 use super::transport::{ResolvedTransport, TransportType};
 
@@ -307,9 +308,14 @@ impl PoolService {
             }
 
             // Existing instance but not healthy - reconnect through it
+            let ticket =
+                RegistrationGuards::shared().connection_ticket(ctx.space_id, &ctx.server_id);
             let result = self
                 .connection_service
                 .connect_with_instance(ctx, &instance, &self.feature_service)
+                .await;
+            let result = self
+                .reap_if_superseded(&key, &instance, &ticket, result)
                 .await;
             return self.reap_if_shutting_down(&key, &instance, result).await;
         }
@@ -340,17 +346,70 @@ impl PoolService {
         self.instances.insert(key.clone(), instance.clone());
 
         // Connect through connection service
+        let ticket = RegistrationGuards::shared().connection_ticket(ctx.space_id, &ctx.server_id);
         let result = self
             .connection_service
             .connect_with_instance(ctx, &instance, &self.feature_service)
             .await;
+        let result = self
+            .reap_if_superseded(&key, &instance, &ticket, result)
+            .await;
 
-        // If connection failed completely, remove the instance
-        if let ConnectionResult::Failed { .. } = &result {
-            self.instances.remove(&key);
+        // If connection failed completely (or its sign-in was superseded),
+        // remove the instance, unless a newer connect has replaced it
+        if matches!(
+            result,
+            ConnectionResult::Failed { .. } | ConnectionResult::Superseded { .. }
+        ) {
+            self.instances
+                .remove_if(&key, |_, current| Arc::ptr_eq(current, &instance));
         }
 
         self.reap_if_shutting_down(&key, &instance, result).await
+    }
+
+    /// Drop a connection that completed after a change to the server's
+    /// credentials (client Set/Clear, logout, removal) began, or after an
+    /// action that removed its instance (disable, disconnect).
+    ///
+    /// Its credential store took its ticket during the change, so it could
+    /// never save a refreshed token; and an instance no longer in the pool has
+    /// nothing that would close it. Checked under the server's registration
+    /// lock, which a change holds until it has superseded such tickets.
+    async fn reap_if_superseded(
+        &self,
+        key: &(Uuid, String),
+        instance: &Arc<ServerInstance>,
+        ticket: &FlowTicket,
+        result: ConnectionResult,
+    ) -> ConnectionResult {
+        if !matches!(result, ConnectionResult::Connected { .. }) {
+            return result;
+        }
+        let superseded = {
+            let _lock = RegistrationGuards::shared().lock(key.0, &key.1).await;
+            let in_pool = self
+                .instances
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current.value(), instance));
+            !ticket.is_current() || !in_pool
+        };
+        if !superseded {
+            return result;
+        }
+        info!(
+            "[PoolService] Dropping the connection to {}/{}: \
+             its server was changed while it connected",
+            key.0, key.1
+        );
+        instance.shutdown().await;
+        self.instances
+            .remove_if(key, |_, current| Arc::ptr_eq(current, instance));
+        ConnectionResult::Superseded {
+            reason: "the server was disconnected, or its OAuth client or sign-in changed, \
+                     while it was connecting"
+                .to_string(),
+        }
     }
 
     /// Drop a connection that completed after [`PoolService::shutdown`] began.
@@ -405,26 +464,37 @@ impl PoolService {
         // inserted (and spawned) behind the sweeps below.
         self.shutting_down.store(true, Ordering::SeqCst);
 
-        // Close established connections first, so waiting on a slow in-flight
-        // connect below can never delay them past a caller's timeout.
-        let mut total = self.drain_instances().await;
+        // Release the shared OAuth loopback callback server sockets (IPv4 + IPv6)
+        // alongside the drain, not after it: callers bound the whole shutdown
+        // with a timeout, and a slow drain must not leave the callback port held
+        // for the next gateway start, which would then fall back to another port.
+        let oauth_manager = self.connection_service.oauth_manager();
+        let release_callback = oauth_manager.shutdown_callback_server();
 
-        // Wait for connects that were already past the flag check. Each holds
-        // its key's lock until it has reaped its own instance
-        // (`reap_if_shutting_down`), so once every lock has been acquired none
-        // is still spawning. Locks created after the flag was set belong to
-        // callers that will see it and bail.
-        let locks: Vec<_> = self
-            .connect_locks
-            .iter()
-            .map(|entry| Arc::clone(entry.value()))
-            .collect();
-        for lock in locks {
-            drop(lock.lock().await);
-        }
+        let drain = async {
+            // Close established connections first, so waiting on a slow in-flight
+            // connect below can never delay them past a caller's timeout.
+            let total = self.drain_instances().await;
 
-        // Anything inserted between the first sweep and those connects ending.
-        total += self.drain_instances().await;
+            // Wait for connects that were already past the flag check. Each holds
+            // its key's lock until it has reaped its own instance
+            // (`reap_if_shutting_down`), so once every lock has been acquired none
+            // is still spawning. Locks created after the flag was set belong to
+            // callers that will see it and bail.
+            let locks: Vec<_> = self
+                .connect_locks
+                .iter()
+                .map(|entry| Arc::clone(entry.value()))
+                .collect();
+            for lock in locks {
+                drop(lock.lock().await);
+            }
+
+            // Anything inserted between the first sweep and those connects ending.
+            total + self.drain_instances().await
+        };
+
+        let ((), total) = tokio::join!(release_callback, drain);
 
         info!(
             "[PoolService] Released {} backend connection(s) for gateway shutdown",
@@ -453,6 +523,14 @@ impl PoolService {
 
     /// Disconnect a server (logout - clears tokens but keeps DCR)
     pub async fn disconnect_server(&self, space_id: Uuid, server_id: &str) -> Result<()> {
+        // Held until the tokens are cleared: a sign-in saving tokens finishes
+        // first, and one that is still running can't save them afterwards.
+        let _registration_lock = self
+            .connection_service
+            .oauth_manager()
+            .lock_client_registration(space_id, server_id)
+            .await;
+
         // Cancel any pending OAuth flows first
         self.connection_service
             .oauth_manager()
@@ -541,9 +619,13 @@ impl PoolService {
         );
 
         // Reconnect using connection service with OAuth tokens
+        let ticket = RegistrationGuards::shared().connection_ticket(space_id, server_id);
         let result = self
             .connection_service
             .reconnect_after_oauth(space_id, server_id, &instance, &self.feature_service)
+            .await;
+        let result = self
+            .reap_if_superseded(&key, &instance, &ticket, result)
             .await;
         // Not serialized with shutdown() via the connect lock, so a reconnect
         // that finishes after the drain closes its own client here.
@@ -635,6 +717,13 @@ impl PoolService {
                     result
                         .failed
                         .push((server.server_id, server.space_id, error));
+                }
+                // Only a manual connect starts a sign-in that can be superseded
+                ConnectionResult::Superseded { reason } => {
+                    debug!(
+                        "[PoolService] Reconnect of {} superseded: {}",
+                        server.server_id, reason
+                    );
                 }
             }
         }

@@ -915,14 +915,14 @@ mod tests {
             description: None,
             icon: None,
             alias: None,
-            auth: Some(AuthConfig::Oauth),
+            auth: Some(AuthConfig::Oauth { instructions: None }),
             metadata: None,
         };
 
         let def = entry.to_server_definition("test", "space", PathBuf::from("/test"));
 
         // Explicit OAuth should not be overridden
-        assert!(matches!(def.auth, Some(AuthConfig::Oauth)));
+        assert!(matches!(def.auth, Some(AuthConfig::Oauth { .. })));
     }
 
     #[test]

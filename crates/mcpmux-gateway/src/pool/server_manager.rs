@@ -483,6 +483,7 @@ impl ServerManager {
         // Clear features
         state.features = None;
 
+        state.flow_id += 1;
         state.status = ConnectionStatus::Disconnected;
         state.error = None;
 
@@ -511,7 +512,11 @@ impl ServerManager {
 
         // Clean up connection resources if was connected
         if was_connected {
-            // Clear tokens and mark features unavailable
+            // Clear tokens and mark features unavailable, under the registration
+            // lock so a refresh still in flight can't store tokens back
+            let _registration_lock = super::RegistrationGuards::shared()
+                .lock_registration(space_id, &server_id)
+                .await;
             if let Err(e) = self
                 .connection_service
                 .disconnect(space_id, &server_id, &self.feature_service)
@@ -1066,9 +1071,14 @@ impl ServerManager {
         let entry = self.get_or_create_state(key.clone());
         let mut state = entry.write().await;
 
+        let previous_features = state.features.take();
+
+        state.flow_id += 1;
         state.status = ConnectionStatus::AuthRequired;
         state.error = message.clone();
+        state.auth = None;
         state.connect_lock = None;
+        state.auth_lock = None;
 
         self.emit(DomainEvent::ServerStatusChanged {
             server_id: key.server_id.clone(),
@@ -1080,7 +1090,110 @@ impl ServerManager {
             features: None,
         });
 
+        if let Some(features) = previous_features {
+            if !features.tools.is_empty() {
+                self.emit(DomainEvent::ToolsChanged {
+                    server_id: key.server_id.clone(),
+                    space_id: key.space_id,
+                });
+            }
+            if !features.prompts.is_empty() {
+                self.emit(DomainEvent::PromptsChanged {
+                    server_id: key.server_id.clone(),
+                    space_id: key.space_id,
+                });
+            }
+            if !features.resources.is_empty() {
+                self.emit(DomainEvent::ResourcesChanged {
+                    server_id: key.server_id.clone(),
+                    space_id: key.space_id,
+                });
+            }
+        }
+
         info!(server_id = %key.server_id, "[ServerManager] Auth required");
+    }
+
+    /// Handle an asynchronous OAuth completion failure without letting a stale
+    /// or cancelled flow overwrite a newer connection/authentication flow (for
+    /// example an immediate "Save & Connect" right after cancelling an older
+    /// flow).
+    ///
+    /// The failure applies only when it comes from the flow the state records
+    /// (its authorization URL carries `flow_state`). With no flow recorded:
+    /// - a cancellation is always stale, since whatever cancelled the flow
+    ///   (disconnect, disable, cancel, a client change) already set the state;
+    /// - while a connect or sign-in is starting (`Connecting`, or
+    ///   `Authenticating` before its URL is recorded) the failure belongs to an
+    ///   older flow, and the new one sets its own outcome;
+    /// - otherwise (e.g. a flow started without `set_authenticating`) the
+    ///   failure is shown as before.
+    pub async fn handle_oauth_failure(
+        &self,
+        key: &ServerKey,
+        flow_state: &str,
+        message: String,
+        cancelled: bool,
+    ) {
+        let Some(entry) = self.states.get(key) else {
+            if !cancelled {
+                self.set_auth_required(key, Some(message)).await;
+            }
+            return;
+        };
+        let state = entry.read().await;
+        match state.auth.as_ref() {
+            Some(auth) => {
+                let active_state = url::Url::parse(&auth.auth_url).ok().and_then(|u| {
+                    u.query_pairs()
+                        .find(|(k, _)| k == "state")
+                        .map(|(_, v)| v.into_owned())
+                });
+                if active_state.as_deref().is_some_and(|s| s != flow_state) {
+                    debug!(
+                        server_id = %key.server_id,
+                        "[ServerManager] Ignoring OAuth failure from a superseded flow"
+                    );
+                    return;
+                }
+            }
+            None if cancelled => {
+                debug!(
+                    server_id = %key.server_id,
+                    status = ?state.status,
+                    "[ServerManager] Ignoring OAuth cancellation; state was already reset"
+                );
+                return;
+            }
+            None if matches!(
+                state.status,
+                ConnectionStatus::Connecting | ConnectionStatus::Authenticating
+            ) =>
+            {
+                debug!(
+                    server_id = %key.server_id,
+                    status = ?state.status,
+                    "[ServerManager] Ignoring OAuth failure while a newer flow is starting"
+                );
+                return;
+            }
+            // A sign-in started on a connected server records its URL (handled
+            // above), so this is an abandoned flow timing out or failing late:
+            // the connection is fine.
+            None if state.status == ConnectionStatus::Connected => {
+                debug!(
+                    server_id = %key.server_id,
+                    "[ServerManager] Ignoring OAuth failure from an abandoned flow; \
+                     server is connected"
+                );
+                return;
+            }
+            None => {}
+        }
+        drop(state);
+        drop(entry);
+
+        self.set_auth_required(key, Some(message)).await;
     }
 
     /// Update server state to Authenticating (OAuth flow started)
@@ -1161,6 +1274,7 @@ impl ServerManager {
             .map(|f| !f.resources.is_empty())
             .unwrap_or(false);
 
+        state.flow_id += 1;
         state.status = ConnectionStatus::Disconnected;
         state.error = None;
         state.features = None;
@@ -1488,16 +1602,22 @@ impl ServerManager {
     ///
     /// Runs every REFRESH_INTERVAL (60s) and refreshes features for all connected servers
     pub fn start_periodic_refresh(self: Arc<Self>) -> JoinHandle<()> {
+        let weak = Arc::downgrade(&self);
         tokio::spawn(async move {
             let mut interval = tokio::time::interval(REFRESH_INTERVAL);
 
             loop {
                 interval.tick().await;
 
+                let Some(this) = weak.upgrade() else {
+                    debug!("[RefreshService] ServerManager dropped, stopping periodic refresh");
+                    break;
+                };
+
                 // Collect connected servers
                 let connected_keys: Vec<ServerKey> = {
                     let mut keys = Vec::new();
-                    for entry in self.states.iter() {
+                    for entry in this.states.iter() {
                         let state = entry.value().read().await;
                         if state.status == ConnectionStatus::Connected {
                             keys.push(entry.key().clone());
@@ -1517,7 +1637,7 @@ impl ServerManager {
 
                 // Refresh each connected server
                 for key in connected_keys {
-                    self.refresh_single_server(&key).await;
+                    this.refresh_single_server(&key).await;
                 }
             }
         })

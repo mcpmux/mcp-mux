@@ -1,6 +1,6 @@
 /**
  * ServerActionMenu - Overflow menu for server actions
- * 
+ *
  * Actions:
  * - Configure: Edit server inputs
  * - Refresh: Quick reconnect with existing credentials
@@ -19,6 +19,7 @@ import {
   FileText,
   Code,
   Trash2,
+  KeyRound,
   FileJson,
   Lock,
 } from 'lucide-react';
@@ -27,10 +28,12 @@ export interface ServerActionMenuProps {
   serverId: string;
   serverName: string;
   hasInputs: boolean;
+  isHttp?: boolean;
   isOAuth: boolean;
   isEnabled: boolean;
   isConnected: boolean;
   onConfigure: () => void;
+  onConfigureOAuthClient?: () => void;
   onRefresh: () => void;
   onReconnect: () => void;
   onViewLogs: () => void;
@@ -44,10 +47,12 @@ export function ServerActionMenu({
   serverId,
   serverName: _serverName,
   hasInputs,
+  isHttp = false,
   isOAuth,
   isEnabled,
   isConnected: _isConnected,
   onConfigure,
+  onConfigureOAuthClient,
   onRefresh,
   onReconnect,
   onViewLogs,
@@ -128,6 +133,19 @@ export function ServerActionMenu({
             >
               <Settings className="h-4 w-4 text-[rgb(var(--muted))]" />
               Configure
+            </button>
+          )}
+
+          {/* OAuth Client - visible for remote HTTP servers */}
+          {isHttp && onConfigureOAuthClient && (
+            <button
+              onClick={() => handleAction(onConfigureOAuthClient)}
+              className="w-full flex items-center gap-2 px-3 py-2 text-sm text-[rgb(var(--foreground))] hover:bg-[rgb(var(--surface-hover))] transition-colors"
+              role="menuitem"
+              data-testid={`oauth-client-${serverId}`}
+            >
+              <KeyRound className="h-4 w-4 text-[rgb(var(--muted))]" />
+              OAuth Client
             </button>
           )}
 

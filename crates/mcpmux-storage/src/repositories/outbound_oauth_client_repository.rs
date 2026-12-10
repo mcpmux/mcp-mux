@@ -8,7 +8,10 @@ use std::sync::Arc;
 use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
-use mcpmux_core::{OutboundOAuthRegistration, OutboundOAuthRepository, StoredOAuthMetadata};
+use mcpmux_core::{
+    OutboundOAuthClientSummary, OutboundOAuthRegistration, OutboundOAuthRepository,
+    StoredOAuthMetadata,
+};
 use rusqlite::{params, OptionalExtension};
 use tokio::sync::Mutex;
 use tracing::warn;
@@ -20,7 +23,13 @@ use crate::Database;
 /// Columns `get` and `list_for_space` read, in `RegistrationRow::from_row` order
 const SELECT_COLUMNS: &str = "id, space_id, server_id, server_url, client_id, redirect_uri, \
      metadata_json, created_at, updated_at, client_secret_encrypted, \
-     client_secret_expires_at, token_endpoint_auth_method";
+     client_secret_expires_at, token_endpoint_auth_method, user_configured, scopes";
+
+/// Columns `get_summary` and `list_summaries_for_space` read — checks whether a
+/// secret is stored without reading or decrypting the ciphertext.
+const SUMMARY_COLUMNS: &str = "space_id, server_id, server_url, client_id, \
+     (client_secret_encrypted IS NOT NULL AND client_secret_encrypted != '') AS has_client_secret, \
+     token_endpoint_auth_method, redirect_uri, user_configured, scopes";
 
 /// A registration row as stored, before the client secret is decrypted
 struct RegistrationRow {
@@ -36,6 +45,8 @@ struct RegistrationRow {
     client_secret_encrypted: Option<String>,
     client_secret_expires_at: Option<String>,
     token_endpoint_auth_method: Option<String>,
+    user_configured: bool,
+    scopes: Option<String>,
 }
 
 impl RegistrationRow {
@@ -53,8 +64,25 @@ impl RegistrationRow {
             client_secret_encrypted: row.get(9)?,
             client_secret_expires_at: row.get(10)?,
             token_endpoint_auth_method: row.get(11)?,
+            user_configured: row.get::<_, i64>(12)? != 0,
+            scopes: row.get(13)?,
         })
     }
+}
+
+fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundOAuthClientSummary> {
+    let space_id_raw: String = row.get(0)?;
+    Ok(OutboundOAuthClientSummary {
+        space_id: space_id_raw.parse().unwrap_or_else(|_| Uuid::new_v4()),
+        server_id: row.get(1)?,
+        server_url: row.get(2)?,
+        client_id: row.get(3)?,
+        has_client_secret: row.get::<_, i64>(4)? != 0,
+        token_endpoint_auth_method: row.get(5)?,
+        redirect_uri: row.get(6)?,
+        user_configured: row.get::<_, i64>(7)? != 0,
+        scopes: row.get(8)?,
+    })
 }
 
 /// SQLite-backed outbound OAuth client repository.
@@ -138,6 +166,8 @@ impl SqliteOutboundOAuthRepository {
             token_endpoint_auth_method: row.token_endpoint_auth_method,
             redirect_uri: row.redirect_uri,
             metadata,
+            user_configured: row.user_configured,
+            scopes: row.scopes,
             created_at: Self::parse_datetime(&row.created_at),
             updated_at: Self::parse_datetime(&row.updated_at),
         })
@@ -213,8 +243,8 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
             "INSERT INTO outbound_oauth_clients (
                 id, space_id, server_id, server_url, client_id, redirect_uri, metadata_json,
                 created_at, updated_at, client_secret_encrypted, client_secret_expires_at,
-                token_endpoint_auth_method
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
+                token_endpoint_auth_method, user_configured, scopes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(space_id, server_id) DO UPDATE SET
                 server_url = excluded.server_url,
                 client_id = excluded.client_id,
@@ -223,7 +253,9 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
                 updated_at = excluded.updated_at,
                 client_secret_encrypted = excluded.client_secret_encrypted,
                 client_secret_expires_at = excluded.client_secret_expires_at,
-                token_endpoint_auth_method = excluded.token_endpoint_auth_method",
+                token_endpoint_auth_method = excluded.token_endpoint_auth_method,
+                user_configured = excluded.user_configured,
+                scopes = excluded.scopes",
             params![
                 reg.id.to_string(),
                 reg.space_id.to_string(),
@@ -237,8 +269,11 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
                 client_secret_encrypted,
                 reg.client_secret_expires_at.map(|dt| dt.to_rfc3339()),
                 reg.token_endpoint_auth_method,
+                i64::from(reg.user_configured),
+                reg.scopes,
             ],
         )?;
+        db.checkpoint_wal();
 
         Ok(())
     }
@@ -274,6 +309,43 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
         rows.into_iter()
             .map(|row| self.to_registration(row))
             .collect()
+    }
+
+    async fn get_summary(
+        &self,
+        space_id: &Uuid,
+        server_id: &str,
+    ) -> Result<Option<OutboundOAuthClientSummary>> {
+        let db = self.db.lock().await;
+        let summary = db
+            .connection()
+            .query_row(
+                &format!(
+                    "SELECT {SUMMARY_COLUMNS} FROM outbound_oauth_clients
+                     WHERE space_id = ? AND server_id = ?"
+                ),
+                params![space_id.to_string(), server_id],
+                summary_from_row,
+            )
+            .optional()?;
+        Ok(summary)
+    }
+
+    async fn list_summaries_for_space(
+        &self,
+        space_id: &Uuid,
+    ) -> Result<Vec<OutboundOAuthClientSummary>> {
+        let db = self.db.lock().await;
+        let conn = db.connection();
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {SUMMARY_COLUMNS} FROM outbound_oauth_clients
+             WHERE space_id = ?
+             ORDER BY server_id"
+        ))?;
+        let summaries = stmt
+            .query_map(params![space_id.to_string()], summary_from_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(summaries)
     }
 }
 

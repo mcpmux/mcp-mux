@@ -110,6 +110,8 @@ async fn reconnect_if_running(
                     .await;
             }
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { .. } => {}
     }
 }
 

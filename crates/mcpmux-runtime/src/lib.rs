@@ -16,6 +16,7 @@ mod init;
 mod lock;
 mod logging;
 pub mod master_key;
+pub mod outbound_oauth;
 mod paths;
 mod private_dir;
 mod shutdown;
@@ -29,6 +30,10 @@ pub use init::{
 };
 pub use lock::DataDirLock;
 pub use logging::{default_filter, init_tracing, LogSink, TracingConfig};
+pub use outbound_oauth::{
+    clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
+    OutboundOAuthError, OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
+};
 pub use paths::{
     control_dir, control_dir_under, control_pipe_path, control_socket_path, default_data_dir,
     resolve_data_dir, DATA_DIR_NAME,

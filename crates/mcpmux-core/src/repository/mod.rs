@@ -8,8 +8,8 @@ use uuid::Uuid;
 
 use crate::domain::{
     Client, Credential, CredentialProfile, CredentialProfileSummary, CredentialType, FeatureSet,
-    FeatureSetMember, InstalledServer, MemberMode, OutboundOAuthRegistration, ServerFeature, Space,
-    SpaceBaseDir, WorkspaceBinding,
+    FeatureSetMember, InstalledServer, MemberMode, OutboundOAuthClientSummary,
+    OutboundOAuthRegistration, ServerFeature, Space, SpaceBaseDir, WorkspaceBinding,
 };
 
 /// Result type for repository operations
@@ -447,7 +447,7 @@ pub trait OutboundOAuthRepository: Send + Sync {
         Ok(self
             .get(space_id, server_id)
             .await?
-            .map(|registration| registration.client_id))
+            .map(|registration| registration.client_id.clone()))
     }
 
     /// Save or update registration
@@ -458,6 +458,34 @@ pub trait OutboundOAuthRepository: Send + Sync {
 
     /// List all registrations for a space
     async fn list_for_space(&self, space_id: &Uuid) -> RepoResult<Vec<OutboundOAuthRegistration>>;
+
+    /// Safe metadata summary for a (space, server) combination without
+    /// decrypting or returning `client_secret`. Storage overrides this to
+    /// inspect `client_secret_encrypted IS NOT NULL` directly in SQL.
+    async fn get_summary(
+        &self,
+        space_id: &Uuid,
+        server_id: &str,
+    ) -> RepoResult<Option<OutboundOAuthClientSummary>> {
+        Ok(self
+            .get(space_id, server_id)
+            .await?
+            .map(OutboundOAuthClientSummary::from))
+    }
+
+    /// Safe metadata summaries for every outbound OAuth registration in a Space
+    /// without decrypting any `client_secret`.
+    async fn list_summaries_for_space(
+        &self,
+        space_id: &Uuid,
+    ) -> RepoResult<Vec<OutboundOAuthClientSummary>> {
+        Ok(self
+            .list_for_space(space_id)
+            .await?
+            .into_iter()
+            .map(OutboundOAuthClientSummary::from)
+            .collect())
+    }
 }
 
 /// App Settings repository trait

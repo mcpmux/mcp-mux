@@ -17,12 +17,14 @@ use mcpmux_control::{
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
     FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
-    LogsListParams, Method, PortResponse, PortSetParams, RegistryListParams, RegistrySearchParams,
-    RequestEnvelope, ServersAddParams, ServersAuthenticateParams, ServersConfigureParams,
-    ServersCreateParams, ServersFeaturesParams, ServersInspectParams, ServersListParams,
-    ServersRemoveParams, ServersTargetParams, SpacesCreateParams, SpacesDeleteParams,
-    SpacesGetParams, SpacesSetDefaultParams, WorkspaceConfigParams, WorkspaceConfigResponse,
-    WorkspacesBindParams, WorkspacesListParams, WorkspacesUnbindParams,
+    LogsListParams, Method, OAuthClientStatusResponse, OAuthRedirectUriResponse, PortResponse,
+    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope, ServersAddParams,
+    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams, ServersFeaturesParams,
+    ServersInspectParams, ServersListParams, ServersOAuthClientClearParams,
+    ServersOAuthClientGetParams, ServersOAuthClientSetParams, ServersRemoveParams,
+    ServersTargetParams, SpacesCreateParams, SpacesDeleteParams, SpacesGetParams,
+    SpacesSetDefaultParams, WorkspaceConfigParams, WorkspaceConfigResponse, WorkspacesBindParams,
+    WorkspacesListParams, WorkspacesUnbindParams,
 };
 use mcpmux_core::{
     ConfigExporter, ConfigFormat, DomainEvent, EventSender, FeatureType, LogLevel, MemberMode,
@@ -35,6 +37,10 @@ use mcpmux_gateway::pool::transport::resolution::{
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, FeatureService, GatewayState,
     PoolService, ServerKey, ServerManager,
+};
+use mcpmux_runtime::outbound_oauth::{
+    clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
+    OutboundOAuthError, OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
 };
 use mcpmux_runtime::Runtime;
 use mcpmux_storage::{InboundClient, InboundClientRepository, RegistrationType};
@@ -76,6 +82,16 @@ impl ApiError {
         Self {
             code: codes::INTERNAL,
             message: message.into(),
+        }
+    }
+}
+
+impl From<OutboundOAuthError> for ApiError {
+    fn from(error: OutboundOAuthError) -> Self {
+        match error {
+            OutboundOAuthError::Invalid(msg) => Self::invalid(msg),
+            OutboundOAuthError::NotFound(msg) => Self::not_found(msg),
+            OutboundOAuthError::Internal(msg) => Self::internal(msg),
         }
     }
 }
@@ -140,12 +156,12 @@ impl ControlState {
 }
 
 fn params<T: DeserializeOwned>(request: &RequestEnvelope) -> Result<T, ApiError> {
-    let value = if request.params.is_null() {
-        serde_json::json!({})
+    if request.params.is_null() {
+        let empty = serde_json::json!({});
+        T::deserialize(&empty).map_err(|e| ApiError::invalid(e.to_string()))
     } else {
-        request.params.clone()
-    };
-    serde_json::from_value(value).map_err(|e| ApiError::invalid(e.to_string()))
+        T::deserialize(&request.params).map_err(|e| ApiError::invalid(e.to_string()))
+    }
 }
 
 /// Resolve the target Space: an explicit id (validated to exist) or the
@@ -223,7 +239,7 @@ async fn find_installed(
 /// the connection loop and never reaches here.
 pub async fn dispatch(
     state: &ControlState,
-    request: &RequestEnvelope,
+    request: &mut RequestEnvelope,
 ) -> Result<serde_json::Value, ApiError> {
     let method = Method::parse(&request.method).ok_or_else(|| ApiError {
         code: codes::UNKNOWN_METHOD,
@@ -267,6 +283,18 @@ pub async fn dispatch(
         Method::ServersDisable => servers_disable(state, params(request)?).await,
         Method::ServersRemove => servers_remove(state, params(request)?).await,
         Method::ServersAuthenticate => servers_authenticate(state, params(request)?).await,
+        Method::OAuthRedirectUri => oauth_redirect_uri(state).await,
+        Method::ServersOAuthClientGet => servers_oauth_client_get(state, params(request)?).await,
+        // Moved out of the envelope, so the client secret is left only in the
+        // params struct, which wipes it.
+        Method::ServersOAuthClientSet => {
+            let params = mcpmux_control::take_params(request)
+                .map_err(|e| ApiError::invalid(e.to_string()))?;
+            servers_oauth_client_set(state, params).await
+        }
+        Method::ServersOAuthClientClear => {
+            servers_oauth_client_clear(state, params(request)?).await
+        }
         Method::WorkspacesList => workspaces_list(state, params(request)?).await,
         Method::WorkspacesBind => workspaces_bind(state, params(request)?).await,
         Method::WorkspacesUnbind => workspaces_unbind(state, params(request)?).await,
@@ -1140,7 +1168,19 @@ async fn servers_inspect(
             }
         }
         configured_inputs.sort();
-        // Never echo input/env/header *values* — they may hold secrets.
+        let oauth_summary = match Uuid::parse_str(&server.space_id) {
+            Ok(space_uuid) => state
+                .runtime
+                .repositories
+                .backend_oauth
+                .get_summary(&space_uuid, &server.server_id)
+                .await
+                .ok()
+                .flatten(),
+            Err(_) => None,
+        };
+        let user_client = oauth_summary.as_ref().filter(|s| s.user_configured);
+        // Never echo input/env/header *values* or OAuth client secrets.
         out.push(json!({
             "id": server.id,
             "space_id": server.space_id,
@@ -1149,6 +1189,9 @@ async fn servers_inspect(
             "enabled": server.enabled,
             "oauth_connected": server.oauth_connected,
             "credential_profile_id": server.credential_profile_id,
+            "oauth_client_configured": user_client.is_some(),
+            "oauth_client_id": user_client.map(|s| s.client_id.as_str()),
+            "oauth_client_has_secret": user_client.is_some_and(|s| s.has_client_secret),
             "transport": transport,
             "declared_inputs": inputs,
             "configured_inputs": configured_inputs,
@@ -1252,7 +1295,7 @@ async fn registry_catalog(
                 Some(mcpmux_core::domain::AuthConfig::ApiKey { .. }) => "api_key",
                 Some(mcpmux_core::domain::AuthConfig::OptionalApiKey { .. }) => "optional_api_key",
                 Some(mcpmux_core::domain::AuthConfig::Basic { .. }) => "basic",
-                Some(mcpmux_core::domain::AuthConfig::Oauth) => "oauth",
+                Some(mcpmux_core::domain::AuthConfig::Oauth { .. }) => "oauth",
             };
             let source = match &s.source {
                 mcpmux_core::ServerSource::UserSpace { .. } => "user_space",
@@ -1365,6 +1408,8 @@ async fn library_save(
                             state.server_manager.set_error(&key, error).await;
                             mark_unavailable(state, space_uuid, &installed.server_id).await;
                         }
+                        // Auto connects start no sign-in to supersede
+                        ConnectionResult::Superseded { .. } => {}
                     }
                 }
             }
@@ -1932,6 +1977,8 @@ async fn enable_and_connect_server(
             mark_unavailable(state, space, &installed.server_id).await;
             Err(ApiError::conflict(error))
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { reason } => Err(ApiError::conflict(reason)),
     }
 }
 
@@ -1959,6 +2006,11 @@ async fn servers_disable(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
+    // Disabling keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
+    let _registration_lock = mcpmux_gateway::pool::RegistrationGuards::shared()
+        .lock(space, &p.server_id)
+        .await;
     state.pool_service.remove_instance(space, &p.server_id);
     state
         .pool_service
@@ -1991,6 +2043,13 @@ async fn servers_remove(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
+    // Held through the uninstall, which deletes the server's credentials, so
+    // a sign-in still running can't store them again afterwards.
+    let _registration_lock = state
+        .pool_service
+        .oauth_manager()
+        .lock_client_registration(space, &p.server_id)
+        .await;
     state.pool_service.remove_instance(space, &p.server_id);
     state
         .pool_service
@@ -2043,10 +2102,27 @@ async fn servers_authenticate(
 
     match state.pool_service.connect_server(&ctx).await {
         ConnectionResult::OAuthRequired { auth_url } => {
-            state
-                .server_manager
-                .set_authenticating(&key, auth_url.clone())
-                .await;
+            // Recorded only while this sign-in is still pending, under the lock
+            // its cancellers hold: one cancelled meanwhile has set the state.
+            {
+                let _lock = mcpmux_gateway::pool::RegistrationGuards::shared()
+                    .lock(space, &p.server_id)
+                    .await;
+                if !state.pool_service.oauth_manager().is_flow_active(
+                    space,
+                    &p.server_id,
+                    &auth_url,
+                ) {
+                    return Err(ApiError::conflict(format!(
+                        "the sign-in for {} was cancelled before it started",
+                        p.server_id
+                    )));
+                }
+                state
+                    .server_manager
+                    .set_authenticating(&key, auth_url.clone())
+                    .await;
+            }
             Ok(serde_json::to_value(AuthUrlResponse {
                 server_id: p.server_id,
                 space_id: space.to_string(),
@@ -2065,7 +2141,155 @@ async fn servers_authenticate(
             state.server_manager.set_error(&key, error.clone()).await;
             Err(ApiError::conflict(error))
         }
+        // A newer action (client changed or cleared, disconnect, ...) stopped
+        // the sign-in and set the server's state: report it, leave the state.
+        ConnectionResult::Superseded { reason } => Err(ApiError::conflict(reason)),
     }
+}
+
+fn build_oauth_client_status(
+    space_id: Uuid,
+    server_id: String,
+    summary: Option<mcpmux_core::OutboundOAuthClientSummary>,
+    callback_port: u16,
+) -> OAuthClientStatusResponse {
+    let localhost_redirect_uri =
+        mcpmux_core::branding::oauth_localhost_callback_uri_with_port(callback_port);
+    let loopback_ip_redirect_uri =
+        mcpmux_core::branding::oauth_callback_uri_with_port(callback_port);
+
+    match summary {
+        Some(summary) => {
+            let redirect_host = summary.callback_host().to_string();
+            let redirect_uri =
+                mcpmux_core::branding::oauth_callback_uri_for_host(&redirect_host, callback_port);
+            OAuthClientStatusResponse {
+                server_id,
+                space_id: space_id.to_string(),
+                user_configured: summary.user_configured,
+                client_id: Some(summary.client_id),
+                has_client_secret: summary.has_client_secret,
+                token_endpoint_auth_method: summary.token_endpoint_auth_method,
+                redirect_host,
+                redirect_uri,
+                callback_port,
+                localhost_redirect_uri,
+                loopback_ip_redirect_uri,
+                scopes: summary.scopes,
+            }
+        }
+        None => OAuthClientStatusResponse {
+            server_id,
+            space_id: space_id.to_string(),
+            user_configured: false,
+            client_id: None,
+            has_client_secret: false,
+            token_endpoint_auth_method: None,
+            redirect_host: mcpmux_core::branding::OAUTH_CALLBACK_HOST_LOCALHOST.to_string(),
+            redirect_uri: localhost_redirect_uri.clone(),
+            callback_port,
+            localhost_redirect_uri,
+            loopback_ip_redirect_uri,
+            scopes: None,
+        },
+    }
+}
+
+async fn oauth_redirect_uri(state: &ControlState) -> Result<serde_json::Value, ApiError> {
+    let callback_port = resolve_oauth_callback_port(
+        state.runtime.repositories.app_settings.as_ref(),
+        Some(state.pool_service.as_ref()),
+    )
+    .await;
+
+    Ok(serde_json::to_value(OAuthRedirectUriResponse {
+        callback_port,
+        localhost_redirect_uri: mcpmux_core::branding::oauth_localhost_callback_uri_with_port(
+            callback_port,
+        ),
+        loopback_ip_redirect_uri: mcpmux_core::branding::oauth_callback_uri_with_port(
+            callback_port,
+        ),
+    })
+    .expect("OAuthRedirectUriResponse is serializable"))
+}
+
+async fn servers_oauth_client_get(
+    state: &ControlState,
+    p: ServersOAuthClientGetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    let _installed = find_installed(state, space, &p.server_id).await?;
+    let summary = state
+        .runtime
+        .repositories
+        .backend_oauth
+        .get_summary(&space, &p.server_id)
+        .await?;
+    let callback_port = resolve_oauth_callback_port(
+        state.runtime.repositories.app_settings.as_ref(),
+        Some(state.pool_service.as_ref()),
+    )
+    .await;
+
+    let response = build_oauth_client_status(space, p.server_id, summary, callback_port);
+    Ok(serde_json::to_value(response).expect("OAuthClientStatusResponse is serializable"))
+}
+
+async fn servers_oauth_client_set(
+    state: &ControlState,
+    mut p: ServersOAuthClientSetParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    let server_id = p.server_id.clone();
+
+    let input = SetOutboundOAuthClientInput {
+        client_id: p.client_id.clone(),
+        client_secret: p.client_secret.take().map(zeroize::Zeroizing::new),
+        clear_client_secret: p.clear_client_secret,
+        token_endpoint_auth_method: p.token_endpoint_auth_method.clone(),
+        redirect_host: p.redirect_host.clone(),
+        scopes: p.scopes.clone(),
+    };
+    let handles = OutboundOAuthRuntimeHandles {
+        pool_service: Some(state.pool_service.as_ref()),
+        server_manager: Some(state.server_manager.as_ref()),
+        feature_service: Some(state.feature_service.as_ref()),
+    };
+
+    let (summary, callback_port) =
+        set_preregistered_oauth_client(&state.runtime, space, &server_id, input, handles).await?;
+
+    state.emit(DomainEvent::ServerConfigUpdated {
+        space_id: space,
+        server_id: server_id.clone(),
+    });
+
+    let response = build_oauth_client_status(space, server_id, Some(summary), callback_port);
+    Ok(serde_json::to_value(response).expect("OAuthClientStatusResponse is serializable"))
+}
+
+async fn servers_oauth_client_clear(
+    state: &ControlState,
+    p: ServersOAuthClientClearParams,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    let handles = OutboundOAuthRuntimeHandles {
+        pool_service: Some(state.pool_service.as_ref()),
+        server_manager: Some(state.server_manager.as_ref()),
+        feature_service: Some(state.feature_service.as_ref()),
+    };
+
+    let callback_port =
+        clear_preregistered_oauth_client(&state.runtime, space, &p.server_id, handles).await?;
+
+    state.emit(DomainEvent::ServerConfigUpdated {
+        space_id: space,
+        server_id: p.server_id.clone(),
+    });
+
+    let response = build_oauth_client_status(space, p.server_id, None, callback_port);
+    Ok(serde_json::to_value(response).expect("OAuthClientStatusResponse is serializable"))
 }
 
 async fn mark_unavailable(state: &ControlState, space: Uuid, server_id: &str) {
@@ -2708,7 +2932,9 @@ async fn config_import(
             .map_err(|e| ApiError::invalid(e.to_string()))?;
     let sync = mcpmux_core::application::UserSpaceSyncService::new(
         state.runtime.repositories.installed_server.clone(),
-    );
+    )
+    .with_credential_repo(state.runtime.repositories.credential.clone())
+    .with_outbound_oauth_repo(state.runtime.repositories.backend_oauth.clone());
 
     // Diff the document against what is installed from the Space file today
     // without writing anything. This is the dry-run answer, and it also
@@ -2759,6 +2985,37 @@ async fn config_import(
         undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
         return Err(e);
     }
+
+    // The import is committed: only now delete the tokens and OAuth clients of
+    // the servers it removed (an undone import must give them back intact).
+    // Their connections and sign-ins stop first, and their registration locks
+    // are held through the purge, so a refresh or sign-in still in flight
+    // can't store their credentials again.
+    // Taken in one order (sorted, once each), so imports running at the same
+    // time can't each hold a lock the other waits for.
+    let mut lock_order: Vec<&String> = result.removed.iter().collect();
+    lock_order.sort();
+    lock_order.dedup();
+    let mut registration_locks = Vec::with_capacity(lock_order.len());
+    for server_id in lock_order {
+        registration_locks.push(
+            state
+                .pool_service
+                .oauth_manager()
+                .lock_client_registration(space, server_id)
+                .await,
+        );
+        state.pool_service.remove_instance(space, server_id);
+        state
+            .pool_service
+            .oauth_manager()
+            .cancel_flow_for_space(space, server_id);
+        let key = ServerKey::new(space, server_id.clone());
+        state.server_manager.set_disconnected(&key).await;
+    }
+    sync.purge_removed_server_credentials(&space.to_string(), &result.removed)
+        .await;
+    drop(registration_locks);
 
     Ok(serde_json::to_value(ConfigImportResponse {
         space_id: space.to_string(),
@@ -2921,6 +3178,19 @@ async fn port_get(state: &ControlState) -> Result<serde_json::Value, ApiError> {
 async fn port_set(state: &ControlState, p: PortSetParams) -> Result<serde_json::Value, ApiError> {
     if p.port == 0 {
         return Err(ApiError::invalid("port must be between 1 and 65535"));
+    }
+    // The OAuth callback server needs its port: the redirect URL users
+    // register would stop matching if the gateway took it.
+    let callback_port = resolve_oauth_callback_port(
+        state.runtime.repositories.app_settings.as_ref(),
+        Some(state.pool_service.as_ref()),
+    )
+    .await;
+    if p.port == callback_port || p.port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+        return Err(ApiError::invalid(format!(
+            "port {} is reserved for OAuth callbacks; choose a different gateway port",
+            p.port
+        )));
     }
     state
         .runtime

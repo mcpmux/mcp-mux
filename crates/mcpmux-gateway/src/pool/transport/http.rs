@@ -945,8 +945,21 @@ mod tests {
     }
 
     #[test]
-    fn test_requires_oauth_channel_closed() {
-        assert!(HttpTransport::requires_oauth("transport channel closed"));
+    fn test_channel_closed_is_not_an_oauth_challenge() {
+        // rmcp's worker exits with "Transport channel closed" after any failed
+        // initialize, so the string says nothing about auth.
+        assert!(!HttpTransport::requires_oauth("transport channel closed"));
+        assert!(!HttpTransport::requires_oauth("Transport channel closed"));
+    }
+
+    #[test]
+    fn test_requires_oauth_rmcp_initialize_401() {
+        // What `format!("{:#}", e)` gives for a 401 on initialize with rmcp
+        // 3.x: the typed AuthRequired error reaches the caller, not the
+        // worker's "channel closed" exit reason.
+        assert!(HttpTransport::requires_oauth(
+            "Send message error Transport [rmcp::transport::streamable_http_client::StreamableHttpClientTransport<reqwest::async_impl::client::Client>] error: Auth required, when send initialize request"
+        ));
     }
 
     #[test]

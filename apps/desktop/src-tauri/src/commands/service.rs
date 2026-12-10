@@ -53,17 +53,52 @@ pub struct ServiceStatus {
     pub plist_path: Option<String>,
 }
 
+/// The daemon serving this app's control socket, as far as it can be told.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DaemonProcess {
+    /// Nothing answers on the control socket.
+    NotRunning,
+    /// The daemon answers, and the pid it reports is the socket's peer.
+    Verified(u32),
+    /// The daemon answers, but the pid it reports cannot be confirmed: the OS
+    /// gave no peer pid, or a different one (another pid namespace, such as
+    /// a sandboxed app talking to a host daemon).
+    Unverified(u32),
+}
+
+impl DaemonProcess {
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    fn is_running(self) -> bool {
+        !matches!(self, Self::NotRunning)
+    }
+
+    /// The pid to stop, or `None` when nothing runs. Refuses to guess: a stop
+    /// that silently did nothing would show a running daemon as stopped.
+    #[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+    fn target(self) -> Result<Option<u32>, String> {
+        match self {
+            Self::NotRunning => Ok(None),
+            Self::Verified(pid) => Ok(Some(pid)),
+            Self::Unverified(pid) => Err(format!(
+                "the McpMux daemon reports pid {pid}, but the process serving its control \
+                 socket could not be confirmed, so it was not stopped. Stop mcpmuxd from \
+                 the service manager that started it."
+            )),
+        }
+    }
+}
+
 /// Report whether the daemon can be controlled and whether it runs.
 pub(crate) async fn status(app_state: &AppState) -> ServiceStatus {
     let attached = app_state.is_attached();
     let data_dir = app_state.data_dir().to_path_buf();
-    let pid = daemon_pid(app_state).await;
-    blocking(move || Ok(imp::status(attached, Some(&data_dir), pid)))
+    let process = daemon_process(app_state).await;
+    blocking(move || Ok(imp::status(attached, Some(&data_dir), process)))
         .await
         .unwrap_or(ServiceStatus {
             configured: false,
             attached,
-            running: pid.is_some(),
+            running: process != DaemonProcess::NotRunning,
             label: None,
             plist_path: None,
         })
@@ -78,15 +113,15 @@ pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
 /// Stop the daemon and, without a supervisor, wait for it to exit.
 pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
     let data_dir = app_state.data_dir().to_path_buf();
-    let pid = daemon_pid(app_state).await;
-    blocking(move || imp::stop(Some(&data_dir), pid)).await
+    let process = daemon_process(app_state).await;
+    blocking(move || imp::stop(Some(&data_dir), process)).await
 }
 
 /// Restart the daemon so it picks up settings such as the port.
 pub(crate) async fn restart(app_state: &AppState) -> Result<(), String> {
     let data_dir = app_state.data_dir().to_path_buf();
-    let pid = daemon_pid(app_state).await;
-    blocking(move || imp::restart(Some(&data_dir), pid)).await
+    let process = daemon_process(app_state).await;
+    blocking(move || imp::restart(Some(&data_dir), process)).await
 }
 
 /// Run blocking service work off the async workers.
@@ -98,28 +133,36 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| format!("service control task failed: {e}"))?
 }
 
-/// The pid of the daemon serving this app's control socket.
+/// Find the daemon serving this app's control socket.
 ///
-/// `None` when the app is not attached or the daemon does not answer. The pid
-/// the daemon reports must match the process the OS says serves the socket,
-/// so a stale or spoofed answer can never steer a signal at another process.
-pub(crate) async fn daemon_pid(app_state: &AppState) -> Option<u32> {
-    let socket: PathBuf = app_state.control_client()?.socket_path().to_path_buf();
+/// The pid the daemon reports must match the process the OS says serves the
+/// socket before it is used, so a stale or spoofed answer can never steer a
+/// signal at another process.
+async fn daemon_process(app_state: &AppState) -> DaemonProcess {
+    let Some(client) = app_state.control_client() else {
+        return DaemonProcess::NotRunning;
+    };
+    let socket: PathBuf = client.socket_path().to_path_buf();
     let probe = async {
         let mut client = mcpmux_control_client::ControlClient::connect(None, Some(&socket))
             .await
             .ok()?;
-        let peer = client.peer_pid()?;
+        let peer = client.peer_pid().and_then(|p| u32::try_from(p).ok());
         let status: mcpmux_control::DaemonStatus = client
             .call_typed(mcpmux_control::Method::Status, serde_json::json!({}))
             .await
             .ok()?;
-        (u32::try_from(peer).ok() == Some(status.pid)).then_some(status.pid)
+        Some(if peer == Some(status.pid) {
+            DaemonProcess::Verified(status.pid)
+        } else {
+            DaemonProcess::Unverified(status.pid)
+        })
     };
     tokio::time::timeout(Duration::from_secs(3), probe)
         .await
         .ok()
         .flatten()
+        .unwrap_or(DaemonProcess::NotRunning)
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +171,7 @@ pub(crate) async fn daemon_pid(app_state: &AppState) -> Option<u32> {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use super::ServiceStatus;
+    use super::{DaemonProcess, ServiceStatus};
     use std::path::{Path, PathBuf};
 
     pub const DEFAULT_LABEL: &str = "com.mcpmux.daemon";
@@ -182,7 +225,11 @@ mod imp {
             .unwrap_or(false)
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>, _pid: Option<u32>) -> ServiceStatus {
+    pub fn status(
+        attached: bool,
+        _data_dir: Option<&Path>,
+        _process: DaemonProcess,
+    ) -> ServiceStatus {
         let Some(plist) = plist_path() else {
             return ServiceStatus {
                 configured: false,
@@ -225,7 +272,7 @@ mod imp {
         }
     }
 
-    pub fn stop(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to stop".to_string())?;
         let label = label_of(&plist);
@@ -242,7 +289,7 @@ mod imp {
         }
     }
 
-    pub fn restart(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
+    pub fn restart(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
@@ -255,7 +302,7 @@ mod imp {
             if out.status.success() {
                 return Ok(());
             }
-            let _ = stop(None, None);
+            let _ = stop(None, DaemonProcess::NotRunning);
         }
         start(None)
     }
@@ -267,7 +314,7 @@ mod imp {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use super::ServiceStatus;
+    use super::{DaemonProcess, ServiceStatus};
     use std::path::{Path, PathBuf};
 
     const DEFAULT_UNIT: &str = "mcpmux.service";
@@ -355,7 +402,11 @@ mod imp {
         Ok(())
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>, pid: Option<u32>) -> ServiceStatus {
+    pub fn status(
+        attached: bool,
+        _data_dir: Option<&Path>,
+        process: DaemonProcess,
+    ) -> ServiceStatus {
         if unit_available() {
             let name = unit();
             let running = systemctl(&["is-active", "--quiet", name.as_str()])
@@ -383,7 +434,7 @@ mod imp {
             attached,
             // Without a unit, "running" means this data dir's daemon answers;
             // any other mcpmuxd (another data dir, another user) is not ours.
-            running: pid.is_some(),
+            running: process.is_running(),
             label: Some("mcpmuxd (process)".to_string()),
             plist_path: Some(bin.to_string_lossy().into_owned()),
         }
@@ -402,7 +453,7 @@ mod imp {
         spawn_daemon(data_dir)
     }
 
-    pub fn stop(_data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         if unit_available() {
             let name = unit();
             let out = systemctl(&["stop", name.as_str()])?;
@@ -414,13 +465,13 @@ mod imp {
         }
         // Process fallback: stop this data dir's daemon only. Not running is
         // fine.
-        match pid {
+        match process.target()? {
             Some(pid) => terminate(pid),
             None => Ok(()),
         }
     }
 
-    pub fn restart(data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+    pub fn restart(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         if unit_available() {
             let name = unit();
             let out = systemctl(&["restart", name.as_str()])?;
@@ -432,7 +483,7 @@ mod imp {
         }
         // The old daemon must have exited and released the data-dir lock, or
         // the new one exits at once.
-        stop(None, pid)?;
+        stop(None, process)?;
         start(data_dir)
     }
 
@@ -468,7 +519,7 @@ mod imp {
 
 #[cfg(target_os = "windows")]
 mod imp {
-    use super::ServiceStatus;
+    use super::{DaemonProcess, ServiceStatus};
     use std::os::windows::process::CommandExt;
     use std::path::{Path, PathBuf};
 
@@ -518,13 +569,17 @@ mod imp {
         Ok(())
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>, pid: Option<u32>) -> ServiceStatus {
+    pub fn status(
+        attached: bool,
+        _data_dir: Option<&Path>,
+        process: DaemonProcess,
+    ) -> ServiceStatus {
         let bin = daemon_bin();
         ServiceStatus {
-            configured: bin.is_some() || pid.is_some(),
+            configured: bin.is_some() || process.is_running(),
             attached,
             // "Running" means this data dir's daemon answers on its pipe.
-            running: pid.is_some(),
+            running: process.is_running(),
             label: Some("mcpmuxd.exe".to_string()),
             plist_path: bin.map(|p| p.to_string_lossy().into_owned()),
         }
@@ -547,17 +602,17 @@ mod imp {
             .map_err(|e| format!("failed to start mcpmuxd.exe: {e}"))
     }
 
-    pub fn stop(_data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         // Only this data dir's daemon; not running is fine.
-        match pid {
+        match process.target()? {
             Some(pid) => terminate(pid),
             None => Ok(()),
         }
     }
 
-    pub fn restart(data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+    pub fn restart(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         // The old daemon must be gone before the new one takes the lock.
-        stop(None, pid)?;
+        stop(None, process)?;
         start(data_dir)
     }
 }
@@ -568,10 +623,14 @@ mod imp {
 
 #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
 mod imp {
-    use super::ServiceStatus;
+    use super::{DaemonProcess, ServiceStatus};
     use std::path::Path;
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>, _pid: Option<u32>) -> ServiceStatus {
+    pub fn status(
+        attached: bool,
+        _data_dir: Option<&Path>,
+        _process: DaemonProcess,
+    ) -> ServiceStatus {
         ServiceStatus {
             configured: false,
             attached,
@@ -585,11 +644,11 @@ mod imp {
         Err("service control is not supported on this platform".to_string())
     }
 
-    pub fn stop(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 
-    pub fn restart(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
+    pub fn restart(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 }

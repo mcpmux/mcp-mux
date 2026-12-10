@@ -10,7 +10,8 @@
 //!   `mcpmux.service`); if no unit exists, falls back to managing the
 //!   `mcpmuxd` process directly.
 //! * **Windows** — manages the `mcpmuxd.exe` process directly (spawn/kill),
-//!   since Windows service support is not part of the daemon yet.
+//!   since Windows service support is not part of the daemon yet. A restart
+//!   relaunches it with the command line it was started with.
 //!
 //! When nothing is discoverable, `configured` is false and the UI hides the
 //! controls instead of offering a button that cannot work.
@@ -268,10 +269,37 @@ mod imp {
             .map_err(|e| format!("failed to run launchctl: {e}"))
     }
 
-    fn is_running(label: &str) -> bool {
+    /// launchd's description of the job, if it is loaded.
+    fn job(label: &str) -> Option<String> {
         launchctl(&["print".into(), format!("gui/{}/{label}", uid())])
-            .map(|o| o.status.success())
-            .unwrap_or(false)
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    }
+
+    /// Whether the agent is loaded. A loaded job need not be running: it
+    /// may have exited, or launchd may be throttling its relaunch.
+    fn is_loaded(label: &str) -> bool {
+        job(label).is_some()
+    }
+
+    /// Whether the agent's process is running now.
+    fn is_running(label: &str) -> bool {
+        job(label).is_some_and(|out| super::job_is_running(&out))
+    }
+
+    fn kickstart(label: &str, kill: bool) -> Result<(), String> {
+        let mut args = vec!["kickstart".to_string()];
+        if kill {
+            args.push("-k".into());
+        }
+        args.push(format!("gui/{}/{label}", uid()));
+        let out = launchctl(&args)?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
     }
 
     /// The error for a daemon that answers but was not started by launchd:
@@ -326,10 +354,12 @@ mod imp {
             return Ok(());
         }
         // `Bootstrap failed: 5` is what an already-loaded agent returns, but
-        // also a malformed plist or a missing program. Only the first is a
-        // success: ask launchd whether the job is there now.
-        if is_running(&label_of(&plist)) {
-            Ok(())
+        // also a malformed plist or a missing program. Only the first can be
+        // recovered: a loaded job whose process exited (or is throttled) is
+        // started now; kickstart without -k leaves a running one alone.
+        let label = label_of(&plist);
+        if is_loaded(&label) {
+            kickstart(&label, false)
         } else {
             Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
@@ -343,7 +373,7 @@ mod imp {
             }
         };
         let label = label_of(&plist);
-        if !is_running(&label) {
+        if !is_loaded(&label) {
             return not_launchd(process).map_or(Ok(()), Err);
         }
         let out = launchctl(&["bootout".into(), format!("gui/{}/{label}", uid())])?;
@@ -367,24 +397,29 @@ mod imp {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
-        if !is_running(&label) {
+        if !is_loaded(&label) {
             if let Some(err) = not_launchd(process) {
                 return Err(err);
             }
         }
-        if is_running(&label) {
-            let out = launchctl(&[
-                "kickstart".into(),
-                "-k".into(),
-                format!("gui/{}/{label}", uid()),
-            ])?;
-            if out.status.success() {
+        if is_loaded(&label) {
+            // -k kills a running process first; a stopped one just starts.
+            if kickstart(&label, true).is_ok() {
                 return Ok(());
             }
             let _ = stop(None, DaemonProcess::NotRunning);
         }
         start(None, Ok(()))
     }
+}
+
+/// Whether `launchctl print` output describes a job whose process is
+/// running (`state = running`), not merely a loaded one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn job_is_running(print_output: &str) -> bool {
+    print_output
+        .lines()
+        .any(|line| line.trim().replace(' ', "") == "state=running")
 }
 
 // ---------------------------------------------------------------------------
@@ -738,6 +773,42 @@ mod imp {
         }
     }
 
+    /// The executable and arguments `pid` was started with, read through
+    /// CIM (as /proc is on Linux), so a restart keeps `--key-provider`,
+    /// `--port`, `--log-dir` and the rest. The arguments stay one raw string:
+    /// Windows hands the command line to the program as is, and re-quoting
+    /// split arguments could change what it parses.
+    fn command_line(pid: u32) -> Option<(PathBuf, String)> {
+        let script = format!(
+            "[Console]::OutputEncoding = [Text.Encoding]::UTF8; \
+             $p = Get-CimInstance Win32_Process -Filter 'ProcessId={pid}'; \
+             if ($p) {{ $p.ExecutablePath; $p.CommandLine }}"
+        );
+        let out = std::process::Command::new("powershell")
+            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let exe = PathBuf::from(lines.next()?);
+        let args = super::arguments_of(lines.next()?)?.to_string();
+        Some((exe, args))
+    }
+
+    fn spawn_raw(exe: &Path, args: &str) -> Result<(), String> {
+        let mut command = std::process::Command::new(exe);
+        if !args.is_empty() {
+            command.raw_arg(args);
+        }
+        command
+            .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("failed to start mcpmuxd.exe: {e}"))
+    }
+
     pub fn restart(
         data_dir: Option<&Path>,
         process: DaemonProcess,
@@ -747,9 +818,31 @@ mod imp {
         // reachable. The old one must be gone before the new one takes the
         // lock.
         spawn_check.clone()?;
+        let original = process.target()?.and_then(command_line);
         stop(None, process)?;
-        start(data_dir, spawn_check)
+        match original {
+            Some((exe, args)) => spawn_raw(&exe, &args),
+            None => start(data_dir, spawn_check),
+        }
     }
+}
+
+/// The arguments part of a Windows command line: what follows the program,
+/// which is either quoted or ends at the first whitespace.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn arguments_of(command_line: &str) -> Option<&str> {
+    let line = command_line.trim_start();
+    let rest = match line.strip_prefix('"') {
+        Some(quoted) => &quoted[quoted.find('"')? + 1..],
+        None => {
+            let end = line.find(char::is_whitespace).unwrap_or(line.len());
+            if end == 0 {
+                return None;
+            }
+            &line[end..]
+        }
+    };
+    Some(rest.trim_start())
 }
 
 // ---------------------------------------------------------------------------
@@ -819,4 +912,37 @@ pub async fn service_stop(app_state: tauri::State<'_, crate::AppState>) -> Resul
 #[tauri::command]
 pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
     restart(&app_state).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{arguments_of, job_is_running};
+
+    #[test]
+    fn a_loaded_job_is_running_only_with_a_running_state() {
+        let running =
+            "gui/501/com.mcpmux.daemon = {\n\tactive count = 1\n\tstate = running\n\tpid = 4242\n}";
+        let exited = "gui/501/com.mcpmux.daemon = {\n\tactive count = 0\n\tstate = not running\n\tlast exit code = 1\n}";
+        assert!(job_is_running(running));
+        assert!(!job_is_running(exited));
+        assert!(!job_is_running(""));
+    }
+
+    #[test]
+    fn windows_command_line_arguments_follow_the_program() {
+        assert_eq!(
+            arguments_of(
+                r#""C:\Program Files\McpMux\mcpmuxd.exe" --data-dir "D:\mm data" --port 5000"#
+            ),
+            Some(r#"--data-dir "D:\mm data" --port 5000"#)
+        );
+        assert_eq!(
+            arguments_of(r"mcpmuxd.exe --key-provider file"),
+            Some("--key-provider file")
+        );
+        assert_eq!(arguments_of(r#""C:\mcpmuxd.exe""#), Some(""));
+        assert_eq!(arguments_of("mcpmuxd.exe"), Some(""));
+        assert_eq!(arguments_of(r#""C:\unterminated"#), None);
+        assert_eq!(arguments_of("   "), None);
+    }
 }

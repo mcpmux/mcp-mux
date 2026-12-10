@@ -116,6 +116,19 @@ pub const ATTACH_ENV: &str = "MCPMUX_ATTACH";
 ///
 /// A daemon too old to serve the management methods the app needs is
 /// refused with an explanation instead of failing call by call later.
+/// Whether an `MCPMUX_ATTACH` value names the daemon's control endpoint
+/// rather than its data directory: a `.sock`/`.pipe` file, or a Windows
+/// named pipe (`\\.\pipe\mcpmux-<id>`, which has no extension).
+fn names_control_endpoint(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\pipe\") || lower.starts_with("//./pipe/") {
+        return true;
+    }
+    std::path::Path::new(raw)
+        .extension()
+        .is_some_and(|e| e == "sock" || e == "pipe")
+}
+
 fn resolve_backend(data_dir: std::path::PathBuf) -> anyhow::Result<AppState> {
     if let Some(raw) = std::env::var_os(ATTACH_ENV) {
         let raw = raw.to_string_lossy().to_string();
@@ -123,7 +136,7 @@ fn resolve_backend(data_dir: std::path::PathBuf) -> anyhow::Result<AppState> {
             anyhow::bail!("{ATTACH_ENV} is set but empty");
         }
         let path = std::path::PathBuf::from(raw.trim());
-        let (dir, socket) = if path.extension().is_some_and(|e| e == "sock" || e == "pipe") {
+        let (dir, socket) = if names_control_endpoint(raw.trim()) {
             (None, Some(path))
         } else {
             (Some(path), None)
@@ -1206,4 +1219,21 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod attach_env_tests {
+    use super::names_control_endpoint;
+
+    #[test]
+    fn sockets_and_windows_pipes_name_the_endpoint() {
+        assert!(names_control_endpoint("/run/user/1000/mcpmux/control.sock"));
+        assert!(names_control_endpoint(r"\\.\pipe\mcpmux-0123456789abcdef"));
+        assert!(names_control_endpoint(r"\\.\PIPE\mcpmux-0123456789abcdef"));
+        assert!(names_control_endpoint("//./pipe/mcpmux-0123456789abcdef"));
+        assert!(!names_control_endpoint("/home/me/.local/share/mcpmux"));
+        assert!(!names_control_endpoint(
+            r"C:\Users\me\AppData\Roaming\mcpmux"
+        ));
+    }
 }

@@ -2438,10 +2438,18 @@ async fn servers_save(
         }
     } else {
         match existing {
-            Some(_) => repo
-                .update(&p.server)
-                .await
-                .map_err(|e| ApiError::conflict(e.to_string()))?,
+            Some(stored) => {
+                // A whole row is a read-modify-write: the caller read it, then
+                // changed its configuration. The two flags the daemon changes
+                // on its own (a finished OAuth flow, a disable from the CLI or
+                // a credential profile) may have moved since, and they change
+                // only through their own fields, so the stored ones are kept.
+                p.server.enabled = stored.enabled;
+                p.server.oauth_connected = stored.oauth_connected;
+                repo.update(&p.server)
+                    .await
+                    .map_err(|e| ApiError::conflict(e.to_string()))?
+            }
             None => repo
                 .install(&p.server)
                 .await
@@ -3778,10 +3786,28 @@ async fn servers_linked_to_profile(
 /// desktop's `reconnect_linked_server` does locally: drop the running
 /// instance, then reconnect it with the current values, or take it down when
 /// a required input no longer resolves.
-async fn apply_profile_change(state: &ControlState, installed: &mcpmux_core::InstalledServer) {
-    let Ok(space) = Uuid::parse_str(&installed.space_id) else {
+async fn apply_profile_change(state: &ControlState, queued: &mcpmux_core::InstalledServer) {
+    let Ok(space) = Uuid::parse_str(&queued.space_id) else {
         return;
     };
+    // The queue can run minutes behind (each reconnect may wait for a cold
+    // server), so act on the row as it is now: a server the user disabled or
+    // removed meanwhile must stay that way.
+    let installed = match state
+        .runtime
+        .repositories
+        .installed_server
+        .get(&queued.id)
+        .await
+    {
+        Ok(Some(row)) => row,
+        Ok(None) => return,
+        Err(e) => {
+            warn!(error = %e, server_id = %queued.server_id, "[control] cannot read a server to apply its credential profile change");
+            return;
+        }
+    };
+    let installed = &installed;
     state.emit(DomainEvent::ServerConfigUpdated {
         space_id: space,
         server_id: installed.server_id.clone(),
@@ -4166,7 +4192,7 @@ async fn feature_sets_save(
     state: &ControlState,
     p: FeatureSetsSaveParams,
 ) -> Result<serde_json::Value, ApiError> {
-    let feature_set = p.feature_set;
+    let mut feature_set = p.feature_set;
     let space_raw = feature_set
         .space_id
         .as_deref()
@@ -4175,10 +4201,29 @@ async fn feature_sets_save(
     let repo = &state.runtime.repositories.feature_set;
     let existing = repo.get_with_members(&feature_set.id).await?;
     match &existing {
-        Some(_) => repo
-            .update(&feature_set)
-            .await
-            .map_err(|e| ApiError::conflict(e.to_string()))?,
+        Some(before) => {
+            // Turning auto-include on or off is more than a flag: off keeps
+            // what the set granted as its members, on drops the members. Let
+            // the repository do that, then write the rest of the row over the
+            // result. Explicit members sent with auto off are a manual
+            // selection, which `update` applies as it is.
+            let toggles = before.auto_include != feature_set.auto_include
+                && (feature_set.auto_include || feature_set.members.is_empty());
+            if toggles {
+                repo.set_auto_include(&feature_set.id, feature_set.auto_include)
+                    .await
+                    .map_err(|e| ApiError::conflict(e.to_string()))?;
+                let after = repo
+                    .get_with_members(&feature_set.id)
+                    .await?
+                    .ok_or_else(|| ApiError::not_found("FeatureSet not found"))?;
+                feature_set.members = after.members;
+                feature_set.auto_include = after.auto_include;
+            }
+            repo.update(&feature_set)
+                .await
+                .map_err(|e| ApiError::conflict(e.to_string()))?
+        }
         None => repo
             .create(&feature_set)
             .await

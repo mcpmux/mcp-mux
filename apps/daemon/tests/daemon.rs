@@ -1987,6 +1987,17 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
         "renaming a FeatureSet must not drop its members"
     );
 
+    // ── auto-include toggles keep the repository's semantics ────────────
+    // On drops the stored members (the set follows the Space's features);
+    // off turns what the set granted into members.
+    sets.set_auto_include(&parent.id, true).await.unwrap();
+    let auto = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    assert!(auto.auto_include, "turning auto-include on must stick");
+    assert!(auto.members.is_empty(), "an auto set stores no members");
+    sets.set_auto_include(&parent.id, false).await.unwrap();
+    let manual = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    assert!(!manual.auto_include);
+
     // ── a workspace binding is edited in place, by id ───────────────────
     let bindings = RemoteWorkspaceBindingRepository::new(remote.clone());
     let one = workspaces.path().join("one");
@@ -2122,8 +2133,23 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
     .await;
     assert!(!full.data.unwrap().to_string().contains("sk-e2e-secret"));
     // Writing the redacted row back keeps the secret, and placeholders
-    // cannot seed a new row.
+    // cannot seed a new row. A whole-row write is a read-modify-write, so
+    // it also keeps the flags the daemon set after the read (here a
+    // finished OAuth flow).
+    servers
+        .set_oauth_connected(&installed.id, true)
+        .await
+        .unwrap();
     servers.update(&read).await.unwrap();
+    let after = servers.get(&installed.id).await.unwrap().unwrap();
+    assert!(
+        after.oauth_connected,
+        "a stale whole-row write must not undo the daemon's oauth_connected"
+    );
+    servers
+        .set_oauth_connected(&installed.id, false)
+        .await
+        .unwrap();
     let mut copy = read.clone();
     copy.id = uuid::Uuid::new_v4();
     copy.server_id = "copied-server".to_string();

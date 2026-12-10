@@ -93,19 +93,28 @@ pub(crate) async fn status(app_state: &AppState) -> ServiceStatus {
     let attached = app_state.is_attached();
     let data_dir = app_state.data_dir().to_path_buf();
     let process = daemon_process(app_state).await;
-    blocking(move || Ok(imp::status(attached, Some(&data_dir), process)))
+    let answering = process != DaemonProcess::NotRunning;
+    let mut status = blocking(move || Ok(imp::status(attached, Some(&data_dir), process)))
         .await
         .unwrap_or(ServiceStatus {
             configured: false,
             attached,
-            running: process != DaemonProcess::NotRunning,
+            running: false,
             label: None,
             plist_path: None,
-        })
+        });
+    // A daemon that answers is running, whoever started it (the service
+    // manager, the CLI, or a terminal).
+    status.running |= answering;
+    status
 }
 
-/// Start the daemon.
+/// Start the daemon, unless one already answers for this data directory:
+/// a second one would only find the lock taken and exit.
 pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
+    if daemon_process(app_state).await != DaemonProcess::NotRunning {
+        return Ok(());
+    }
     let data_dir = app_state.data_dir().to_path_buf();
     blocking(move || imp::start(Some(&data_dir))).await
 }
@@ -225,6 +234,19 @@ mod imp {
             .unwrap_or(false)
     }
 
+    /// The error for a daemon that answers but was not started by launchd:
+    /// launchctl cannot stop it, and this app does not signal processes it
+    /// did not start on macOS.
+    fn not_launchd(process: DaemonProcess) -> Option<String> {
+        match process {
+            DaemonProcess::Verified(pid) | DaemonProcess::Unverified(pid) => Some(format!(
+                "mcpmuxd (pid {pid}) was not started by its launchd agent, so it cannot be \
+                 stopped from here. Stop it where it was started."
+            )),
+            DaemonProcess::NotRunning => None,
+        }
+    }
+
     pub fn status(
         attached: bool,
         _data_dir: Option<&Path>,
@@ -261,21 +283,29 @@ mod imp {
             plist.to_string_lossy().into_owned(),
         ])?;
         if out.status.success() {
+            return Ok(());
+        }
+        // `Bootstrap failed: 5` is what an already-loaded agent returns, but
+        // also a malformed plist or a missing program. Only the first is a
+        // success: ask launchd whether the job is there now.
+        if is_running(&label_of(&plist)) {
             Ok(())
         } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.contains("already") || err.contains("Bootstrap failed: 5") {
-                Ok(())
-            } else {
-                Err(err)
-            }
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
         }
     }
 
-    pub fn stop(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
-        let plist =
-            plist_path().ok_or_else(|| "no McpMux service was found to stop".to_string())?;
+    pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
+        let plist = match plist_path() {
+            Some(plist) => plist,
+            None => {
+                return not_launchd(process).map_or(Ok(()), Err);
+            }
+        };
         let label = label_of(&plist);
+        if !is_running(&label) {
+            return not_launchd(process).map_or(Ok(()), Err);
+        }
         let out = launchctl(&["bootout".into(), format!("gui/{}/{label}", uid())])?;
         if out.status.success() {
             Ok(())
@@ -289,10 +319,15 @@ mod imp {
         }
     }
 
-    pub fn restart(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
+    pub fn restart(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
+        if !is_running(&label) {
+            if let Some(err) = not_launchd(process) {
+                return Err(err);
+            }
+        }
         if is_running(&label) {
             let out = launchctl(&[
                 "kickstart".into(),
@@ -355,6 +390,55 @@ mod imp {
             .unwrap_or(false)
     }
 
+    fn unit_active() -> bool {
+        let name = unit();
+        systemctl(&["is-active", "--quiet", name.as_str()])
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    }
+
+    /// Whether the unit is the way to control the daemon: it exists, and
+    /// either it runs the daemon or nothing else does. A daemon started by
+    /// hand (or by the CLI) next to an inactive unit is controlled by pid.
+    fn use_unit(process: DaemonProcess) -> bool {
+        unit_available() && (unit_active() || process == DaemonProcess::NotRunning)
+    }
+
+    fn unit_command(verb: &str) -> Result<(), String> {
+        let name = unit();
+        let out = systemctl(&[verb, name.as_str()])?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+    }
+
+    /// The program and arguments `pid` was started with, so a restart keeps
+    /// its flags (`--log-dir`, `--key-provider`, ...), as `mcpmux-cli daemon
+    /// restart` does.
+    fn command_line(pid: u32) -> Option<(PathBuf, Vec<String>)> {
+        let proc = PathBuf::from(format!("/proc/{pid}"));
+        let exe = std::fs::read_link(proc.join("exe")).ok()?;
+        // After an upgrade the running binary was replaced: the link reads
+        // "<path> (deleted)", and the path now holds the new build.
+        let exe = match exe.to_str().and_then(|s| s.strip_suffix(" (deleted)")) {
+            Some(path) => PathBuf::from(path),
+            None => exe,
+        };
+        if !exe.exists() {
+            return None;
+        }
+        let cmdline = std::fs::read(proc.join("cmdline")).ok()?;
+        let args = cmdline
+            .split(|b| *b == 0)
+            .filter(|a| !a.is_empty())
+            .skip(1)
+            .map(|a| String::from_utf8_lossy(a).into_owned())
+            .collect();
+        Some((exe, args))
+    }
+
     fn daemon_bin() -> Option<PathBuf> {
         if let Some(raw) = std::env::var_os("MCPMUX_DAEMON_BIN") {
             let path = PathBuf::from(raw);
@@ -409,23 +493,23 @@ mod imp {
     ) -> ServiceStatus {
         if unit_available() {
             let name = unit();
-            let running = systemctl(&["is-active", "--quiet", name.as_str()])
-                .map(|o| o.status.success())
-                .unwrap_or(false);
             return ServiceStatus {
                 configured: true,
                 attached,
-                running,
+                running: unit_active() || process.is_running(),
                 label: Some(name),
                 plist_path: unit_file().map(|p| p.to_string_lossy().into_owned()),
             };
         }
         let Some(bin) = daemon_bin() else {
+            // A running daemon can still be stopped by pid.
             return ServiceStatus {
-                configured: false,
+                configured: process.is_running(),
                 attached,
-                running: false,
-                label: None,
+                running: process.is_running(),
+                label: process
+                    .is_running()
+                    .then(|| "mcpmuxd (process)".to_string()),
                 plist_path: None,
             };
         };
@@ -442,26 +526,14 @@ mod imp {
 
     pub fn start(data_dir: Option<&Path>) -> Result<(), String> {
         if unit_available() {
-            let name = unit();
-            let out = systemctl(&["start", name.as_str()])?;
-            return if out.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            };
+            return unit_command("start");
         }
         spawn_daemon(data_dir)
     }
 
     pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
-        if unit_available() {
-            let name = unit();
-            let out = systemctl(&["stop", name.as_str()])?;
-            return if out.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            };
+        if use_unit(process) {
+            return unit_command("stop");
         }
         // Process fallback: stop this data dir's daemon only. Not running is
         // fine.
@@ -472,19 +544,18 @@ mod imp {
     }
 
     pub fn restart(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
-        if unit_available() {
-            let name = unit();
-            let out = systemctl(&["restart", name.as_str()])?;
-            return if out.status.success() {
-                Ok(())
-            } else {
-                Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-            };
+        if use_unit(process) {
+            return unit_command("restart");
         }
-        // The old daemon must have exited and released the data-dir lock, or
-        // the new one exits at once.
+        // Relaunch the daemon the way it was started. The old one must have
+        // exited and released the data-dir lock first, or the new one exits
+        // at once.
+        let original = process.target()?.and_then(command_line);
         stop(None, process)?;
-        start(data_dir)
+        match original {
+            Some((exe, args)) => spawn(&exe, &args),
+            None => start(data_dir),
+        }
     }
 
     fn spawn_daemon(data_dir: Option<&Path>) -> Result<(), String> {
@@ -496,11 +567,15 @@ mod imp {
             .ok_or_else(|| "the daemon data directory is unknown".to_string())?
             .to_string_lossy()
             .into_owned();
+        spawn(&bin, &["--data-dir".to_string(), dir])
+    }
+
+    fn spawn(bin: &Path, args: &[String]) -> Result<(), String> {
         // `setsid -f` detaches the daemon from this process/terminal.
         std::process::Command::new("setsid")
             .arg("-f")
-            .arg(&bin)
-            .args(["--data-dir", dir.as_str()])
+            .arg(bin)
+            .args(args)
             .status()
             .map(|s| {
                 if s.success() {

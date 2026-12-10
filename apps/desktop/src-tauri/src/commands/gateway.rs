@@ -1861,19 +1861,31 @@ pub async fn disconnect_server(
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
 
     // In the attached mode the daemon owns the pool and the tokens. A logout
-    // drops the tokens there too, as `clear_tokens` does locally.
+    // drops the OAuth tokens there too, and only those, as `clear_tokens`
+    // does locally: other credentials and the client registration stay.
     if app_state.is_attached() {
         let client = app_state
             .control_client()
             .ok_or_else(|| "not attached to a daemon".to_string())?;
-        let method = if logout.unwrap_or(false) {
-            mcpmux_control::Method::ServersLogout
-        } else {
-            mcpmux_control::Method::ServersDisconnect
-        };
+        if logout.unwrap_or(false) {
+            for credential_type in ["access_token", "refresh_token"] {
+                client
+                    .call_typed::<serde_json::Value>(
+                        mcpmux_control::Method::CredentialsDelete,
+                        mcpmux_control::CredentialsDeleteParams {
+                            space_id: space_id.clone(),
+                            server_id: server_id.clone(),
+                            credential_type: credential_type.to_string(),
+                        },
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        // An OAuth server goes to auth_required, any other to disconnected.
         client
             .call_typed::<serde_json::Value>(
-                method,
+                mcpmux_control::Method::ServersDisconnect,
                 mcpmux_control::ServersDisconnectParams {
                     space_id: Some(space_id.clone()),
                     server_id: server_id.clone(),

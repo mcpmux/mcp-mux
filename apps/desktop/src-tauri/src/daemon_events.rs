@@ -22,6 +22,11 @@ use crate::commands::gateway::map_domain_event_to_ui;
 /// The returned task reconnects on its own: the daemon closes the event
 /// connection when it restarts, and the desktop should pick the stream back
 /// up instead of going silent until the app is relaunched.
+///
+/// It also reports the daemon's own comings and goings as gateway events: a
+/// daemon that stops or crashes cannot send its stop event, and one that
+/// comes back does not replay its start, so without this the UI would show
+/// a gateway that is gone as running.
 pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedControlClient>) {
     let app_handle = app_handle.clone();
 
@@ -31,8 +36,44 @@ pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedContr
         const BACKOFF_SECONDS: [u64; 4] = [1, 2, 5, 10];
 
         let mut attempt = 0usize;
+        // What the UI was last told: `None` before the first check,
+        // `Some(None)` for stopped, `Some(Some(url))` for running at `url`.
+        let mut reported: Option<Option<String>> = None;
 
         loop {
+            let status = client
+                .call_typed::<mcpmux_control::DaemonStatus>(
+                    mcpmux_control::Method::Status,
+                    serde_json::json!({}),
+                )
+                .await;
+            let now = status.as_ref().ok().map(|s| s.gateway_url.clone());
+            if reported.as_ref() != Some(&now) {
+                let event = match &status {
+                    Ok(s) => mcpmux_core::DomainEvent::GatewayStarted {
+                        url: s.gateway_url.clone(),
+                        port: s.port,
+                    },
+                    Err(_) => mcpmux_core::DomainEvent::GatewayStopped,
+                };
+                let (channel, payload) = map_domain_event_to_ui(&event);
+                if let Err(e) = app_handle.emit(channel, payload) {
+                    tracing::warn!(error = %e, "[DaemonEvents] failed to emit the gateway state");
+                }
+                reported = Some(now);
+            }
+            if let Err(e) = status {
+                let delay = BACKOFF_SECONDS[attempt.min(BACKOFF_SECONDS.len() - 1)];
+                attempt += 1;
+                tracing::debug!(
+                    error = %e,
+                    retry_in_seconds = delay,
+                    "[DaemonEvents] daemon not answering — retrying"
+                );
+                tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
+                continue;
+            }
+
             let handler = app_handle.clone();
 
             let result = client

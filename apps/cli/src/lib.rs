@@ -543,6 +543,20 @@ fn read_secret_from_stdin() -> Result<zeroize::Zeroizing<String>> {
     }
 }
 
+/// Move secret bytes into a string without leaving an unwiped copy: on invalid
+/// UTF-8 the bytes come back out of the error and are wiped with `bytes`.
+fn secret_bytes_to_string(
+    bytes: &mut zeroize::Zeroizing<Vec<u8>>,
+) -> Result<zeroize::Zeroizing<String>> {
+    match String::from_utf8(std::mem::take(&mut **bytes)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(e) => {
+            **bytes = e.into_bytes();
+            bail!("client secret input was not valid UTF-8")
+        }
+    }
+}
+
 fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::Zeroizing<String>> {
     use std::io::Read;
 
@@ -558,10 +572,7 @@ fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::
             mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
         );
     }
-    let raw = zeroize::Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *bytes))
-            .map_err(|_| anyhow::anyhow!("client secret input was not valid UTF-8"))?,
-    );
+    let raw = secret_bytes_to_string(&mut bytes)?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.trim().is_empty() {
         bail!("client secret read from stdin was empty");
@@ -700,10 +711,7 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
     }
     eprintln!();
 
-    let raw = zeroize::Zeroizing::new(
-        String::from_utf8(std::mem::take(&mut *bytes))
-            .map_err(|_| anyhow::anyhow!("client secret input was not valid UTF-8"))?,
-    );
+    let raw = secret_bytes_to_string(&mut bytes)?;
     let trimmed = raw.trim_end_matches(['\r', '\n']);
     if trimmed.trim().is_empty() {
         bail!("client secret cannot be empty");
@@ -2375,6 +2383,20 @@ mod tests {
             Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "clear", "hubspot"])
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn invalid_utf8_secret_is_rejected_and_its_bytes_stay_in_the_wiped_buffer() {
+        let mut bytes = zeroize::Zeroizing::new(b"secret\xff".to_vec());
+        assert!(secret_bytes_to_string(&mut bytes).is_err());
+        assert_eq!(&bytes[..], b"secret\xff", "wiped when `bytes` drops");
+
+        let mut bytes = zeroize::Zeroizing::new(b"secret".to_vec());
+        assert_eq!(&*secret_bytes_to_string(&mut bytes).unwrap(), "secret");
+        assert!(bytes.is_empty());
+
+        let mut invalid = std::io::Cursor::new(b"abc\xfe\n".to_vec());
+        assert!(read_secret_from_reader(&mut invalid).is_err());
     }
 
     #[test]

@@ -630,6 +630,11 @@ async fn user_configured_client_is_never_deleted_on_invalid_client_or_port_chang
         still_present.client_secret.as_deref(),
         Some(USER_CLIENT_SECRET)
     );
+    assert_eq!(
+        still_present.redirect_uri.as_deref(),
+        Some("http://localhost:59999/oauth2redirect"),
+        "the registered redirect URI is kept until a sign-in with the new one succeeds"
+    );
 }
 
 #[tokio::test]
@@ -1516,6 +1521,140 @@ async fn a_sign_in_superseded_during_the_code_exchange_reports_a_cancel() {
             .unwrap()
             .is_none(),
         "no tokens stored after the disconnect"
+    );
+    manager.shutdown_callback_server().await;
+}
+
+/// Mounts a token endpoint that grants tokens to any authorization code.
+async fn mount_token_grant(mock_server: &MockServer) {
+    Mock::given(method("POST"))
+        .and(path("/oauth/v3/token"))
+        .and(body_string_contains("grant_type=authorization_code"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "access_token": "granted-access",
+            "token_type": "Bearer",
+            "expires_in": 3600,
+            "refresh_token": "granted-refresh",
+        })))
+        .mount(mock_server)
+        .await;
+}
+
+/// The redirect URI a pre-registered client was saved with (the one the user
+/// registered) is replaced by the active one only once a sign-in with it
+/// succeeds, so the port-change warning repeats until the app accepts it.
+#[tokio::test]
+async fn preregistered_redirect_uri_is_updated_only_after_a_successful_sign_in() {
+    const REGISTERED: &str = "http://localhost:59999/oauth2redirect";
+    let mock_server = MockServer::start().await;
+    mount_hubspot_like_metadata(&mock_server, serde_json::json!({})).await;
+    mount_token_grant(&mock_server).await;
+    let base = mock_server.uri();
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let space_id = Uuid::new_v4();
+    let mut client = user_client(space_id, &base, "client-a");
+    client.redirect_uri = Some(REGISTERED.to_string());
+    oauth_repo.save(&client).await.unwrap();
+
+    let manager = OutboundOAuthManager::new();
+    let mut events = manager.subscribe();
+    let auth_url = match manager
+        .start_oauth_flow(
+            cred_repo.clone(),
+            oauth_repo.clone(),
+            space_id,
+            SERVER_ID,
+            &base,
+        )
+        .await
+        .expect("sign-in starts")
+    {
+        OAuthInitResult::Initiated { auth_url } => url::Url::parse(&auth_url).unwrap(),
+        other => panic!("expected Initiated, got {other:?}"),
+    };
+    let active = query_param(&auth_url, "redirect_uri").unwrap();
+    assert_ne!(active, REGISTERED);
+
+    let stored = oauth_repo.get(&space_id, SERVER_ID).await.unwrap().unwrap();
+    assert_eq!(stored.redirect_uri.as_deref(), Some(REGISTERED));
+    assert!(stored.metadata.is_some(), "metadata is still cached");
+
+    let completion = complete_callback(&auth_url, &mut events).await;
+    assert!(completion.success, "{:?}", completion.error);
+    let stored = oauth_repo.get(&space_id, SERVER_ID).await.unwrap().unwrap();
+    assert_eq!(stored.redirect_uri.as_deref(), Some(active.as_str()));
+    assert_eq!(stored.client_secret.as_deref(), Some("client-a-secret"));
+    manager.shutdown_callback_server().await;
+}
+
+/// A logout (or disable, or client change) right after the exchange saved the
+/// tokens, but before the sign-in reported success, gets a cancel: a success
+/// would reconnect the server the user just logged out of.
+#[tokio::test]
+async fn a_logout_right_after_the_token_save_gets_a_cancel_not_a_success() {
+    use mcpmux_gateway::pool::RegistrationGuards;
+
+    let mock_server = MockServer::start().await;
+    mount_hubspot_like_metadata(&mock_server, serde_json::json!({})).await;
+    mount_token_grant(&mock_server).await;
+    let base = mock_server.uri();
+
+    let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+    let oauth_repo: Arc<dyn OutboundOAuthRepository> = Arc::new(MockOutboundOAuthRepository::new());
+    let space_id = Uuid::new_v4();
+    oauth_repo
+        .save(&user_client(space_id, &base, "client-a"))
+        .await
+        .unwrap();
+
+    let manager = Arc::new(OutboundOAuthManager::new());
+    let mut events = manager.subscribe();
+    let auth_url = match manager
+        .start_oauth_flow(
+            cred_repo.clone(),
+            oauth_repo.clone(),
+            space_id,
+            SERVER_ID,
+            &base,
+        )
+        .await
+        .expect("sign-in starts")
+    {
+        OAuthInitResult::Initiated { auth_url } => url::Url::parse(&auth_url).unwrap(),
+        other => panic!("expected Initiated, got {other:?}"),
+    };
+
+    // Hold the lock (without superseding anything) so the token save queues.
+    let held = RegistrationGuards::shared().lock(space_id, SERVER_ID).await;
+    let completion = tokio::spawn(async move { complete_callback(&auth_url, &mut events).await });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+
+    // The logout queues behind the save; the lock is fair (FIFO), so the
+    // save goes first, then the logout, then the sign-in's success check.
+    let logout = {
+        let (manager, cred_repo) = (manager.clone(), cred_repo.clone());
+        tokio::spawn(async move {
+            let _lock = manager.lock_client_registration(space_id, SERVER_ID).await;
+            manager.cancel_flow_for_space(space_id, SERVER_ID);
+            cred_repo.delete_all(&space_id, SERVER_ID).await.unwrap();
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    drop(held);
+
+    logout.await.unwrap();
+    let event = completion.await.unwrap();
+    assert!(!event.success, "no success after the logout");
+    assert!(event.cancelled, "{:?}", event.error);
+    assert!(
+        cred_repo
+            .get(&space_id, SERVER_ID, &CredentialType::AccessToken)
+            .await
+            .unwrap()
+            .is_none(),
+        "the logout's delete is final"
     );
     manager.shutdown_callback_server().await;
 }

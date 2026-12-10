@@ -1754,7 +1754,10 @@ impl OutboundOAuthManager {
 
                 // Cache discovered metadata on user-configured registrations before the
                 // code exchange so reconnects and token refreshes after restart pin it
-                // without re-discovering. Preserve user_configured and client_secret.
+                // without re-discovering. Preserve user_configured and client_secret,
+                // and the redirect URI the user registered: it changes only once a
+                // sign-in with the active one succeeds, so the port-change warning
+                // above repeats until then.
                 if is_user_configured {
                     // The user may have saved or cleared the client during
                     // discovery; then `reg` is stale and must not be written back.
@@ -1764,7 +1767,6 @@ impl OutboundOAuthManager {
                     };
                     let mut updated = reg.clone();
                     updated.server_url = server_url.to_string();
-                    updated.redirect_uri = Some(redirect_uri.clone());
                     updated.metadata = Some(discovered_metadata.clone());
                     updated.updated_at = chrono::Utc::now();
                     if let Err(e) = self
@@ -2191,6 +2193,14 @@ impl OutboundOAuthManager {
         let backend_oauth_repo_clone = backend_oauth_repo.clone();
         let flow_client_id_clone = flow_client_id.clone();
         let flow_ticket = ticket;
+        // A pre-registered app's new redirect URI, recorded once the provider
+        // accepts it in a successful exchange
+        let accepted_redirect_uri = existing_registration
+            .as_ref()
+            .filter(|reg| {
+                reg.user_configured && reg.redirect_uri.as_deref() != Some(redirect_uri.as_str())
+            })
+            .map(|_| redirect_uri.clone());
 
         // Clone log manager for the spawned task
         let log_manager_clone = self.log_manager.clone();
@@ -2469,47 +2479,81 @@ impl OutboundOAuthManager {
                             cancelled: superseded,
                         });
                     } else {
-                        info!("[OAuth] Token exchange completed for {}", server_id_clone);
+                        // Recorded under the registration lock and only while the
+                        // sign-in is current: a logout, disable or client change
+                        // that ran after the tokens were saved gets a cancel, not a
+                        // success that would reconnect the server.
+                        match flow_ticket.lock_for_write().await {
+                            Err(e) => {
+                                info!(
+                                    "[OAuth] Sign-in for {} stopped after its token exchange: {}",
+                                    server_id_clone, e
+                                );
+                                let _ = completion_tx.send(OAuthCompleteEvent {
+                                    space_id,
+                                    server_id: server_id_clone.clone(),
+                                    success: false,
+                                    error: Some(format!("OAuth sign-in stopped: {}", e)),
+                                    flow_state: state_clone.clone(),
+                                    cancelled: true,
+                                });
+                            }
+                            Ok(_write) => {
+                                if let Some(uri) = &accepted_redirect_uri {
+                                    Self::record_accepted_redirect_uri(
+                                        backend_oauth_repo_clone.as_ref(),
+                                        space_id,
+                                        &server_id_clone,
+                                        &flow_client_id_clone,
+                                        uri,
+                                    )
+                                    .await;
+                                }
 
-                        if let Some(log_manager) = &log_manager_clone {
-                            let log = ServerLog::new(
-                                LogLevel::Info,
-                                LogSource::OAuth,
-                                "Token exchange completed successfully".to_string(),
-                            );
-                            let _ = log_manager
-                                .append(&space_id_str_clone, &server_id_clone, log)
-                                .await;
+                                info!("[OAuth] Token exchange completed for {}", server_id_clone);
+
+                                if let Some(log_manager) = &log_manager_clone {
+                                    let log = ServerLog::new(
+                                        LogLevel::Info,
+                                        LogSource::OAuth,
+                                        "Token exchange completed successfully".to_string(),
+                                    );
+                                    let _ = log_manager
+                                        .append(&space_id_str_clone, &server_id_clone, log)
+                                        .await;
+                                }
+
+                                // Mark as completed
+                                completed.insert(
+                                    (space_id, server_id_clone.clone()),
+                                    std::time::Instant::now(),
+                                );
+
+                                // Emit success event
+                                info!("[OAuth] Emitting success event for {}", server_id_clone);
+
+                                if let Some(log_manager) = &log_manager_clone {
+                                    let log = ServerLog::new(
+                                        LogLevel::Info,
+                                        LogSource::OAuth,
+                                        "OAuth flow completed successfully - ready to connect"
+                                            .to_string(),
+                                    );
+                                    let _ = log_manager
+                                        .append(&space_id_str_clone, &server_id_clone, log)
+                                        .await;
+                                }
+
+                                let _ = completion_tx.send(OAuthCompleteEvent {
+                                    space_id,
+                                    server_id: server_id_clone.clone(),
+                                    success: true,
+                                    error: None,
+                                    flow_state: state_clone.clone(),
+                                    cancelled: false,
+                                });
+                            }
                         }
-
-                        // Mark as completed
-                        completed.insert(
-                            (space_id, server_id_clone.clone()),
-                            std::time::Instant::now(),
-                        );
-
-                        // Emit success event
-                        info!("[OAuth] Emitting success event for {}", server_id_clone);
-
-                        if let Some(log_manager) = &log_manager_clone {
-                            let log = ServerLog::new(
-                                LogLevel::Info,
-                                LogSource::OAuth,
-                                "OAuth flow completed successfully - ready to connect".to_string(),
-                            );
-                            let _ = log_manager
-                                .append(&space_id_str_clone, &server_id_clone, log)
-                                .await;
-                        }
-
-                        let _ = completion_tx.send(OAuthCompleteEvent {
-                            space_id,
-                            server_id: server_id_clone.clone(),
-                            success: true,
-                            error: None,
-                            flow_state: state_clone.clone(),
-                            cancelled: false,
-                        });
                     }
                 }
                 Ok(Err(_)) => {
@@ -2577,6 +2621,34 @@ impl OutboundOAuthManager {
         });
 
         Ok(OAuthInitResult::Initiated { auth_url })
+    }
+
+    /// Record the redirect URI a pre-registered app just accepted, so the next
+    /// sign-in warns only if the callback port changes again.
+    async fn record_accepted_redirect_uri(
+        backend_oauth_repo: &dyn OutboundOAuthRepository,
+        space_id: Uuid,
+        server_id: &str,
+        client_id: &str,
+        redirect_uri: &str,
+    ) {
+        match backend_oauth_repo.get(&space_id, server_id).await {
+            Ok(Some(mut reg)) if reg.user_configured && reg.client_id == client_id => {
+                reg.redirect_uri = Some(redirect_uri.to_string());
+                reg.updated_at = chrono::Utc::now();
+                if let Err(e) = backend_oauth_repo.save(&reg).await {
+                    warn!(
+                        "[OAuth] Failed to record redirect URI for {}/{}: {}",
+                        space_id, server_id, e
+                    );
+                }
+            }
+            Ok(_) => {}
+            Err(e) => warn!(
+                "[OAuth] Failed to read registration of {}/{}: {}",
+                space_id, server_id, e
+            ),
+        }
     }
 
     /// Log and build the error for a sign-in superseded while it was starting.

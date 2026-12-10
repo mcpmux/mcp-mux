@@ -416,6 +416,13 @@ pub async fn cancel_auth_v2(
 
     let key = ServerKey::new(space_uuid, &server_id);
 
+    // Held through the state writes below: the success handlers check that
+    // the sign-in is current under this lock, so a success either lands before
+    // this cancel or sees it.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock(space_uuid, &server_id)
+        .await;
+
     // Cancel the pending OAuth flow in BackendOAuthManager
     pool_service
         .oauth_manager()

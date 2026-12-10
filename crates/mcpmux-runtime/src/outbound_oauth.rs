@@ -3,7 +3,8 @@
 //!
 //! Centralizes:
 //! - Callback port resolution for reads: the port a sign-in would bind, probed
-//!   (bound and released) and never kept or saved
+//!   (bound and released, never kept); a new fallback port is saved only when no
+//!   candidate is free even after a stopping gateway would have released one
 //! - PR #299 credential-profile-aware HTTP transport URL resolution + HTTPS/loopback check
 //! - Zero-decryption `get_summary()` lookups before `get()` (prevents master-key-reset lockout)
 //! - Same-`client_id` guard on secret preservation (prevents silent cross-app secret carryover)
@@ -98,8 +99,9 @@ pub struct OutboundOAuthRuntimeHandles<'a> {
 /// The live callback server's port when one is running; otherwise the port it
 /// would bind if it started now, in its own order (persisted
 /// `oauth.callback_port` or 45819, then 45819, then the saved fallback port),
-/// found by briefly binding each. When none is free a new fallback port is
-/// saved, which the server then binds.
+/// found by briefly binding each. When none is free, even after a stopping
+/// gateway would have released its port, a new fallback port is saved, which
+/// the server then binds.
 pub async fn resolve_oauth_callback_port(
     settings_repo: &dyn AppSettingsRepository,
     pool_service: Option<&PoolService>,
@@ -369,9 +371,16 @@ pub async fn set_preregistered_oauth_client(
         Some(raw) => {
             normalize_token_endpoint_auth_method(Some(raw)).map_err(OutboundOAuthError::Invalid)?
         }
+        // Kept on partial updates, unless it contradicts the secret this update
+        // sets or clears (e.g. `client_secret_post` after `--clear-secret`):
+        // then auto-detect.
         None if existing_is_user => existing_summary
             .as_ref()
-            .and_then(|s| s.token_endpoint_auth_method.clone()),
+            .and_then(|s| s.token_endpoint_auth_method.clone())
+            .filter(|kept| {
+                validate_auth_method_secret_combination(Some(kept), effective_secret.is_some())
+                    .is_ok()
+            }),
         None => None,
     };
 
@@ -661,28 +670,28 @@ mod tests {
             .unwrap();
         assert_eq!(resolve_oauth_callback_port(settings, None).await, fallback);
 
-        // With no candidate free (e.g. a stopping gateway still holds them), the
-        // saved fallback is shown and nothing is saved: only the callback server
-        // picks and saves a new port
-        let _hold_fallback = std::net::TcpListener::bind(("127.0.0.1", fallback)).unwrap();
+        // A candidate a stopping gateway releases shortly is still the one shown,
+        // and nothing is saved
+        let hold_fallback = std::net::TcpListener::bind(("127.0.0.1", fallback)).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(hold_fallback);
+        });
         assert_eq!(resolve_oauth_callback_port(settings, None).await, fallback);
+        release.join().unwrap();
         assert_eq!(
             settings.get("oauth.callback_fallback_port").await.unwrap(),
             Some(fallback.to_string())
         );
-        settings
-            .delete("oauth.callback_fallback_port")
-            .await
-            .unwrap();
-        assert_eq!(
-            resolve_oauth_callback_port(settings, None).await,
-            preferred,
-            "without a saved fallback, the preferred port"
-        );
+
+        // With no candidate free for longer (another app holds them), a new port
+        // is saved as the fallback, so the callback server binds the port shown
+        let _hold_fallback = std::net::TcpListener::bind(("127.0.0.1", fallback)).unwrap();
+        let planned = resolve_oauth_callback_port(settings, None).await;
+        assert!(![preferred, fallback, branding::DEFAULT_OAUTH_CALLBACK_PORT].contains(&planned));
         assert_eq!(
             settings.get("oauth.callback_fallback_port").await.unwrap(),
-            None,
-            "reading the redirect URL saves no port"
+            Some(planned.to_string())
         );
         assert_eq!(
             settings.get("oauth.callback_port").await.unwrap(),
@@ -931,6 +940,77 @@ mod tests {
         // Empty: removed (request the advertised scopes again)
         let (summary, _) = set(Some("")).await.unwrap();
         assert_eq!(summary.scopes, None);
+    }
+
+    #[tokio::test]
+    async fn clearing_the_secret_resets_a_kept_auth_method_that_needs_one() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        let set = |secret: Option<&str>, clear_client_secret: bool, method: Option<&str>| {
+            set_preregistered_oauth_client(
+                &runtime,
+                space.id,
+                "srv",
+                SetOutboundOAuthClientInput {
+                    client_id: "cid".to_string(),
+                    client_secret: secret.map(|s| Zeroizing::new(s.to_string())),
+                    clear_client_secret,
+                    token_endpoint_auth_method: method.map(str::to_string),
+                    redirect_host: None,
+                    scopes: None,
+                },
+                OutboundOAuthRuntimeHandles::default(),
+            )
+        };
+        let summary = || async {
+            runtime
+                .repositories
+                .backend_oauth
+                .get_summary(&space.id, "srv")
+                .await
+                .unwrap()
+                .unwrap()
+        };
+
+        set(Some("  s3cret  "), false, Some("client_secret_post"))
+            .await
+            .expect("confidential client");
+        let reg = runtime
+            .repositories
+            .backend_oauth
+            .get(&space.id, "srv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            reg.client_secret.as_deref(),
+            Some("s3cret"),
+            "spaces around a pasted secret are dropped"
+        );
+
+        // `--clear-secret` alone switches to a public client
+        set(None, true, None).await.expect("clear the secret");
+        let s = summary().await;
+        assert!(!s.has_client_secret);
+        assert_eq!(s.token_endpoint_auth_method, None, "auto-detect");
+
+        // `none`, then a secret without a method: auto-detect again
+        set(None, false, Some("none")).await.unwrap();
+        set(Some("again"), false, None).await.expect("add a secret");
+        let s = summary().await;
+        assert!(s.has_client_secret);
+        assert_eq!(s.token_endpoint_auth_method, None);
+
+        // An explicit contradiction is still rejected
+        assert!(set(None, true, Some("client_secret_basic")).await.is_err());
     }
 
     #[tokio::test]

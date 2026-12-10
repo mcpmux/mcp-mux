@@ -101,6 +101,10 @@ const CALLBACK_PORT_SETTING: &str = "oauth.callback_port";
 /// App setting holding the port used while the preferred one is taken.
 const CALLBACK_FALLBACK_PORT_SETTING: &str = "oauth.callback_fallback_port";
 
+/// How long a stopping gateway's callback server may keep its port while it
+/// drains, before its listeners are aborted.
+const CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_secs(1);
+
 /// Pending OAuth flow - keyed by state parameter for callback routing
 struct PendingOAuthFlow {
     space_id: Uuid,
@@ -741,7 +745,7 @@ impl OutboundOAuthManager {
             }
         };
 
-        if tokio::time::timeout(Duration::from_secs(1), join_all)
+        if tokio::time::timeout(CALLBACK_DRAIN_TIMEOUT, join_all)
             .await
             .is_err()
         {
@@ -876,26 +880,51 @@ impl OutboundOAuthManager {
     }
 
     /// The port the callback server would bind if it started now. Its
-    /// candidates are bound and released in turn; nothing is kept or saved.
-    /// When none is free now (taken by another app, or still held by a stopping
-    /// gateway), this is the saved fallback, else the preferred port: a
-    /// sign-in started then would pick and save a new port, which is shown from
-    /// then on.
+    /// candidates are bound and released in turn; no listener is kept.
+    ///
+    /// When none is free, this waits until a stopping gateway would have
+    /// released its port and tries again. When none is free then either
+    /// (another app holds them), a new port is reserved and saved as the
+    /// fallback, as a sign-in starting now would do, so the redirect URL shown
+    /// is the one the callback server binds.
     pub async fn plan_callback_port(
         settings: Option<&dyn mcpmux_core::AppSettingsRepository>,
     ) -> u16 {
-        let (_, candidates) = Self::callback_port_candidates(settings).await;
-        for (port, _) in &candidates {
-            if Self::bind_loopback_pair(*port).await.is_ok() {
-                return *port;
+        let (persisted_port, candidates) = Self::callback_port_candidates(settings).await;
+        for attempt in 0..2 {
+            if attempt > 0 {
+                tokio::time::sleep(CALLBACK_DRAIN_TIMEOUT + Duration::from_millis(250)).await;
+            }
+            for (port, _) in &candidates {
+                if Self::bind_loopback_pair(*port).await.is_ok() {
+                    return *port;
+                }
             }
         }
-        candidates
-            .iter()
-            .find(|(_, source)| *source == "fallback")
-            .or(candidates.first())
-            .map(|(port, _)| *port)
-            .unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT)
+        let preferred = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let port = match Self::bind_dynamic_loopback_pair().await {
+            Ok((v4, _)) => match v4.local_addr() {
+                Ok(addr) => addr.port(),
+                Err(_) => return preferred,
+            },
+            Err(e) => {
+                warn!("[OAuth] No callback port is free: {}", e);
+                return preferred;
+            }
+        };
+        if let Some(settings) = settings {
+            if let Err(e) = settings
+                .set(CALLBACK_FALLBACK_PORT_SETTING, &port.to_string())
+                .await
+            {
+                warn!(
+                    "[OAuth] Failed to persist fallback callback port {}: {}",
+                    port, e
+                );
+                return preferred;
+            }
+        }
+        port
     }
 
     /// Get or start the shared callback server
@@ -2215,6 +2244,7 @@ impl OutboundOAuthManager {
         let completed = self.completed_flows.clone();
         let oauth_states = self.oauth_states.clone();
         let active_by_server = self.active_by_server.clone();
+        let pending_by_state = self.pending_by_state.clone();
         let space_id_for_cleanup = space_id;
         let server_id_for_cleanup = server_id.to_string();
         let timeout = self.timeout;
@@ -2440,22 +2470,17 @@ impl OutboundOAuthManager {
                         if Self::is_invalid_client(&e) {
                             // A superseded sign-in leaves whatever is stored now alone.
                             let dropped = match flow_ticket.lock_for_write().await {
+                                // A connection still using the rejected client can't
+                                // store it back: only a sign-in creates a registration.
                                 Ok(_write) => {
-                                    let outcome = Self::drop_rejected_client(
+                                    Self::drop_rejected_client(
                                         backend_oauth_repo_clone.as_ref(),
                                         credential_repo_clone.as_ref(),
                                         space_id,
                                         &server_id_clone,
                                         &flow_client_id_clone,
                                     )
-                                    .await;
-                                    // Deleted credentials: a connection still using the
-                                    // rejected client can't store its tokens back.
-                                    if matches!(outcome, Ok(RejectedClientOutcome::Dropped)) {
-                                        RegistrationGuards::shared()
-                                            .bump_credentials(space_id, &server_id_clone);
-                                    }
-                                    outcome
+                                    .await
                                 }
                                 Err(_) => Ok(RejectedClientOutcome::KeptDifferentClient),
                             };
@@ -2661,7 +2686,9 @@ impl OutboundOAuthManager {
             active_by_server.remove_if(&(space_id_for_cleanup, server_id_for_cleanup), |_, v| {
                 v == &state_clone
             });
-            // Note: pending_by_state not used for loopback callback flows
+            // A redirect arriving after a timeout finds no flow (an expired
+            // sign-in) instead of a dead one.
+            pending_by_state.remove(&state_clone);
             info!("[OAuth] Callback handler completed for {}", server_id_clone);
         });
 

@@ -1183,7 +1183,8 @@ impl ServerManager {
             None if state.status == ConnectionStatus::Connected => {
                 debug!(
                     server_id = %key.server_id,
-                    "[ServerManager] Ignoring OAuth failure from an abandoned flow; server is connected"
+                    "[ServerManager] Ignoring OAuth failure from an abandoned flow; \
+                     server is connected"
                 );
                 return;
             }

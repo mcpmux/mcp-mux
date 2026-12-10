@@ -231,7 +231,8 @@ pub fn validate_preregistered_client_secret(raw: &str) -> Result<String, String>
     if raw.chars().any(char::is_control) {
         return Err("client_secret must not contain control characters".to_string());
     }
-    Ok(raw.to_string())
+    // Spaces around a pasted secret are never part of it
+    Ok(raw.trim().to_string())
 }
 
 /// Validate and normalize an optional `token_endpoint_auth_method` override.
@@ -279,8 +280,10 @@ pub const MAX_OAUTH_SCOPES_LEN: usize = 4096;
 /// Validate and normalize a pre-registered client's scope override.
 ///
 /// Accepts scopes separated by spaces or commas. Each must be an RFC 6749
-/// §3.3 scope token (printable ASCII except space, `"` and `\`). Duplicates
-/// are dropped, order is kept. Returns the space-separated scopes, or `None`
+/// §3.3 scope token (printable ASCII except space, `"` and `\`). Commas
+/// always separate (people paste lists like `read, write`), so a scope
+/// containing a comma, which RFC 6749 allows but providers don't use, can't
+/// be entered. Duplicates are dropped, order is kept. Returns the space-separated scopes, or `None`
 /// when there are none (request the scopes the server advertises).
 pub fn normalize_preregistered_scopes(raw: &str) -> Result<Option<String>, String> {
     if raw.len() > MAX_OAUTH_SCOPES_LEN {

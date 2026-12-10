@@ -150,6 +150,20 @@ impl DatabaseCredentialStore {
             }
         }
 
+        // Only a sign-in creates a registration. A refresh by a connection whose
+        // client is no longer stored (the server rejected it and it was
+        // dropped) must not bring it and its tokens back.
+        if !creds.client_id.is_empty() && existing_summary.is_none() && !self.ticket.is_sign_in() {
+            warn!(
+                "[CredentialStore] Not saving OAuth credentials for {}/{}: \
+                 client {} is no longer stored",
+                self.space_id, self.server_id, creds.client_id
+            );
+            return Err(AuthError::InternalError(
+                "The OAuth client was removed while a refresh was in progress".to_string(),
+            ));
+        }
+
         // Save tokens as separate rows
         if let Some(token_response) = &creds.token_response {
             let access_token_str = token_response.access_token().secret().to_string();
@@ -756,13 +770,15 @@ mod tests {
         let cred_repo = Arc::new(MockCredentialRepo::new());
         let oauth_repo = Arc::new(MockOAuthRepo::new());
 
+        // A sign-in's first save creates the registration
         let store = DatabaseCredentialStore::new(
             space_id,
             server_id,
             server_url,
             Arc::clone(&cred_repo) as Arc<dyn CredentialRepository>,
             Arc::clone(&oauth_repo) as Arc<dyn OutboundOAuthRepository>,
-        );
+        )
+        .with_flow_ticket(RegistrationGuards::shared().ticket(space_id, server_id));
 
         // Save new credentials
         let token_response = build_token_response(
@@ -858,9 +874,10 @@ mod tests {
         old_connection.clear().await.unwrap();
 
         store(&cred_repo, &oauth_repo)
+            .with_flow_ticket(RegistrationGuards::shared().ticket(space_id, server_id))
             .save(credentials())
             .await
-            .expect("a store created after the change saves");
+            .expect("a sign-in started after the change saves");
         assert!(cred_repo
             .get(&space_id, server_id, &CredentialType::AccessToken)
             .await
@@ -933,6 +950,45 @@ mod tests {
         assert_eq!(reg.client_id, "custom");
     }
 
+    /// After a rejected client was dropped, a refresh by a connection still
+    /// using it can't store it, or its tokens, again.
+    #[tokio::test]
+    async fn test_a_refresh_never_recreates_a_removed_client() {
+        let space_id = Uuid::new_v4();
+        let server_id = "test-server";
+        let cred_repo = Arc::new(MockCredentialRepo::new());
+        let oauth_repo = Arc::new(MockOAuthRepo::new());
+        let connection = DatabaseCredentialStore::new(
+            space_id,
+            server_id,
+            "https://test.example.com",
+            Arc::clone(&cred_repo) as Arc<dyn CredentialRepository>,
+            Arc::clone(&oauth_repo) as Arc<dyn OutboundOAuthRepository>,
+        );
+
+        let refreshed = StoredCredentials::new(
+            "rejected-client".to_string(),
+            Some(build_token_response(
+                "refreshed".to_string(),
+                Some("rotated".to_string()),
+                Some(std::time::Duration::from_secs(3600)),
+            )),
+            Vec::new(),
+            None,
+        );
+        assert!(connection.save(refreshed).await.is_err());
+        assert!(oauth_repo
+            .get(&space_id, server_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(cred_repo
+            .get(&space_id, server_id, &CredentialType::AccessToken)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// A disconnect or disable keeps the tokens and only cancels the sign-in:
     /// a refresh by the connection that was open then still stores the
     /// rotated refresh token (the provider already invalidated the old one).
@@ -949,6 +1005,17 @@ mod tests {
             Arc::clone(&cred_repo) as Arc<dyn CredentialRepository>,
             Arc::clone(&oauth_repo) as Arc<dyn OutboundOAuthRepository>,
         );
+
+        oauth_repo
+            .save(&OutboundOAuthRegistration::new(
+                space_id,
+                server_id,
+                "https://test.example.com",
+                "client-a",
+                "",
+            ))
+            .await
+            .unwrap();
 
         // Disconnect: lock, cancel the sign-in, release
         let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
@@ -985,10 +1052,20 @@ mod tests {
         let cred_repo = Arc::new(MockCredentialRepo::new());
         let oauth_repo = Arc::new(MockOAuthRepo::new());
 
-        // Pre-populate with existing refresh token
+        // Pre-populate with the client and its existing refresh token
         let existing_refresh =
             Credential::refresh_token(space_id, server_id, "original_refresh", None);
         cred_repo.save(&existing_refresh).await.unwrap();
+        oauth_repo
+            .save(&OutboundOAuthRegistration::new(
+                space_id,
+                server_id,
+                server_url,
+                "client-id",
+                "",
+            ))
+            .await
+            .unwrap();
 
         let store = DatabaseCredentialStore::new(
             space_id,

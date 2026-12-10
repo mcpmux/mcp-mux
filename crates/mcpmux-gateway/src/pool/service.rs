@@ -398,7 +398,8 @@ impl PoolService {
             return result;
         }
         info!(
-            "[PoolService] Dropping the connection to {}/{}: its server was changed while it connected",
+            "[PoolService] Dropping the connection to {}/{}: \
+             its server was changed while it connected",
             key.0, key.1
         );
         instance.shutdown().await;

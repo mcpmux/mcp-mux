@@ -1584,8 +1584,8 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
     );
     assert_eq!(update_data["redirect_host"], "127.0.0.1");
 
-    // 7. Clearing only the secret while client_secret_post is preserved requires resetting
-    //    token_endpoint_auth_method to "auto" or "none"
+    // 7. Clearing the secret together with a method that needs one is rejected;
+    //    clearing only the secret drops the kept client_secret_post (auto-detect)
     let clear_sec_incompatible = call(
         &socket,
         &request_with(
@@ -1595,6 +1595,7 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
                 "server_id": "hubspot",
                 "client_id": "hs-client-abc",
                 "clear_client_secret": true,
+                "token_endpoint_auth_method": "client_secret_post",
             }),
         ),
     )
@@ -1604,6 +1605,28 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
         clear_sec_incompatible.error.unwrap().code,
         codes::INVALID_PARAMS
     );
+
+    let clear_sec_only = call(
+        &socket,
+        &request_with(
+            "s3-only",
+            "servers.oauth-client.set",
+            serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "hs-client-abc",
+                "clear_client_secret": true,
+            }),
+        ),
+    )
+    .await;
+    assert!(
+        clear_sec_only.ok,
+        "clear secret failed: {:?}",
+        clear_sec_only.error
+    );
+    let clear_sec_only_data = clear_sec_only.data.unwrap();
+    assert_eq!(clear_sec_only_data["has_client_secret"], false);
+    assert!(clear_sec_only_data["token_endpoint_auth_method"].is_null());
 
     let clear_sec = call(
         &socket,

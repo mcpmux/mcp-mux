@@ -1179,6 +1179,7 @@ async fn servers_inspect(
                 .flatten(),
             Err(_) => None,
         };
+        let user_client = oauth_summary.as_ref().filter(|s| s.user_configured);
         // Never echo input/env/header *values* or OAuth client secrets.
         out.push(json!({
             "id": server.id,
@@ -1188,9 +1189,9 @@ async fn servers_inspect(
             "enabled": server.enabled,
             "oauth_connected": server.oauth_connected,
             "credential_profile_id": server.credential_profile_id,
-            "oauth_client_configured": oauth_summary.as_ref().is_some_and(|s| s.user_configured),
-            "oauth_client_id": oauth_summary.as_ref().filter(|s| s.user_configured).map(|s| s.client_id.as_str()),
-            "oauth_client_has_secret": oauth_summary.as_ref().filter(|s| s.user_configured).is_some_and(|s| s.has_client_secret),
+            "oauth_client_configured": user_client.is_some(),
+            "oauth_client_id": user_client.map(|s| s.client_id.as_str()),
+            "oauth_client_has_secret": user_client.is_some_and(|s| s.has_client_secret),
             "transport": transport,
             "declared_inputs": inputs,
             "configured_inputs": configured_inputs,

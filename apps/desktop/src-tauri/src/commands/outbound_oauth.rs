@@ -9,7 +9,9 @@
 //! - `client_secret` is NEVER written to logs (redacted in `Debug`, zeroized on `Drop`).
 //! - Read commands use `get_summary` / `list_summaries_for_space`, so stored secrets
 //!   are not decrypted, and resolve the callback port by probing: candidate ports are
-//!   bound and released, never kept, and no port setting is saved on a read.
+//!   bound and released, never kept. Only when none is free, even after a stopping
+//!   gateway would have released its port, is a new fallback port saved, the one a
+//!   sign-in would then use.
 
 use std::collections::HashMap;
 use std::sync::Arc;

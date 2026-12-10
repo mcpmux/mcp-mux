@@ -3031,6 +3031,7 @@ dependencies = [
  "dirs 5.0.1",
  "filetime",
  "flate2",
+ "fs2",
  "glob",
  "lazy_static",
  "regex",

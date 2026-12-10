@@ -149,6 +149,12 @@ impl ServerAppService {
 
         // Source-aware cleanup: remove from config file if UserConfig
         if let InstallationSource::UserConfig { file_path } = &server.source {
+            // The Space files live in one directory; another process may be
+            // editing this one (see `lock_space_files`).
+            let _files = match file_path.parent() {
+                Some(dir) => crate::lock_space_files(dir).await.ok(),
+                None => None,
+            };
             if let Err(e) = Self::remove_from_config_file(file_path, server_id) {
                 warn!(
                     server_id = server_id,
@@ -518,6 +524,8 @@ impl ServerAppService {
         let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
             .map_err(|e| anyhow!("Invalid space id: {e}"))?;
 
+        // Read, change and write under the lock other processes edit it with.
+        let _files = crate::lock_space_files(spaces_dir).await?;
         let mut doc = read_space_config_doc(&space_config_path)?;
         let servers_map = ensure_mcp_servers_object_mut(&mut doc)?;
 
@@ -641,7 +649,9 @@ impl ServerAppService {
             None
         };
 
-        // 2. Remove the old UserConfig entry from `<space_id>.json` atomically.
+        // 2. Remove the old UserConfig entry from `<space_id>.json` atomically,
+        //    under the lock other processes edit it with.
+        let _files = crate::lock_space_files(spaces_dir).await?;
         if space_config_path.is_file() {
             let mut doc = read_space_config_doc(&space_config_path)?;
             if let Some(servers_map) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {

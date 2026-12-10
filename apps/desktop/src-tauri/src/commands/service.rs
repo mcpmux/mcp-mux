@@ -29,7 +29,7 @@
 //! never on the UI thread or an async worker.
 
 use serde::Serialize;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::AppState;
@@ -289,20 +289,39 @@ mod imp {
     }
 
     /// Whether the launchd job is the daemon this app sees: its process runs
-    /// and, when the answering daemon's pid is confirmed, is that process.
-    /// A loaded job that exited while a hand-started daemon holds the data
-    /// directory is not.
+    /// and is the daemon that answers (by the pid it reports). A loaded job
+    /// that exited while a hand-started daemon holds the data directory is
+    /// not; nor is a running job when nothing answers, which serves another
+    /// data directory or is hung.
     fn serves(label: &str, process: DaemonProcess) -> bool {
-        let Some(out) = job(label) else {
-            return false;
+        let pid = match process {
+            DaemonProcess::Verified(pid) | DaemonProcess::Unverified(pid) => pid,
+            DaemonProcess::NotRunning => return false,
         };
-        if !super::job_is_running(&out) {
-            return false;
-        }
-        match (process, super::job_pid(&out)) {
-            (DaemonProcess::Verified(pid), Some(job_pid)) => pid == job_pid,
-            _ => true,
-        }
+        job(label)
+            .is_some_and(|out| super::job_is_running(&out) && super::job_pid(&out) == Some(pid))
+    }
+
+    /// Why the agent is not this app's to start, when its program arguments
+    /// name another `--data-dir`. One naming none is trusted.
+    fn foreign_agent(plist: &Path, label: &str, data_dir: Option<&Path>) -> Option<String> {
+        let data_dir = data_dir?;
+        let out = std::process::Command::new("plutil")
+            .args(["-extract", "ProgramArguments", "json", "-o", "-"])
+            .arg(plist)
+            .output()
+            .ok()
+            .filter(|o| o.status.success())?;
+        let words: Vec<String> = serde_json::from_slice(&out.stdout).ok()?;
+        let theirs = super::data_dir_arg(&words)?;
+        (!super::same_dir(&theirs, data_dir)).then(|| {
+            format!(
+                "the launchd agent {label} runs mcpmuxd for {}, not for this app's data \
+                 directory {}. Start mcpmuxd for this data directory where it is managed.",
+                theirs.display(),
+                data_dir.display()
+            )
+        })
     }
 
     fn bootout(label: &str) -> Result<(), String> {
@@ -348,7 +367,7 @@ mod imp {
     pub fn status(
         attached: bool,
         _data_dir: Option<&Path>,
-        _process: DaemonProcess,
+        process: DaemonProcess,
     ) -> ServiceStatus {
         let Some(plist) = plist_path() else {
             return ServiceStatus {
@@ -360,17 +379,18 @@ mod imp {
             };
         };
         let label = label_of(&plist);
-        let running = is_running(&label);
         ServiceStatus {
             configured: true,
             attached,
-            running,
+            // This app's daemon answering, not merely a running agent: the
+            // agent may run another data directory's daemon.
+            running: process.is_running(),
             label: Some(label),
             plist_path: Some(plist.to_string_lossy().into_owned()),
         }
     }
 
-    pub fn start(_data_dir: Option<&Path>, _spawn_check: Result<(), String>) -> Result<(), String> {
+    pub fn start(data_dir: Option<&Path>, _spawn_check: Result<(), String>) -> Result<(), String> {
         let plist = plist_path().ok_or_else(|| {
             "no McpMux service was found (expected a launchd agent under ~/Library/LaunchAgents)"
                 .to_string()
@@ -385,6 +405,9 @@ mod imp {
                  does not answer: the agent may serve another data directory. Start mcpmuxd \
                  for this data directory where it is managed."
             ));
+        }
+        if let Some(err) = foreign_agent(&plist, &label, data_dir) {
+            return Err(err);
         }
         let out = launchctl(&[
             "bootstrap".into(),
@@ -405,7 +428,7 @@ mod imp {
         }
     }
 
-    pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
+    pub fn stop(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
         let Some(plist) = plist_path() else {
             return not_launchd(process).map_or(Ok(()), Err);
         };
@@ -417,16 +440,24 @@ mod imp {
         if let Some(err) = not_launchd(process) {
             return Err(err);
         }
-        // Nothing answers. Unload a loaded job anyway, so launchd does not
+        // Nothing answers, so a running job is not this app's daemon.
+        if is_running(&label) {
+            return Err(format!(
+                "the launchd agent {label} is running, but the McpMux daemon this app uses \
+                 does not answer: the agent may serve another data directory, so it was left \
+                 running. Stop it where it is managed."
+            ));
+        }
+        // Unload this app's loaded job that exited, so launchd does not
         // bring it back after the user stopped it.
-        if is_loaded(&label) {
+        if is_loaded(&label) && foreign_agent(&plist, &label, data_dir).is_none() {
             bootout(&label)?;
         }
         Ok(())
     }
 
     pub fn restart(
-        _data_dir: Option<&Path>,
+        data_dir: Option<&Path>,
         process: DaemonProcess,
         _spawn_check: Result<(), String>,
     ) -> Result<(), String> {
@@ -439,16 +470,105 @@ mod imp {
             if let Some(err) = not_launchd(process) {
                 return Err(err);
             }
+            // Nothing answers: a restart is a start, with its checks.
+            return start(data_dir, Ok(()));
         }
-        if is_loaded(&label) {
-            // -k kills a running process first; a stopped one just starts.
-            if kickstart(&label, true).is_ok() {
-                return Ok(());
-            }
-            let _ = bootout(&label);
+        // The job runs this app's daemon: -k kills and relaunches it.
+        if kickstart(&label, true).is_ok() {
+            return Ok(());
         }
-        start(None, Ok(()))
+        let _ = bootout(&label);
+        start(data_dir, Ok(()))
     }
+}
+
+/// The `--data-dir` a daemon command line names, if any.
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn data_dir_arg(words: &[String]) -> Option<PathBuf> {
+    let mut words = words.iter();
+    while let Some(word) = words.next() {
+        if word == "--data-dir" {
+            return words.next().map(PathBuf::from);
+        }
+        if let Some(value) = word.strip_prefix("--data-dir=") {
+            return Some(PathBuf::from(value));
+        }
+    }
+    None
+}
+
+/// Whether two paths name one directory (symlinks resolved where they
+/// exist).
+#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let resolve = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    resolve(a) == resolve(b)
+}
+
+/// The words of a systemd command line (an `ExecStart=` value), unquoted as
+/// systemd does: single or double quotes, C and `\xNN` escapes, and the
+/// doubled `%%` and `$$` that `mcpmuxd install` writes.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn systemd_words(line: &str) -> Vec<String> {
+    let bytes = line.as_bytes();
+    let mut words = Vec::new();
+    let mut word: Vec<u8> = Vec::new();
+    let mut in_word = false;
+    let mut quote: Option<u8> = None;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        i += 1;
+        match b {
+            b' ' | b'\t' | b'\n' if quote.is_none() => {
+                if in_word {
+                    words.push(String::from_utf8_lossy(&word).into_owned());
+                    word.clear();
+                    in_word = false;
+                }
+            }
+            b'"' | b'\'' if quote.is_none() => {
+                quote = Some(b);
+                in_word = true;
+            }
+            _ if quote == Some(b) => quote = None,
+            b'\\' if i < bytes.len() => {
+                in_word = true;
+                let e = bytes[i];
+                i += 1;
+                match e {
+                    b'x' if i + 2 <= bytes.len() => {
+                        match std::str::from_utf8(&bytes[i..i + 2])
+                            .ok()
+                            .and_then(|hex| u8::from_str_radix(hex, 16).ok())
+                        {
+                            Some(v) => {
+                                word.push(v);
+                                i += 2;
+                            }
+                            None => word.push(b'x'),
+                        }
+                    }
+                    b'n' => word.push(b'\n'),
+                    b't' => word.push(b'\t'),
+                    other => word.push(other),
+                }
+            }
+            b'%' | b'$' if bytes.get(i) == Some(&b) => {
+                in_word = true;
+                word.push(b);
+                i += 1;
+            }
+            _ => {
+                in_word = true;
+                word.push(b);
+            }
+        }
+    }
+    if in_word {
+        words.push(String::from_utf8_lossy(&word).into_owned());
+    }
+    words
 }
 
 /// The pid in `launchctl print` output, when the job's process runs.
@@ -533,18 +653,42 @@ mod imp {
             .filter(|pid| *pid != 0)
     }
 
+    /// Whether the unit's `ExecStart` is for `data_dir`: one naming another
+    /// `--data-dir` is not; one naming none is trusted.
+    fn unit_serves_dir(data_dir: Option<&Path>) -> bool {
+        let Some(data_dir) = data_dir else {
+            return true;
+        };
+        let name = unit();
+        let Some(out) = systemctl(&["cat", name.as_str()])
+            .ok()
+            .filter(|o| o.status.success())
+        else {
+            return true;
+        };
+        let text = String::from_utf8_lossy(&out.stdout);
+        // The last non-empty ExecStart= wins (a drop-in may replace it).
+        let theirs = text
+            .lines()
+            .rev()
+            .filter_map(|line| line.trim().strip_prefix("ExecStart="))
+            .find(|value| !value.trim().is_empty())
+            .and_then(|value| super::data_dir_arg(&super::systemd_words(value)));
+        theirs.is_none_or(|theirs| super::same_dir(&theirs, data_dir))
+    }
+
     /// Whether the unit is the way to control the daemon: it exists, and
     /// either its main process is the daemon this app sees, or nothing
-    /// answers and the unit is idle (so starting it is the way to start
-    /// one). A daemon started by hand (or by the CLI) next to the unit, and
-    /// an active unit that answers on no socket of ours (it may serve
-    /// another data directory), are not the unit's: they go by pid.
-    fn use_unit(process: DaemonProcess) -> bool {
+    /// answers and the unit is idle and for this data directory (so starting
+    /// it is the way to start one). A daemon started by hand (or by the CLI)
+    /// next to the unit, and a unit for another data directory, are not the
+    /// unit's: they go by pid.
+    fn use_unit(process: DaemonProcess, data_dir: Option<&Path>) -> bool {
         if !unit_available() {
             return false;
         }
         match process {
-            DaemonProcess::NotRunning => !unit_active(),
+            DaemonProcess::NotRunning => !unit_active() && unit_serves_dir(data_dir),
             // Unverified: the pid the daemon reports, which systemd (in the
             // same pid namespace as the daemon) also sees.
             DaemonProcess::Verified(pid) | DaemonProcess::Unverified(pid) => {
@@ -706,19 +850,20 @@ mod imp {
     }
 
     pub fn start(data_dir: Option<&Path>, spawn_check: Result<(), String>) -> Result<(), String> {
-        // Only an idle unit is a way to start this app's daemon (nothing
-        // answers, or `start` would not be here). An active one runs a
-        // daemon that does not answer on this app's socket: it may serve
-        // another data directory, and `systemctl start` would do nothing.
-        if use_unit(DaemonProcess::NotRunning) {
+        // Only an idle unit for this data directory is a way to start this
+        // app's daemon (nothing answers, or `start` would not be here). An
+        // active one runs a daemon that does not answer on this app's
+        // socket: it serves another data directory (or is hung), and
+        // `systemctl start` would do nothing.
+        if use_unit(DaemonProcess::NotRunning, data_dir) {
             return unit_command("start");
         }
         spawn_check?;
         spawn_daemon(data_dir)
     }
 
-    pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
-        if use_unit(process) {
+    pub fn stop(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
+        if use_unit(process, data_dir) {
             return unit_command("stop");
         }
         // Process fallback: stop this data dir's daemon only. Not running is
@@ -734,7 +879,7 @@ mod imp {
         process: DaemonProcess,
         spawn_check: Result<(), String>,
     ) -> Result<(), String> {
-        if use_unit(process) {
+        if use_unit(process, data_dir) {
             return unit_command("restart");
         }
         // This app relaunches the daemon itself: refuse before stopping it if
@@ -1148,7 +1293,64 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments_of, cmdline_args, job_is_running, job_pid, relative_path_flag};
+    use super::{
+        arguments_of, cmdline_args, data_dir_arg, job_is_running, job_pid, relative_path_flag,
+        same_dir, systemd_words,
+    };
+
+    #[test]
+    fn systemd_exec_start_is_unquoted_as_systemd_does() {
+        // What `mcpmuxd install` writes for a path with a space and a percent.
+        assert_eq!(
+            systemd_words(
+                r#""/opt/mcpmux/bin/mcpmuxd" --data-dir "/home/a\x20b/100%%" --port 45818"#
+            ),
+            [
+                "/opt/mcpmux/bin/mcpmuxd",
+                "--data-dir",
+                "/home/a b/100%",
+                "--port",
+                "45818"
+            ]
+        );
+        assert_eq!(
+            systemd_words("/usr/bin/mcpmuxd   '--data-dir=/x y'  "),
+            ["/usr/bin/mcpmuxd", "--data-dir=/x y"]
+        );
+        assert_eq!(systemd_words(r#"a "" b"#), ["a", "", "b"]);
+        assert_eq!(systemd_words(r"price$$ \\n"), ["price$", "\\n"]);
+    }
+
+    #[test]
+    fn the_data_dir_of_a_command_line_is_found() {
+        let words = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            data_dir_arg(&words(&["mcpmuxd", "--data-dir", "/srv/a", "--port", "1"])),
+            Some(std::path::PathBuf::from("/srv/a"))
+        );
+        assert_eq!(
+            data_dir_arg(&words(&["mcpmuxd", "--data-dir=/srv/b"])),
+            Some(std::path::PathBuf::from("/srv/b"))
+        );
+        assert_eq!(data_dir_arg(&words(&["mcpmuxd", "--port", "1"])), None);
+        assert_eq!(data_dir_arg(&words(&["mcpmuxd", "--data-dir"])), None);
+    }
+
+    #[test]
+    fn same_dir_resolves_what_exists() {
+        let dir = std::env::temp_dir().join(format!("mcpmux-same-dir-{}", std::process::id()));
+        let a = dir.join("a");
+        std::fs::create_dir_all(&a).unwrap();
+        let same = same_dir(&a, &dir.join("a").join("..").join("a"));
+        let other = same_dir(&a, &dir.join("b"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(same);
+        assert!(!other);
+        assert!(same_dir(
+            std::path::Path::new("/no/such/dir"),
+            std::path::Path::new("/no/such/dir")
+        ));
+    }
 
     #[test]
     fn proc_cmdline_keeps_empty_arguments() {

@@ -151,14 +151,31 @@ impl ProfileChangeQueue {
                     let Some(state) = state.upgrade() else {
                         return;
                     };
-                    for installed in &servers {
-                        apply_profile_change(&state, installed).await;
+                    for installed in servers {
+                        // Each change in its own task: a panic in one fails
+                        // that server's reconnect, not the queue, so later
+                        // changes still apply.
+                        let task_state = state.clone();
+                        let server_id = installed.server_id.clone();
+                        let applied = tokio::spawn(async move {
+                            apply_profile_change(&task_state, &installed).await;
+                        })
+                        .await;
+                        if let Err(e) = applied {
+                            tracing::error!(
+                                server_id = %server_id,
+                                error = %e,
+                                "credential-profile change failed to apply"
+                            );
+                        }
                     }
                 }
             });
             sender
         });
-        let _ = sender.send(servers);
+        if sender.send(servers).is_err() {
+            tracing::error!("the credential-profile queue has stopped; running servers keep their old values until restarted");
+        }
     }
 }
 
@@ -1748,6 +1765,26 @@ fn space_file_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+/// Hold both locks a Space-file edit and its sync need: this daemon's own
+/// (so its tasks queue without a polling wait) and the one shared with other
+/// processes, such as an attached desktop editing or syncing the same file
+/// (see [`mcpmux_core::lock_space_files`]).
+async fn lock_space_files(
+    state: &ControlState,
+) -> Result<
+    (
+        tokio::sync::MutexGuard<'static, ()>,
+        mcpmux_core::SpaceFilesLock,
+    ),
+    ApiError,
+> {
+    let guard = space_file_lock().lock().await;
+    let files = mcpmux_core::lock_space_files(&state.runtime.spaces_dir)
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
+    Ok((guard, files))
+}
+
 fn write_space_file_atomically(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1783,7 +1820,7 @@ async fn servers_create(
     state: &ControlState,
     p: ServersCreateParams,
 ) -> Result<serde_json::Value, ApiError> {
-    let _space_guard = space_file_lock().lock().await;
+    let _space_guard = lock_space_files(state).await?;
     let normalized_id = validate_custom_server_params(&p)?;
     refuse_placeholders(
         p.args
@@ -3383,6 +3420,10 @@ async fn config_import(
     let sync = mcpmux_core::application::UserSpaceSyncService::new(
         state.runtime.repositories.installed_server.clone(),
     );
+
+    // From the plan to the sync, no other edit of the Space file (this
+    // daemon's or an attached desktop's) may interleave.
+    let _space_guard = lock_space_files(state).await?;
 
     // Diff the document against what is installed from the Space file today
     // without writing anything. This is the dry-run answer, and it also

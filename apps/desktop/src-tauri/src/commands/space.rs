@@ -237,6 +237,11 @@ pub async fn save_space_config(
     serde_json::from_str::<serde_json::Value>(&content)
         .map_err(|e| format!("Invalid JSON: {}", e))?;
 
+    // Write and sync under the lock every Space-file edit holds (a daemon
+    // this app is attached to edits the same files).
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
     std::fs::write(&config_path, content)
         .map_err(|e| format!("Failed to write config file: {}", e))?;
 

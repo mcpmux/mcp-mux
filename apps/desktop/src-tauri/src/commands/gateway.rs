@@ -1923,9 +1923,10 @@ pub async fn disconnect_server(
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
 
-    // In the attached mode the daemon owns the pool and the tokens. A logout
-    // drops the OAuth tokens there too, and only those, as `clear_tokens`
-    // does locally: other credentials and the client registration stay.
+    // In the attached mode the daemon owns the pool and the tokens. A
+    // disconnect drops the OAuth tokens there too, and only those, as the
+    // local path does on every disconnect (`ConnectionService::disconnect`),
+    // logout or not: other credentials and the client registration stay.
     if app_state.is_attached() {
         let client = app_state
             .control_client()
@@ -1943,18 +1944,16 @@ pub async fn disconnect_server(
             )
             .await
             .map_err(|e| e.to_string())?;
-        if logout.unwrap_or(false) {
-            client
-                .call_typed::<serde_json::Value>(
-                    mcpmux_control::Method::CredentialsClearTokens,
-                    mcpmux_control::CredentialsClearTokensParams {
-                        space_id: space_id.clone(),
-                        server_id: server_id.clone(),
-                    },
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-        }
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::CredentialsClearTokens,
+                mcpmux_control::CredentialsClearTokensParams {
+                    space_id: space_id.clone(),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         return Ok(());
     }
 

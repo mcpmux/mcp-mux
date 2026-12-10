@@ -18,6 +18,7 @@ tracing.workspace = true
 glob.workspace = true
 dirs.workspace = true
 tokio = { workspace = true, features = ["fs", "io-util", "sync", "time"] }
+fs2.workspace = true
 flate2 = "1.0"
 reqwest = { workspace = true, features = ["json"] }
 regex = "1.11"

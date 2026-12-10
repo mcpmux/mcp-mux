@@ -417,7 +417,9 @@ pub async fn start_auth_v2(
                 return Err(e.to_string());
             }
         };
-        if mcpmux_gateway::pool::oauth_utils::checked_oauth_url(&resp.authorization_url).is_none() {
+        let Some(url) =
+            mcpmux_gateway::pool::oauth_utils::checked_oauth_url(&resp.authorization_url)
+        else {
             // Don't leave the daemon waiting on a flow nobody will finish.
             let _ = client
                 .call_typed::<serde_json::Value>(
@@ -429,8 +431,11 @@ pub async fn start_auth_v2(
                 )
                 .await;
             return Err(mcpmux_gateway::pool::REFUSED_AUTH_URL.to_string());
-        }
-        open::that(&resp.authorization_url).map_err(|e| format!("Failed to open browser: {e}"))?;
+        };
+        // Open the parsed URL that was checked, not the raw string, and
+        // without a console flash on Windows: as `ServerManager::open_browser`.
+        crate::commands::oauth::open_url_no_flash(url.as_str())
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
         return Ok(());
     }
 

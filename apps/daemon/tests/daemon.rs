@@ -1042,6 +1042,50 @@ async fn control_socket_streams_events_after_subscribe_ack() {
 }
 
 #[tokio::test]
+async fn space_file_edits_wait_for_another_process_holding_the_lock() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    // This test process stands in for an attached desktop editing the Space
+    // file: the daemon's own edit must wait until it is done.
+    let held = mcpmux_core::lock_space_files(&data_dir.path().join("spaces"))
+        .await
+        .unwrap();
+    let create = tokio::spawn({
+        let socket = socket.clone();
+        async move {
+            call(
+                &socket,
+                &request_with(
+                    "lk1",
+                    "servers.create",
+                    serde_json::json!({"server_id": "locked", "command": "echo"}),
+                ),
+            )
+            .await
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !create.is_finished(),
+        "servers.create edited the Space file while another process held the lock"
+    );
+    drop(held);
+    let created = timeout(Duration::from_secs(10), create)
+        .await
+        .expect("servers.create did not finish once the lock was released")
+        .unwrap();
+    assert!(created.ok, "servers.create failed: {:?}", created.error);
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+#[tokio::test]
 async fn servers_add_configure_enable_and_feature_set_membership() {
     let data_dir = tempfile::tempdir().unwrap();
     let runtime_dir = tempfile::tempdir().unwrap();

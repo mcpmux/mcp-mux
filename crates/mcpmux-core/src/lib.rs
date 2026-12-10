@@ -48,3 +48,82 @@ pub fn get_space_config_path(spaces_dir: &Path, space_id: &str) -> Result<PathBu
     let id = uuid::Uuid::parse_str(space_id)?;
     Ok(spaces_dir.join(format!("{}.json", id)))
 }
+
+/// Held while a process edits the Space config files of one spaces directory
+/// (`<spaces_dir>/<space_id>.json`) or syncs rows from them. See
+/// [`lock_space_files`].
+#[must_use = "the lock is released when this is dropped"]
+pub struct SpaceFilesLock {
+    _file: std::fs::File,
+}
+
+/// How long [`lock_space_files`] waits for another holder.
+const SPACE_FILES_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Lock the Space config files of `spaces_dir` against every other process
+/// and task that takes this lock.
+///
+/// A desktop attached to a daemon and the daemon itself both read, change
+/// and write these files, and each syncs its rows from them: without a lock
+/// shared across processes one drops the other's edit, or installs a row the
+/// other is creating. Every read-modify-write of a Space file, and the sync
+/// that follows it, holds this.
+///
+/// It is an advisory lock (`flock`, `LockFileEx` on Windows) on
+/// `<spaces_dir>/.space-files.lock`. Each call opens its own handle, so two
+/// calls conflict within one process too: never take it twice on one path.
+pub async fn lock_space_files(spaces_dir: &Path) -> std::io::Result<SpaceFilesLock> {
+    use fs2::FileExt;
+    std::fs::create_dir_all(spaces_dir)?;
+    let path = spaces_dir.join(".space-files.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)?;
+    let deadline = tokio::time::Instant::now() + SPACE_FILES_LOCK_WAIT;
+    loop {
+        match file.try_lock_exclusive() {
+            Ok(()) => return Ok(SpaceFilesLock { _file: file }),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        format!(
+                            "the Space config files are still locked by another McpMux task \
+                             ({}); try again",
+                            path.display()
+                        ),
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+#[cfg(test)]
+mod space_files_lock_tests {
+    use super::lock_space_files;
+
+    #[tokio::test]
+    async fn a_second_holder_waits_for_the_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let first = lock_space_files(dir.path()).await.unwrap();
+        let path = dir.path().to_path_buf();
+        let second = tokio::spawn(async move { lock_space_files(&path).await.map(|_| ()) });
+        tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        assert!(!second.is_finished(), "the lock was taken twice");
+        drop(first);
+        tokio::time::timeout(std::time::Duration::from_secs(5), second)
+            .await
+            .expect("the waiter never got the lock")
+            .unwrap()
+            .unwrap();
+    }
+}

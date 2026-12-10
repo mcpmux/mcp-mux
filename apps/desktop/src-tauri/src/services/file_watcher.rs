@@ -157,6 +157,22 @@ impl SpaceFileWatcher {
                         };
                         let space_id = &space_id;
 
+                        // Sync under the lock every Space-file edit holds, in
+                        // this process and in a daemon this app is attached
+                        // to: an edit in flight (a CLI `servers create`, say)
+                        // finishes, sync included, before this sync reads.
+                        let _files = match path.parent() {
+                            Some(dir) => match mcpmux_core::lock_space_files(dir).await {
+                                Ok(lock) => Some(lock),
+                                Err(e) => {
+                                    warn!("Cannot lock {:?} to sync it, retrying: {}", path, e);
+                                    pending.insert(path.clone(), Instant::now());
+                                    continue;
+                                }
+                            },
+                            None => None,
+                        };
+
                         info!("Syncing changes from: {:?}", path);
 
                         match sync_service.sync_from_file(space_id, &path).await {

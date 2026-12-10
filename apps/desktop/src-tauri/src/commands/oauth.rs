@@ -1178,7 +1178,7 @@ pub async fn revoke_client_api_key(
 
 /// Open a URL without flashing a terminal window (Windows-specific)
 #[cfg(target_os = "windows")]
-fn open_url_no_flash(url: &str) -> Result<(), String> {
+pub(crate) fn open_url_no_flash(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -1220,7 +1220,7 @@ fn open_url_no_flash(url: &str) -> Result<(), String> {
 
 /// Open a URL using the default handler (non-Windows)
 #[cfg(not(target_os = "windows"))]
-fn open_url_no_flash(url: &str) -> Result<(), String> {
+pub(crate) fn open_url_no_flash(url: &str) -> Result<(), String> {
     open::that(url).map_err(|e| format!("Failed to open URL: {}", e))
 }
 

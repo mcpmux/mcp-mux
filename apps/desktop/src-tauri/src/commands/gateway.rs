@@ -85,6 +85,25 @@ pub struct GatewayAppState {
     /// Surfaced to the desktop Workspaces tab so users can see + act on
     /// every folder connected clients are currently operating in.
     pub session_roots: Option<Arc<mcpmux_gateway::services::SessionRootsRegistry>>,
+    /// The app is attached to a daemon, which runs the gateway: this process
+    /// never starts one, so the gateway-backed screens are unavailable here.
+    pub managed_by_daemon: bool,
+}
+
+/// Why a gateway-backed command cannot run while attached to the daemon.
+pub(crate) const ATTACHED_GATEWAY_UNAVAILABLE: &str =
+    "Not available while McpMux is attached to the mcpmuxd daemon: the daemon runs the \
+     gateway. Use `mcpmux-cli clients` to manage clients and API keys.";
+
+impl GatewayAppState {
+    /// The error for a command that needs the in-process gateway.
+    pub(crate) fn unavailable_reason(&self) -> String {
+        if self.managed_by_daemon {
+            ATTACHED_GATEWAY_UNAVAILABLE.to_string()
+        } else {
+            "Gateway not running".to_string()
+        }
+    }
 }
 
 const GATEWAY_PUBLIC_BASE_URL_KEY: &str = "gateway.public_base_url";
@@ -929,9 +948,13 @@ pub(crate) async fn daemon_gateway_status(
 
 /// Poll the daemon until it answers, up to `timeout`. Used after starting or
 /// restarting the daemon service from the UI.
+///
+/// `not_pid` is the pid of the daemon being replaced: its answer, while it
+/// is still shutting down, does not count.
 async fn wait_for_daemon(
     app_state: &AppState,
     timeout: std::time::Duration,
+    not_pid: Option<u32>,
 ) -> Result<mcpmux_control::DaemonStatus, String> {
     let client = app_state
         .control_client()
@@ -945,13 +968,11 @@ async fn wait_for_daemon(
             )
             .await
         {
-            Ok(status) => return Ok(status),
-            Err(e) => {
-                if std::time::Instant::now() >= deadline {
-                    return Err(format!("the McpMux daemon did not answer yet: {e}"));
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            Ok(status) if Some(status.pid) != not_pid => return Ok(status),
+            Ok(_) | Err(_) if std::time::Instant::now() >= deadline => {
+                return Err("the McpMux daemon did not answer in time".to_string());
             }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
         }
     }
 }
@@ -1044,15 +1065,16 @@ pub async fn start_gateway(
     app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
-    let mut state = gateway_state.write().await;
-
     // In the attached mode the daemon owns the gateway. Start the daemon
-    // service and wait for it to answer.
+    // service and wait for it to answer — without holding the gateway state
+    // lock, which every event-emitting command reads.
     if app_state.is_attached() {
-        crate::commands::service::start(Some(app_state.data_dir()))?;
-        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
+        crate::commands::service::start(&app_state).await?;
+        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25), None).await?;
         return Ok(status.gateway_url);
     }
+
+    let mut state = gateway_state.write().await;
 
     if state.running {
         return Err("Gateway is already running".to_string());
@@ -1226,7 +1248,7 @@ pub async fn stop_gateway(
     // Attached: the gateway is a task inside the daemon, so stopping the
     // gateway means stopping the daemon service.
     if app_state.is_attached() {
-        return crate::commands::service::stop(Some(app_state.data_dir()));
+        return crate::commands::service::stop(&app_state).await;
     }
 
     // Take the handle out under the lock, then drop the guard BEFORE
@@ -1612,8 +1634,10 @@ pub async fn restart_gateway(
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
     if app_state.is_attached() {
-        crate::commands::service::restart(Some(app_state.data_dir()))?;
-        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25)).await?;
+        let previous = daemon_gateway_status(&app_state).await.ok().map(|s| s.pid);
+        crate::commands::service::restart(&app_state).await?;
+        let status =
+            wait_for_daemon(&app_state, std::time::Duration::from_secs(25), previous).await?;
         return Ok(status.gateway_url);
     }
 
@@ -1836,20 +1860,20 @@ pub async fn disconnect_server(
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
 
-    // In the attached mode the daemon owns the pool.
+    // In the attached mode the daemon owns the pool and the tokens. A logout
+    // drops the tokens there too, as `clear_tokens` does locally.
     if app_state.is_attached() {
-        if logout.unwrap_or(false) {
-            // Logging out means dropping the tokens too; the daemon owns them,
-            // so route it through a disable (which clears the connection) and
-            // let the daemon's own auth commands handle token state.
-            warn!("[Gateway] logout requested while attached; the daemon keeps token state");
-        }
         let client = app_state
             .control_client()
             .ok_or_else(|| "not attached to a daemon".to_string())?;
+        let method = if logout.unwrap_or(false) {
+            mcpmux_control::Method::ServersLogout
+        } else {
+            mcpmux_control::Method::ServersDisconnect
+        };
         client
             .call_typed::<serde_json::Value>(
-                mcpmux_control::Method::ServersDisconnect,
+                method,
                 mcpmux_control::ServersDisconnectParams {
                     space_id: Some(space_id.clone()),
                     server_id: server_id.clone(),
@@ -1933,7 +1957,7 @@ pub async fn list_connected_servers(
 }
 
 /// Result of bulk connection operation
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct BulkConnectResult {
     /// Successfully connected (new instances)
     pub connected: usize,
@@ -1955,6 +1979,12 @@ pub async fn connect_all_enabled_servers(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<BulkConnectResult, String> {
     info!("[Gateway] Connecting all enabled servers from all spaces");
+
+    // Attached: the daemon connects every enabled server itself when it
+    // starts, so there is nothing to do here.
+    if app_state.is_attached() {
+        return Ok(BulkConnectResult::default());
+    }
 
     // Check if gateway is running
     let state = gateway_state.read().await;

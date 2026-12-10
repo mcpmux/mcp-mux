@@ -90,6 +90,40 @@ async fn disconnect_on_daemon(
     Ok(())
 }
 
+/// Make the daemon drop a server's running instance and connect it again with
+/// its current configuration (attached mode).
+///
+/// `servers.enable` alone reuses a healthy instance, so new inputs, a rotated
+/// credential or an edited definition would not reach a process that is
+/// already running. Disconnecting first forces a fresh connection.
+pub(crate) async fn reconnect_on_daemon(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) -> Result<(), String> {
+    disconnect_on_daemon(app_state, space_id, server_id).await?;
+    enable_or_disable_on_daemon(app_state, space_id, server_id, true).await
+}
+
+/// The daemon's live status of one server (attached mode).
+async fn daemon_server_status(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) -> Option<ConnectionStatus> {
+    let client = app_state.control_client()?;
+    let statuses = client
+        .call_typed::<HashMap<String, ServerStatusResponse>>(
+            mcpmux_control::Method::ServersStatus,
+            mcpmux_control::ServersStatusParams {
+                space_id: Some(space_id.to_string()),
+            },
+        )
+        .await
+        .ok()?;
+    statuses.get(server_id).map(|s| s.status)
+}
+
 // Event bridge moved to unified gateway event system in commands/gateway.rs
 // See: start_gateway_event_bridge() which handles all backend→frontend events
 
@@ -361,7 +395,7 @@ pub async fn start_auth_v2(
         let client = app_state
             .control_client()
             .ok_or_else(|| "not attached to a daemon".to_string())?;
-        let resp: mcpmux_control::AuthUrlResponse = client
+        let resp: mcpmux_control::AuthUrlResponse = match client
             .call_typed(
                 mcpmux_control::Method::ServersAuthenticate,
                 mcpmux_control::ServersAuthenticateParams {
@@ -370,9 +404,31 @@ pub async fn start_auth_v2(
                 },
             )
             .await
-            .map_err(|e| e.to_string())?;
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                // Stored tokens still worked, so the server connected without
+                // a new sign-in: that is success, as it is in local mode.
+                if daemon_server_status(&app_state, &space_id, &server_id).await
+                    == Some(ConnectionStatus::Connected)
+                {
+                    return Ok(());
+                }
+                return Err(e.to_string());
+            }
+        };
         if mcpmux_gateway::pool::oauth_utils::checked_oauth_url(&resp.authorization_url).is_none() {
-            return Err("refusing to open a non-https authorization URL".to_string());
+            // Don't leave the daemon waiting on a flow nobody will finish.
+            let _ = client
+                .call_typed::<serde_json::Value>(
+                    mcpmux_control::Method::ServersCancelAuth,
+                    mcpmux_control::ServersDisconnectParams {
+                        space_id: Some(space_id.clone()),
+                        server_id: server_id.clone(),
+                    },
+                )
+                .await;
+            return Err(mcpmux_gateway::pool::REFUSED_AUTH_URL.to_string());
         }
         open::that(&resp.authorization_url).map_err(|e| format!("Failed to open browser: {e}"))?;
         return Ok(());
@@ -560,6 +616,12 @@ pub async fn retry_connection(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    // Attached: the running instance lives in the daemon, so the daemon has
+    // to drop it before reconnecting with the new config.
+    if app_state.is_attached() {
+        return reconnect_on_daemon(&app_state, &space_id, &server_id).await;
+    }
 
     // First, remove the existing instance to force fresh connection with new config
     {

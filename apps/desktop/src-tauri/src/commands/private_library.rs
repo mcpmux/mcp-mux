@@ -23,7 +23,7 @@ pub struct PrivateServerUsage {
     pub space_ids: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct SavePrivateServerResult {
     pub definition: ServerDefinition,
     pub propagated_spaces: Vec<String>,
@@ -55,6 +55,23 @@ async fn reconnect_if_running(
     gateway_state: &Arc<RwLock<GatewayAppState>>,
 ) {
     if !installed.enabled {
+        return;
+    }
+    // Attached: the running instance lives in the daemon.
+    if app_state.is_attached() {
+        if let Err(e) = crate::commands::server_manager::reconnect_on_daemon(
+            app_state,
+            &installed.space_id,
+            &installed.server_id,
+        )
+        .await
+        {
+            warn!(
+                server_id = %installed.server_id,
+                "[PrivateLibrary] Daemon reconnect after a definition change failed: {}",
+                e
+            );
+        }
         return;
     }
     let Ok(space_uuid) = Uuid::parse_str(&installed.space_id) else {
@@ -145,6 +162,30 @@ pub async fn save_private_server(
     server_manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<SavePrivateServerResult, String> {
+    // Attached: the daemon keeps its own catalog and runs the servers, so it
+    // saves, reloads, propagates and reconnects; this window only reloads
+    // its copy of the catalog.
+    if let Some(client) = state.control_client() {
+        let result: SavePrivateServerResult = client
+            .call_typed(
+                mcpmux_control::Method::LibrarySave,
+                mcpmux_control::LibrarySaveParams {
+                    definition,
+                    propagate,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        state.server_discovery().reload_private_library().await;
+        if let Err(e) = app.emit(
+            "private-library-changed",
+            serde_json::json!({ "action": "saved", "server_id": result.definition.id }),
+        ) {
+            warn!("[PrivateLibrary] Failed to emit event: {}", e);
+        }
+        return Ok(result);
+    }
+
     let saved = state
         .server_discovery()
         .private_library()
@@ -199,12 +240,27 @@ pub async fn delete_private_server(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
-    let deleted = state
-        .server_discovery()
-        .private_library()
-        .delete(&server_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let deleted = match state.control_client() {
+        // Attached: delete through the daemon so its catalog drops it too.
+        Some(client) => client
+            .call(
+                mcpmux_control::Method::LibraryDelete,
+                mcpmux_control::LibraryDeleteParams {
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?
+            .get("deleted")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false),
+        None => state
+            .server_discovery()
+            .private_library()
+            .delete(&server_id)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
 
     if deleted {
         state.server_discovery().reload_private_library().await;
@@ -354,6 +410,20 @@ pub async fn import_space_custom_server(
     // Reload immediately after persisting so partial errors below cannot leave
     // discovery out of sync with disk.
     state.server_discovery().reload_private_library().await;
+    // Attached: the daemon's catalog must see the new definition too. Saving
+    // the same definition through it rewrites the file unchanged and reloads.
+    if let Some(client) = state.control_client() {
+        client
+            .call(
+                mcpmux_control::Method::LibrarySave,
+                mcpmux_control::LibrarySaveParams {
+                    definition: saved.clone(),
+                    propagate: false,
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+    }
 
     let mut linked_space_id = None;
     let mut propagated_spaces = Vec::new();

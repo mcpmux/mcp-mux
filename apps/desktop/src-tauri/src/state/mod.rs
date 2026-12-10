@@ -136,13 +136,20 @@ impl AppState {
     ///
     /// The repositories built here all talk to the daemon over the control
     /// protocol, so the daemon remains the only writer of the database.
-    pub fn attach(data_dir: Option<&Path>, socket: Option<&Path>) -> anyhow::Result<Self> {
-        // Resolve the data directory first. In attached mode the app must start
-        // even while the daemon is stopped (so the UI can offer to start it),
-        // so we cannot ask the daemon for its data dir here — it may be down.
-        let resolved_data_dir = match data_dir {
-            Some(dir) => dir.to_path_buf(),
-            None => std::env::var_os("MCPMUX_DATA_DIR")
+    ///
+    /// `status` is the daemon's answer to `status` when it was reachable at
+    /// startup; it supplies the data and log directories the daemon really
+    /// uses. In attached mode the app must also start while the daemon is
+    /// stopped (so the UI can offer to start it), so it is optional.
+    pub fn attach(
+        data_dir: Option<&Path>,
+        socket: Option<&Path>,
+        status: Option<&mcpmux_control::DaemonStatus>,
+    ) -> anyhow::Result<Self> {
+        let resolved_data_dir = match (data_dir, status) {
+            (Some(dir), _) => dir.to_path_buf(),
+            (None, Some(status)) => PathBuf::from(&status.data_dir),
+            (None, None) => std::env::var_os("MCPMUX_DATA_DIR")
                 .map(PathBuf::from)
                 .ok_or_else(|| {
                     anyhow::anyhow!(
@@ -163,20 +170,6 @@ impl AppState {
 
         let spaces_dir = resolved_data_dir.join("spaces");
 
-        // The read-only caches stay local: they hold no database state, and
-        // the app reads the same registry and the same log files the daemon
-        // writes.
-        let server_discovery = Arc::new(mcpmux_core::service::ServerDiscoveryService::new(
-            resolved_data_dir.clone(),
-            spaces_dir.clone(),
-        ));
-        let server_log_manager = Arc::new(mcpmux_core::service::ServerLogManager::new(
-            mcpmux_core::domain::LogConfig {
-                base_dir: resolved_data_dir.join("logs"),
-                ..Default::default()
-            },
-        ));
-
         // The SpaceService and the settings service are plain wrappers over
         // the repositories, so they work over the socket unchanged.
         let space_repository: Arc<dyn mcpmux_core::SpaceRepository> = Arc::new(
@@ -185,6 +178,35 @@ impl AppState {
         let settings_repository: Arc<dyn AppSettingsRepository> = Arc::new(
             mcpmux_control_client::repositories::RemoteAppSettingsRepository::new(remote.clone()),
         );
+
+        // The read-only caches stay local: they hold no database state, and
+        // the app reads the same registry and the same log files the daemon
+        // writes. Discovery is wired the way the runtime wires it, so the
+        // registry (and `MCPMUX_REGISTRY_URL`) and its settings apply here too.
+        let server_discovery = Arc::new(
+            mcpmux_core::service::ServerDiscoveryService::new(
+                resolved_data_dir.clone(),
+                spaces_dir.clone(),
+            )
+            .with_registry_api(
+                std::env::var("MCPMUX_REGISTRY_URL")
+                    .unwrap_or_else(|_| mcpmux_runtime::DEFAULT_REGISTRY_URL.to_string()),
+            )
+            .with_settings_service(Arc::new(
+                mcpmux_core::service::AppSettingsService::new(settings_repository.clone()),
+            )),
+        );
+        // The daemon may log elsewhere (`--log-dir`); it says where.
+        let logs_dir = status
+            .and_then(|s| s.log_dir.as_deref())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| resolved_data_dir.join("logs"));
+        let server_log_manager = Arc::new(mcpmux_core::service::ServerLogManager::new(
+            mcpmux_core::domain::LogConfig {
+                base_dir: logs_dir,
+                ..Default::default()
+            },
+        ));
 
         let space_service = mcpmux_core::service::SpaceService::new(space_repository.clone());
         let gateway_port_service = Arc::new(mcpmux_core::service::GatewayPortService::new(

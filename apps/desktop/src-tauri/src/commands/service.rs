@@ -14,9 +14,28 @@
 //!
 //! When nothing is discoverable, `configured` is false and the UI hides the
 //! controls instead of offering a button that cannot work.
+//!
+//! Without a supervisor the daemon is managed by pid: the pid the daemon
+//! reports in `status`, checked against the process actually serving the
+//! control socket (as `mcpmux-cli daemon restart` does). A stop waits for that
+//! process to exit, because the data-dir lock and the gateway port are only
+//! released then; a replacement started earlier would find the lock taken and
+//! exit. Other `mcpmuxd` processes (other data dirs, other users) are never
+//! touched.
+//!
+//! Every command shells out (`launchctl`, `systemctl`, `taskkill`, ...) and
+//! may wait for a process to exit, so the work runs on the blocking pool,
+//! never on the UI thread or an async worker.
 
 use serde::Serialize;
-use std::path::Path;
+use std::path::PathBuf;
+use std::time::Duration;
+
+use crate::AppState;
+
+/// How long a stopped daemon may take to drain and exit.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+const EXIT_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// What the UI needs to render the service controls.
 #[derive(Debug, Clone, Serialize)]
@@ -35,23 +54,72 @@ pub struct ServiceStatus {
 }
 
 /// Report whether the daemon can be controlled and whether it runs.
-pub(crate) fn status(attached: bool, data_dir: Option<&Path>) -> ServiceStatus {
-    imp::status(attached, data_dir)
+pub(crate) async fn status(app_state: &AppState) -> ServiceStatus {
+    let attached = app_state.is_attached();
+    let data_dir = app_state.data_dir().to_path_buf();
+    let pid = daemon_pid(app_state).await;
+    blocking(move || Ok(imp::status(attached, Some(&data_dir), pid)))
+        .await
+        .unwrap_or(ServiceStatus {
+            configured: false,
+            attached,
+            running: pid.is_some(),
+            label: None,
+            plist_path: None,
+        })
 }
 
 /// Start the daemon.
-pub(crate) fn start(data_dir: Option<&Path>) -> Result<(), String> {
-    imp::start(data_dir)
+pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
+    let data_dir = app_state.data_dir().to_path_buf();
+    blocking(move || imp::start(Some(&data_dir))).await
 }
 
-/// Stop the daemon.
-pub(crate) fn stop(data_dir: Option<&Path>) -> Result<(), String> {
-    imp::stop(data_dir)
+/// Stop the daemon and, without a supervisor, wait for it to exit.
+pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
+    let data_dir = app_state.data_dir().to_path_buf();
+    let pid = daemon_pid(app_state).await;
+    blocking(move || imp::stop(Some(&data_dir), pid)).await
 }
 
 /// Restart the daemon so it picks up settings such as the port.
-pub(crate) fn restart(data_dir: Option<&Path>) -> Result<(), String> {
-    imp::restart(data_dir)
+pub(crate) async fn restart(app_state: &AppState) -> Result<(), String> {
+    let data_dir = app_state.data_dir().to_path_buf();
+    let pid = daemon_pid(app_state).await;
+    blocking(move || imp::restart(Some(&data_dir), pid)).await
+}
+
+/// Run blocking service work off the async workers.
+async fn blocking<T: Send + 'static>(
+    work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    tokio::task::spawn_blocking(work)
+        .await
+        .map_err(|e| format!("service control task failed: {e}"))?
+}
+
+/// The pid of the daemon serving this app's control socket.
+///
+/// `None` when the app is not attached or the daemon does not answer. The pid
+/// the daemon reports must match the process the OS says serves the socket,
+/// so a stale or spoofed answer can never steer a signal at another process.
+pub(crate) async fn daemon_pid(app_state: &AppState) -> Option<u32> {
+    let socket: PathBuf = app_state.control_client()?.socket_path().to_path_buf();
+    let probe = async {
+        let mut client = mcpmux_control_client::ControlClient::connect(None, Some(&socket))
+            .await
+            .ok()?;
+        let peer = client.peer_pid()?;
+        let status: mcpmux_control::DaemonStatus = client
+            .call_typed(mcpmux_control::Method::Status, serde_json::json!({}))
+            .await
+            .ok()?;
+        (u32::try_from(peer).ok() == Some(status.pid)).then_some(status.pid)
+    };
+    tokio::time::timeout(Duration::from_secs(3), probe)
+        .await
+        .ok()
+        .flatten()
 }
 
 // ---------------------------------------------------------------------------
@@ -114,7 +182,7 @@ mod imp {
             .unwrap_or(false)
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>) -> ServiceStatus {
+    pub fn status(attached: bool, _data_dir: Option<&Path>, _pid: Option<u32>) -> ServiceStatus {
         let Some(plist) = plist_path() else {
             return ServiceStatus {
                 configured: false,
@@ -157,7 +225,7 @@ mod imp {
         }
     }
 
-    pub fn stop(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to stop".to_string())?;
         let label = label_of(&plist);
@@ -174,7 +242,7 @@ mod imp {
         }
     }
 
-    pub fn restart(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn restart(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
@@ -187,7 +255,7 @@ mod imp {
             if out.status.success() {
                 return Ok(());
             }
-            let _ = stop(None);
+            let _ = stop(None, None);
         }
         start(None)
     }
@@ -250,15 +318,44 @@ mod imp {
         sibling.exists().then_some(sibling)
     }
 
-    fn process_running() -> bool {
-        std::process::Command::new("pgrep")
-            .args(["-x", "mcpmuxd"])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+    /// Whether `pid` is still running. A zombie (exited, not yet reaped)
+    /// counts as gone: it holds no lock, socket or port.
+    fn process_alive(pid: u32) -> bool {
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            return false;
+        };
+        // Format: `<pid> (<comm>) <state> ...`; comm may contain spaces/parens.
+        let state = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.trim_start().chars().next());
+        !matches!(state, Some('Z') | Some('X') | None)
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>) -> ServiceStatus {
+    /// SIGTERM the daemon and wait for it to exit.
+    fn terminate(pid: u32) -> Result<(), String> {
+        // SAFETY: plain signal delivery to the pid the daemon reported, after
+        // checking it is the process serving the control socket.
+        if unsafe { libc::kill(pid as i32, libc::SIGTERM) } != 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ESRCH) {
+                return Ok(());
+            }
+            return Err(format!("cannot signal mcpmuxd (pid {pid}): {err}"));
+        }
+        let deadline = std::time::Instant::now() + super::EXIT_TIMEOUT;
+        while process_alive(pid) {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "mcpmuxd (pid {pid}) did not exit within {}s",
+                    super::EXIT_TIMEOUT.as_secs()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    pub fn status(attached: bool, _data_dir: Option<&Path>, pid: Option<u32>) -> ServiceStatus {
         if unit_available() {
             let name = unit();
             let running = systemctl(&["is-active", "--quiet", name.as_str()])
@@ -284,7 +381,9 @@ mod imp {
         ServiceStatus {
             configured: true,
             attached,
-            running: process_running(),
+            // Without a unit, "running" means this data dir's daemon answers;
+            // any other mcpmuxd (another data dir, another user) is not ours.
+            running: pid.is_some(),
             label: Some("mcpmuxd (process)".to_string()),
             plist_path: Some(bin.to_string_lossy().into_owned()),
         }
@@ -303,7 +402,7 @@ mod imp {
         spawn_daemon(data_dir)
     }
 
-    pub fn stop(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
         if unit_available() {
             let name = unit();
             let out = systemctl(&["stop", name.as_str()])?;
@@ -313,14 +412,15 @@ mod imp {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             };
         }
-        // Process fallback: SIGTERM via pkill; not running is fine.
-        let _ = std::process::Command::new("pkill")
-            .args(["-x", "mcpmuxd"])
-            .status();
-        Ok(())
+        // Process fallback: stop this data dir's daemon only. Not running is
+        // fine.
+        match pid {
+            Some(pid) => terminate(pid),
+            None => Ok(()),
+        }
     }
 
-    pub fn restart(data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn restart(data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
         if unit_available() {
             let name = unit();
             let out = systemctl(&["restart", name.as_str()])?;
@@ -330,7 +430,9 @@ mod imp {
                 Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
             };
         }
-        stop(None)?;
+        // The old daemon must have exited and released the data-dir lock, or
+        // the new one exits at once.
+        stop(None, pid)?;
         start(data_dir)
     }
 
@@ -384,21 +486,45 @@ mod imp {
         sibling.exists().then_some(sibling)
     }
 
-    fn process_running() -> bool {
+    /// Whether the process `pid` still exists. `tasklist` runs without a
+    /// console window: the app is a GUI-subsystem process in release builds.
+    fn process_alive(pid: u32) -> bool {
         std::process::Command::new("tasklist")
-            .args(["/FI", "IMAGENAME eq mcpmuxd.exe", "/NH"])
+            .args(["/FI", &format!("PID eq {pid}"), "/NH", "/FO", "CSV"])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
-            .map(|o| String::from_utf8_lossy(&o.stdout).contains("mcpmuxd.exe"))
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains(&format!("\"{pid}\"")))
             .unwrap_or(false)
     }
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>) -> ServiceStatus {
+    /// End the daemon and wait for it to exit. The daemon has no window and
+    /// no console, so there is nothing to deliver a graceful close to; its
+    /// stdio servers live in its job object and end with it.
+    fn terminate(pid: u32) -> Result<(), String> {
+        let _ = std::process::Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .status();
+        let deadline = std::time::Instant::now() + super::EXIT_TIMEOUT;
+        while process_alive(pid) {
+            if std::time::Instant::now() >= deadline {
+                return Err(format!(
+                    "mcpmuxd.exe (pid {pid}) did not exit within {}s",
+                    super::EXIT_TIMEOUT.as_secs()
+                ));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Ok(())
+    }
+
+    pub fn status(attached: bool, _data_dir: Option<&Path>, pid: Option<u32>) -> ServiceStatus {
         let bin = daemon_bin();
-        let configured = bin.is_some() || process_running();
         ServiceStatus {
-            configured,
+            configured: bin.is_some() || pid.is_some(),
             attached,
-            running: process_running(),
+            // "Running" means this data dir's daemon answers on its pipe.
+            running: pid.is_some(),
             label: Some("mcpmuxd.exe".to_string()),
             plist_path: bin.map(|p| p.to_string_lossy().into_owned()),
         }
@@ -421,17 +547,17 @@ mod imp {
             .map_err(|e| format!("failed to start mcpmuxd.exe: {e}"))
     }
 
-    pub fn stop(_data_dir: Option<&Path>) -> Result<(), String> {
-        // Not running is fine.
-        let _ = std::process::Command::new("taskkill")
-            .args(["/IM", "mcpmuxd.exe", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .status();
-        Ok(())
+    pub fn stop(_data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+        // Only this data dir's daemon; not running is fine.
+        match pid {
+            Some(pid) => terminate(pid),
+            None => Ok(()),
+        }
     }
 
-    pub fn restart(data_dir: Option<&Path>) -> Result<(), String> {
-        stop(None)?;
+    pub fn restart(data_dir: Option<&Path>, pid: Option<u32>) -> Result<(), String> {
+        // The old daemon must be gone before the new one takes the lock.
+        stop(None, pid)?;
         start(data_dir)
     }
 }
@@ -445,7 +571,7 @@ mod imp {
     use super::ServiceStatus;
     use std::path::Path;
 
-    pub fn status(attached: bool, _data_dir: Option<&Path>) -> ServiceStatus {
+    pub fn status(attached: bool, _data_dir: Option<&Path>, _pid: Option<u32>) -> ServiceStatus {
         ServiceStatus {
             configured: false,
             attached,
@@ -459,11 +585,11 @@ mod imp {
         Err("service control is not supported on this platform".to_string())
     }
 
-    pub fn stop(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn stop(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 
-    pub fn restart(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn restart(_data_dir: Option<&Path>, _pid: Option<u32>) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 }
@@ -472,22 +598,27 @@ mod imp {
 // Tauri commands
 // ---------------------------------------------------------------------------
 
+// Async so Tauri runs them off the main thread; the process work itself runs
+// on the blocking pool.
+
 #[tauri::command]
-pub fn service_status(app_state: tauri::State<'_, crate::AppState>) -> ServiceStatus {
-    status(app_state.is_attached(), Some(app_state.data_dir()))
+pub async fn service_status(
+    app_state: tauri::State<'_, crate::AppState>,
+) -> Result<ServiceStatus, String> {
+    Ok(status(&app_state).await)
 }
 
 #[tauri::command]
-pub fn service_start(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
-    start(Some(app_state.data_dir()))
+pub async fn service_start(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    start(&app_state).await
 }
 
 #[tauri::command]
-pub fn service_stop(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
-    stop(Some(app_state.data_dir()))
+pub async fn service_stop(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    stop(&app_state).await
 }
 
 #[tauri::command]
-pub fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
-    restart(Some(app_state.data_dir()))
+pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Result<(), String> {
+    restart(&app_state).await
 }

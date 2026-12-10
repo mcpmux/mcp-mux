@@ -106,12 +106,16 @@ pub const ATTACH_ENV: &str = "MCPMUX_ATTACH";
 /// The daemon holds an exclusive lock on its data directory, so the two
 /// modes are mutually exclusive by construction. The rules are:
 ///
-/// * `MCPMUX_ATTACH` is set → attach to that daemon. If the daemon is not
-///   reachable, fail loudly: silently falling back to local mode would open
-///   the very database the daemon owns.
-/// * otherwise → own the data directory. If the lock is held, that means a
-///   daemon owns it: attach to it instead of failing, so the app and the
-///   daemon end up on the same data.
+/// * `MCPMUX_ATTACH` is set → attach to that daemon. If it does not answer
+///   yet, attach anyway (the UI offers to start it) but never fall back to
+///   opening the database it owns.
+/// * a daemon answers on this data directory's control socket → attach.
+/// * otherwise → own the data directory. Only when that fails because the
+///   lock is held, and a daemon then answers, attach to it; every other
+///   failure (locked keychain, failed migration, ...) is reported as is.
+///
+/// A daemon too old to serve the management methods the app needs is
+/// refused with an explanation instead of failing call by call later.
 fn resolve_backend(data_dir: std::path::PathBuf) -> anyhow::Result<AppState> {
     if let Some(raw) = std::env::var_os(ATTACH_ENV) {
         let raw = raw.to_string_lossy().to_string();
@@ -124,28 +128,88 @@ fn resolve_backend(data_dir: std::path::PathBuf) -> anyhow::Result<AppState> {
         } else {
             (Some(path), None)
         };
-        return AppState::attach(dir.as_deref(), socket.as_deref())
+        let status = match probe_daemon(dir.as_deref(), socket.as_deref()) {
+            Ok(status) => Some(require_attach_api(status)?),
+            Err(e) => {
+                warn!("[Startup] {ATTACH_ENV} daemon is not answering yet ({e}); attaching anyway");
+                None
+            }
+        };
+        return AppState::attach(dir.as_deref(), socket.as_deref(), status.as_ref())
             .map_err(|e| anyhow::anyhow!("cannot attach to the McpMux daemon: {e}"));
     }
 
-    // Try the local mode first: it takes the data directory lock, which
-    // fails when a daemon already owns it.
+    if let Ok(status) = probe_daemon(Some(&data_dir), None) {
+        let status = require_attach_api(status)?;
+        return AppState::attach(Some(&data_dir), None, Some(&status));
+    }
+
     match AppState::new(data_dir.clone()) {
         Ok(state) => Ok(state),
-        Err(local_err) => {
+        Err(local_err) if is_lock_held(&local_err) => {
             info!(
                 error = %local_err,
-                "[Startup] Could not take the data directory lock — trying to attach to a running daemon"
+                "[Startup] The data directory is locked — looking for a daemon to attach to"
             );
-            match AppState::attach(Some(&data_dir), None) {
-                Ok(state) => Ok(state),
-                Err(attach_err) => Err(anyhow::anyhow!(
-                    "could not open the data directory ({local_err}) and no daemon is \
-                     reachable to attach to ({attach_err})"
+            match probe_daemon(Some(&data_dir), None) {
+                Ok(status) => {
+                    let status = require_attach_api(status)?;
+                    AppState::attach(Some(&data_dir), None, Some(&status))
+                }
+                Err(probe_err) => Err(anyhow::anyhow!(
+                    "{local_err}, and no McpMux daemon answers on its control socket \
+                     ({probe_err})"
                 )),
             }
         }
+        Err(local_err) => Err(local_err),
     }
+}
+
+/// Whether the local backend failed only because another process holds the
+/// data-directory lock.
+fn is_lock_held(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<mcpmux_runtime::RuntimeError>()
+            .is_some_and(mcpmux_runtime::RuntimeError::is_lock_held)
+    })
+}
+
+/// Ask the daemon behind `data_dir` / `socket` for its status.
+fn probe_daemon(
+    data_dir: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
+) -> anyhow::Result<mcpmux_control::DaemonStatus> {
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut client =
+                mcpmux_control_client::ControlClient::connect(data_dir, socket).await?;
+            client
+                .call_typed::<mcpmux_control::DaemonStatus>(
+                    mcpmux_control::Method::Status,
+                    serde_json::json!({}),
+                )
+                .await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the daemon did not answer within 3s"))?
+    })
+}
+
+/// Refuse a daemon that predates the management methods this app calls.
+fn require_attach_api(
+    status: mcpmux_control::DaemonStatus,
+) -> anyhow::Result<mcpmux_control::DaemonStatus> {
+    if status.attach_api < mcpmux_control::ATTACH_API_VERSION {
+        anyhow::bail!(
+            "the running McpMux daemon (mcpmuxd {}, pid {}) is too old for this app to \
+             attach to. Update mcpmuxd, or stop it to let the app own the data directory.",
+            status.version,
+            status.pid
+        );
+    }
+    Ok(status)
 }
 
 /// Tell the user why McpMux can't start — a window that never appears
@@ -415,7 +479,10 @@ pub fn run() {
             app.manage(managed_app_service);
 
             // Create gateway state and auto-start gateway
-            let gateway_state = Arc::new(RwLock::new(GatewayAppState::default()));
+            let gateway_state = Arc::new(RwLock::new(GatewayAppState {
+                managed_by_daemon: app_state.is_attached(),
+                ..GatewayAppState::default()
+            }));
 
             // Create server manager state (will be initialized when gateway starts)
             let server_manager_state = Arc::new(RwLock::new(ServerManagerState::default()));

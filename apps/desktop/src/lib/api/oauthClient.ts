@@ -43,7 +43,7 @@ export interface SetServerOAuthClientRequest {
   tokenEndpointAuthMethod?: TokenEndpointAuthMethod | null;
   redirectHost?: OAuthRedirectHost;
   /**
-   * Scopes to request (space- or comma-separated). Omitted keeps the saved
+   * Scopes to request (separated by spaces). Omitted keeps the saved
    * scopes; an empty string requests the scopes the server advertises.
    */
   scopes?: string;

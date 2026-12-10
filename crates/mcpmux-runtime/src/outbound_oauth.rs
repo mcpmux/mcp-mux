@@ -58,7 +58,7 @@ pub struct SetOutboundOAuthClientInput {
     pub token_endpoint_auth_method: Option<String>,
     /// Preferred loopback callback host (`localhost` default or `127.0.0.1`).
     pub redirect_host: Option<String>,
-    /// Scopes to request, separated by spaces or commas. `None` keeps the
+    /// Scopes to request, separated by spaces. `None` keeps the
     /// existing user-configured override on updates; `Some("")` removes it
     /// (request the scopes the server advertises).
     pub scopes: Option<String>,
@@ -433,6 +433,17 @@ pub async fn set_preregistered_oauth_client(
         credentials_unchanged = saved_secret == effective_secret.as_deref().map(String::as_str);
     }
 
+    // The same client keeps the authorization-server metadata its sign-in cached
+    let kept_metadata = if credentials_unchanged {
+        repo.get(&space_id, server_id)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|saved| saved.metadata.clone())
+    } else {
+        None
+    };
+
     let now = chrono::Utc::now();
     let registration = OutboundOAuthRegistration {
         id: Uuid::new_v4(),
@@ -444,7 +455,7 @@ pub async fn set_preregistered_oauth_client(
         client_secret_expires_at: None,
         token_endpoint_auth_method: auth_method,
         redirect_uri: Some(redirect_uri),
-        metadata: None,
+        metadata: kept_metadata,
         user_configured: true,
         scopes,
         created_at: now,

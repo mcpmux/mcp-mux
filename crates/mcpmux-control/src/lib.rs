@@ -675,7 +675,7 @@ pub struct ServersOAuthClientSetParams {
     /// Preferred loopback redirect host (`localhost` default or `127.0.0.1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_host: Option<String>,
-    /// Scopes to request (space- or comma-separated), as set in the OAuth app.
+    /// Scopes to request (separated by spaces), as set in the OAuth app.
     /// Omitted keeps the saved scopes; empty requests the server's advertised
     /// scopes.
     #[serde(default, skip_serializing_if = "Option::is_none")]

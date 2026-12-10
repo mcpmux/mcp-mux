@@ -80,7 +80,7 @@ pub struct SetServerOAuthClientRequest {
     /// Preferred loopback callback host (`localhost` default or `127.0.0.1`).
     #[serde(default)]
     pub redirect_host: Option<String>,
-    /// Scopes to request (space- or comma-separated). Omitted keeps the saved
+    /// Scopes to request (separated by spaces). Omitted keeps the saved
     /// scopes; empty requests the scopes the server advertises.
     #[serde(default)]
     pub scopes: Option<String>,

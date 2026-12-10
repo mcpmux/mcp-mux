@@ -23,7 +23,7 @@ use mcpmux_core::{
     TransportConfig,
 };
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
-use mcpmux_gateway::pool::{checked_oauth_url, RegistrationGuards, RegistrationLock};
+use mcpmux_gateway::pool::{checked_oauth_url, RegistrationGuards};
 use mcpmux_gateway::{FeatureService, OutboundOAuthManager, PoolService, ServerKey, ServerManager};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -188,16 +188,6 @@ async fn resolve_http_server_url(
     Ok(parsed.into())
 }
 
-/// Hold the server's client-registration lock (process-wide, so it also
-/// orders against a gateway that is starting or stopping). Releasing it
-/// supersedes any sign-in that started before, including one that read the
-/// registration before this change wrote it.
-async fn lock_client_registration(space_id: Uuid, server_id: &str) -> RegistrationLock {
-    RegistrationGuards::shared()
-        .lock_registration(space_id, server_id)
-        .await
-}
-
 /// Tear down live connections, pending OAuth flows, stored tokens, cached
 /// availability, and in-memory `ServerManager` state for `server_id`.
 ///
@@ -323,8 +313,11 @@ pub async fn set_preregistered_oauth_client(
     };
 
     // Held from the read of the current registration until the new one is
-    // written: a sign-in that started earlier can't write in between.
-    let _registration_lock = lock_client_registration(space_id, server_id).await;
+    // written: a sign-in or refresh can't write in between. Upgraded to a
+    // registration lock (superseding the server's sign-ins and connections)
+    // only once the new client is saved, so a rejected or failed Set leaves
+    // them alone.
+    let lock = RegistrationGuards::shared().lock(space_id, server_id).await;
 
     let repo = &runtime.repositories.backend_oauth;
     // Zero-decryption metadata lookup first so replacing or clearing an
@@ -432,8 +425,9 @@ pub async fn set_preregistered_oauth_client(
 
     // Then tear down the live instance, pending OAuth flows and the old client's
     // tokens. Saved first so a failed save leaves the server signed in with its
-    // old client; the registration lock keeps a sign-in or refresh in flight
-    // from writing in between.
+    // old client; the lock keeps a sign-in or refresh in flight from writing in
+    // between.
+    let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
     reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
 
     info!(
@@ -940,6 +934,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_set_leaves_connections_and_sign_ins_current() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        let connection = RegistrationGuards::shared().connection_ticket(space.id, "srv");
+        let sign_in = RegistrationGuards::shared().ticket(space.id, "srv");
+
+        // Rejected after the current client is read (under the server's lock)
+        let err = set_preregistered_oauth_client(
+            &runtime,
+            space.id,
+            "srv",
+            SetOutboundOAuthClientInput {
+                client_id: "cid".to_string(),
+                client_secret: None,
+                clear_client_secret: false,
+                token_endpoint_auth_method: Some("client_secret_post".to_string()),
+                redirect_host: None,
+                scopes: None,
+            },
+            OutboundOAuthRuntimeHandles::default(),
+        )
+        .await
+        .expect_err("client_secret_post needs a secret");
+        assert!(matches!(err, OutboundOAuthError::Invalid(_)), "{err}");
+        assert!(
+            connection.is_current(),
+            "a live connection still saves refreshed tokens"
+        );
+        assert!(sign_in.is_current(), "a sign-in in progress continues");
+
+        // A Set that saves supersedes both
+        set_preregistered_oauth_client(
+            &runtime,
+            space.id,
+            "srv",
+            SetOutboundOAuthClientInput {
+                client_id: "cid".to_string(),
+                client_secret: None,
+                clear_client_secret: false,
+                token_endpoint_auth_method: None,
+                redirect_host: None,
+                scopes: None,
+            },
+            OutboundOAuthRuntimeHandles::default(),
+        )
+        .await
+        .expect("set");
+        assert!(!connection.is_current());
+        assert!(!sign_in.is_current());
+    }
+
+    #[tokio::test]
     async fn clear_waits_for_a_set_in_progress_and_clears_what_it_saved() {
         let (_dir, runtime, space) = test_runtime().await;
         install_http_server(
@@ -953,7 +1007,9 @@ mod tests {
         .await;
 
         // A Set holds the lock and hasn't written yet when Clear arrives
-        let set_lock = lock_client_registration(space.id, "srv").await;
+        let set_lock = RegistrationGuards::shared()
+            .lock_registration(space.id, "srv")
+            .await;
         let clear = {
             let runtime = runtime.clone();
             tokio::spawn(async move {

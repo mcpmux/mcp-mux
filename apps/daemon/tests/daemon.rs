@@ -937,6 +937,104 @@ async fn control_socket_streams_events_after_subscribe_ack() {
     .await
     .expect("did not receive ServerInstalled for a new row");
 
+    async fn send(
+        writer: &mut tokio::net::unix::OwnedWriteHalf,
+        reader: &mut BufReader<tokio::net::unix::OwnedReadHalf>,
+        id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) {
+        write_frame(
+            writer,
+            &RequestEnvelope {
+                version: PROTOCOL_VERSION,
+                request_id: id.to_string(),
+                method: method.to_string(),
+                params,
+            },
+        )
+        .await
+        .unwrap();
+        let response: ResponseEnvelope = read_frame(reader).await.unwrap();
+        assert!(response.ok, "{method} failed: {:?}", response.error);
+    }
+
+    // A row-only removal (the attached space-file sync) stops the server and
+    // reports the uninstall: the row is gone, so nothing may keep serving it.
+    send(
+        &mut other_write,
+        &mut other_reader,
+        "c3",
+        "servers.remove",
+        serde_json::json!({
+            "server_id": "saved-server",
+            "space_id": "00000000-0000-0000-0000-000000000001",
+            "row_only": true,
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let envelope: EventEnvelope = read_frame(&mut reader).await.unwrap();
+            if let mcpmux_core::DomainEvent::ServerUninstalled { server_id, .. } = envelope.event {
+                assert_eq!(server_id, "saved-server");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ServerUninstalled for a row-only removal");
+
+    // Switching a member between include and exclude changes what the set
+    // grants: connected clients must hear about it.
+    let space = "00000000-0000-0000-0000-000000000001";
+    let target = mcpmux_core::domain::FeatureSet::new_custom("Target", space);
+    send(
+        &mut other_write,
+        &mut other_reader,
+        "c4",
+        "feature-sets.save",
+        serde_json::json!({ "feature_set": target }),
+    )
+    .await;
+    let mut modes = mcpmux_core::domain::FeatureSet::new_custom("Modes", space);
+    modes
+        .members
+        .push(mcpmux_core::domain::FeatureSetMember::include_featureset(
+            &modes.id, &target.id,
+        ));
+    send(
+        &mut other_write,
+        &mut other_reader,
+        "c5",
+        "feature-sets.save",
+        serde_json::json!({ "feature_set": modes }),
+    )
+    .await;
+    modes.members[0].mode = mcpmux_core::domain::MemberMode::Exclude;
+    send(
+        &mut other_write,
+        &mut other_reader,
+        "c6",
+        "feature-sets.save",
+        serde_json::json!({ "feature_set": modes }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let envelope: EventEnvelope = read_frame(&mut reader).await.unwrap();
+            if let mcpmux_core::DomainEvent::FeatureSetMembersChanged { feature_set_id, .. } =
+                envelope.event
+            {
+                if feature_set_id == modes.id {
+                    return;
+                }
+            }
+        }
+    })
+    .await
+    .expect("did not receive FeatureSetMembersChanged for a mode switch");
+
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }

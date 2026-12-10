@@ -17,6 +17,10 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::gateway::map_domain_event_to_ui;
 
+/// Emitted when the event stream is (re)established: the UI replaces its
+/// server statuses from `get_server_statuses`.
+pub const STATUSES_RESYNC_CHANNEL: &str = "server-statuses-resync";
+
 /// Subscribe to the daemon's event stream and forward it to the UI.
 ///
 /// The returned task reconnects on its own: the daemon closes the event
@@ -82,9 +86,20 @@ pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedContr
             }
 
             let handler = app_handle.clone();
+            let ready_handle = app_handle.clone();
 
             let result = client
-                .subscribe(move |envelope| {
+                .subscribe_ready(
+                    move || {
+                        // Subscribed: from here no event is missed. Have the
+                        // UI re-read server statuses, which also covers a
+                        // restarted daemon whose flow ids start again below
+                        // the ones the UI holds.
+                        if let Err(e) = ready_handle.emit(STATUSES_RESYNC_CHANNEL, ()) {
+                            tracing::warn!(error = %e, "[DaemonEvents] failed to ask the UI to resync");
+                        }
+                    },
+                    move |envelope| {
                     // As the local bridge does: bring the window forward for
                     // a folder that needs mapping (when the prompt is on)
                     // before the sheet opens, or it opens behind other apps.

@@ -2395,6 +2395,15 @@ async fn servers_remove(
             }
             None => false,
         };
+        if removed {
+            // The row is gone, so its server must not keep serving (the
+            // credentials stay, as the repository's uninstall leaves them).
+            take_down_server(state, space, &p.server_id).await;
+            state.emit(DomainEvent::ServerUninstalled {
+                space_id: space,
+                server_id: p.server_id.clone(),
+            });
+        }
         return Ok(json!({"removed": removed, "server_id": p.server_id, "row_only": true}));
     }
     let installed = find_installed(state, space, &p.server_id).await?;
@@ -4422,7 +4431,19 @@ async fn feature_sets_save(
                         .any(|m| m.member_id == b.member_id)
                 })
                 .count();
-            if added > 0 || removed > 0 || before.auto_include != feature_set.auto_include {
+            // A member switched between include and exclude changes what the
+            // set grants as much as one added or removed.
+            let remoded = feature_set.members.iter().any(|m| {
+                before
+                    .members
+                    .iter()
+                    .any(|b| b.member_id == m.member_id && b.mode != m.mode)
+            });
+            if added > 0
+                || removed > 0
+                || remoded
+                || before.auto_include != feature_set.auto_include
+            {
                 state.emit(DomainEvent::FeatureSetMembersChanged {
                     space_id: space,
                     feature_set_id: feature_set.id.clone(),

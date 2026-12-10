@@ -286,8 +286,20 @@ impl ControlClient {
 
     /// Subscribe to the daemon event stream, invoking `on_event` for each
     /// event until the daemon disconnects or the process is interrupted.
-    pub async fn subscribe<F>(&mut self, mut on_event: F) -> Result<()>
+    pub async fn subscribe<F>(&mut self, on_event: F) -> Result<()>
     where
+        F: FnMut(&EventEnvelope),
+    {
+        self.subscribe_ready(|| {}, on_event).await
+    }
+
+    /// [`subscribe`](Self::subscribe), calling `on_ready` once the daemon
+    /// has acknowledged: from then on no event is missed. A caller that
+    /// re-reads state there sees everything that happened while it was not
+    /// subscribed.
+    pub async fn subscribe_ready<R, F>(&mut self, on_ready: R, mut on_event: F) -> Result<()>
+    where
+        R: FnOnce(),
         F: FnMut(&EventEnvelope),
     {
         let request_id = next_request_id();
@@ -309,6 +321,7 @@ impl ControlClient {
                 .unwrap_or_else(|| "unknown error".to_string());
             bail!("events.subscribe failed: {message}");
         }
+        on_ready();
 
         loop {
             let envelope: EventEnvelope = match read_frame(&mut self.reader).await {

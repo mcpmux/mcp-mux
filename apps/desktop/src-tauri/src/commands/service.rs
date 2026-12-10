@@ -375,6 +375,17 @@ mod imp {
             "no McpMux service was found (expected a launchd agent under ~/Library/LaunchAgents)"
                 .to_string()
         })?;
+        // Start runs only when this app's daemon does not answer. A running
+        // job then serves something else (another data directory, or it is
+        // hung): kickstarting it would do nothing for this app.
+        let label = label_of(&plist);
+        if is_running(&label) {
+            return Err(format!(
+                "the launchd agent {label} is running, but the McpMux daemon this app uses \
+                 does not answer: the agent may serve another data directory. Start mcpmuxd \
+                 for this data directory where it is managed."
+            ));
+        }
         let out = launchctl(&[
             "bootstrap".into(),
             format!("gui/{}", uid()),
@@ -386,8 +397,7 @@ mod imp {
         // `Bootstrap failed: 5` is what an already-loaded agent returns, but
         // also a malformed plist or a missing program. Only the first can be
         // recovered: a loaded job whose process exited (or is throttled) is
-        // started now; kickstart without -k leaves a running one alone.
-        let label = label_of(&plist);
+        // started now.
         if is_loaded(&label) {
             kickstart(&label, false)
         } else {
@@ -696,7 +706,11 @@ mod imp {
     }
 
     pub fn start(data_dir: Option<&Path>, spawn_check: Result<(), String>) -> Result<(), String> {
-        if unit_available() {
+        // Only an idle unit is a way to start this app's daemon (nothing
+        // answers, or `start` would not be here). An active one runs a
+        // daemon that does not answer on this app's socket: it may serve
+        // another data directory, and `systemctl start` would do nothing.
+        if use_unit(DaemonProcess::NotRunning) {
             return unit_command("start");
         }
         spawn_check?;

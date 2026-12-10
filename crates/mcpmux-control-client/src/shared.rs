@@ -142,11 +142,21 @@ impl SharedControlClient {
     where
         F: FnMut(&EventEnvelope),
     {
+        self.subscribe_ready(|| {}, on_event).await
+    }
+
+    /// [`subscribe`](Self::subscribe), calling `on_ready` once the daemon
+    /// has acknowledged the subscription.
+    pub async fn subscribe_ready<R, F>(&self, on_ready: R, on_event: F) -> Result<()>
+    where
+        R: FnOnce(),
+        F: FnMut(&EventEnvelope),
+    {
         // The socket path was already resolved, so pass it as the explicit
         // endpoint: on Windows the daemon expects a Named Pipe path, and on
         // Unix re-resolving against a data dir would be wrong.
         let mut client = dial(&self.socket).await?;
-        client.subscribe(on_event).await
+        client.subscribe_ready(on_ready, on_event).await
     }
 
     /// Take an idle connection, if there is one.

@@ -255,6 +255,10 @@ fn call_timeout(method: Method) -> Duration {
         | Method::RegistrySearch
         | Method::CredentialProfilesSave
         | Method::CredentialProfilesDelete
+        // A private-library change reconnects every server installed from
+        // the definition, one after another.
+        | Method::LibrarySave
+        | Method::LibraryDelete
         | Method::ConfigImport
         | Method::Doctor => SLOW_CALL_TIMEOUT,
         _ => CALL_TIMEOUT,

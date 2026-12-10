@@ -78,11 +78,16 @@ impl SpaceBaseDirRepository for RemoteSpaceBaseDirRepository {
     }
 
     async fn find_space_for_root(&self, root: &str) -> RepoResult<Option<Uuid>> {
-        // Longest-prefix wins, same rule the daemon applies.
+        // The SQLite repository's rule: the longest base dir that contains
+        // `root` on a path-segment boundary (`/work` holds `/work/app`, not
+        // `/work-old`).
+        if root.trim().is_empty() {
+            return Ok(None);
+        }
         let all = self.list_all().await?;
         Ok(all
             .into_iter()
-            .filter(|d| root.starts_with(&d.path))
+            .filter(|d| mcpmux_core::path_is_within(root, &d.path))
             .max_by_key(|d| d.path.len())
             .and_then(|d| Uuid::parse_str(&d.space_id).ok()))
     }

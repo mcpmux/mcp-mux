@@ -1864,15 +1864,18 @@ async fn attach_client_reconnects_after_daemon_restart() {
 /// and secrets the daemon minted must not come back out.
 #[tokio::test]
 async fn attach_mode_writes_keep_ids_members_and_bindings() {
+    use mcpmux_control_client::repositories::space_base_dir::RemoteSpaceBaseDirRepository;
     use mcpmux_control_client::repositories::{
         Remote, RemoteFeatureSetRepository, RemoteInboundMcpClientRepository,
-        RemoteSpaceRepository, RemoteWorkspaceBindingRepository,
+        RemoteInstalledServerRepository, RemoteSpaceRepository, RemoteWorkspaceBindingRepository,
     };
     use mcpmux_control_client::SharedControlClient;
-    use mcpmux_core::domain::{Client, FeatureSet, FeatureSetMember, Space, WorkspaceBinding};
+    use mcpmux_core::domain::{
+        Client, FeatureSet, FeatureSetMember, InstalledServer, Space, WorkspaceBinding,
+    };
     use mcpmux_core::repository::{
-        FeatureSetRepository, InboundMcpClientRepository, SpaceRepository,
-        WorkspaceBindingRepository,
+        FeatureSetRepository, InboundMcpClientRepository, InstalledServerRepository,
+        SpaceBaseDirRepository, SpaceRepository, WorkspaceBindingRepository,
     };
 
     let data_dir = tempfile::tempdir().unwrap();
@@ -1981,6 +1984,85 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
     assert!(clients.list().await.unwrap().iter().any(|c| c.id == row.id));
     clients.delete(&row.id).await.unwrap();
     assert!(clients.get(&row.id).await.unwrap().is_none());
+
+    // ── a one-field server write leaves the other columns alone ─────────
+    let servers = RemoteInstalledServerRepository::new(remote.clone());
+    let mut installed = InstalledServer::new(&space_id, "partial-server");
+    installed
+        .input_values
+        .insert("api_url".to_string(), "https://one.example".to_string());
+    servers.install(&installed).await.unwrap();
+    let stale = servers.get(&installed.id).await.unwrap().unwrap();
+    // Someone else changes the inputs after `stale` was read...
+    let mut newer = stale.input_values.clone();
+    newer.insert("api_url".to_string(), "https://two.example".to_string());
+    servers.update_inputs(&installed.id, newer).await.unwrap();
+    // ...and a writer holding the stale row flips only oauth_connected.
+    let mut flip = stale.clone();
+    flip.oauth_connected = true;
+    let partial = call(
+        &socket,
+        &request_with(
+            "f1",
+            "servers.save",
+            serde_json::json!({"server": flip, "fields": ["oauth_connected"]}),
+        ),
+    )
+    .await;
+    assert!(
+        partial.ok,
+        "partial servers.save failed: {:?}",
+        partial.error
+    );
+    let after = servers.get(&installed.id).await.unwrap().unwrap();
+    assert!(after.oauth_connected);
+    assert_eq!(
+        after.input_values.get("api_url").map(String::as_str),
+        Some("https://two.example"),
+        "a one-field write must not restore the stale inputs"
+    );
+    servers
+        .set_oauth_connected(&installed.id, false)
+        .await
+        .unwrap();
+    assert!(
+        !servers
+            .get(&installed.id)
+            .await
+            .unwrap()
+            .unwrap()
+            .oauth_connected
+    );
+    let unknown = call(
+        &socket,
+        &request_with(
+            "f2",
+            "servers.save",
+            serde_json::json!({"server": flip, "fields": ["enabled"]}),
+        ),
+    )
+    .await;
+    assert!(!unknown.ok, "an unknown field must be refused");
+
+    // ── base dirs match whole path segments ─────────────────────────────
+    let base_dirs = RemoteSpaceBaseDirRepository::new(remote.clone());
+    let app = workspaces.path().join("app");
+    std::fs::create_dir_all(app.join("src")).unwrap();
+    std::fs::create_dir_all(workspaces.path().join("app-old")).unwrap();
+    let app_str = app.to_string_lossy().to_string();
+    let added = base_dirs.add(&space.id, &app_str).await.unwrap();
+    let inside = format!("{}/src", added.path);
+    let sibling = format!("{}-old", added.path);
+    assert_eq!(
+        base_dirs.find_space_for_root(&inside).await.unwrap(),
+        Some(space.id)
+    );
+    assert_eq!(
+        base_dirs.find_space_for_root(&sibling).await.unwrap(),
+        None,
+        "a sibling folder sharing a name prefix is not inside the base dir"
+    );
+    assert_eq!(base_dirs.find_space_for_root("").await.unwrap(), None);
 
     // ── OAuth tokens go in but never come back out ──────────────────────
     let token = serde_json::json!({

@@ -992,6 +992,21 @@ pub struct ServersGetParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServersSaveParams {
     pub server: mcpmux_core::domain::InstalledServer,
+    /// When set, write only these columns of the existing row (see
+    /// [`server_fields`]) and leave the rest as the daemon has them, so a
+    /// one-field change cannot undo a concurrent change to another field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// Column names `servers.save` accepts in `fields`.
+pub mod server_fields {
+    /// `oauth_connected`.
+    pub const OAUTH_CONNECTED: &str = "oauth_connected";
+    /// `input_values`.
+    pub const INPUT_VALUES: &str = "input_values";
+    /// `server_name` and `cached_definition`, written together.
+    pub const CACHED_DEFINITION: &str = "cached_definition";
 }
 
 /// `registry.list` lists the catalog available to install. `query` and

@@ -52,6 +52,28 @@ fn check_args(args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Make sure every Space has its built-in FeatureSets. Idempotent; a
+/// failure is logged and does not stop the daemon.
+async fn backfill_builtin_feature_sets(runtime: &mcpmux_runtime::Runtime) {
+    let spaces = match runtime.repositories.space.list().await {
+        Ok(spaces) => spaces,
+        Err(e) => {
+            warn!(error = %e, "[mcpmuxd] cannot list Spaces to backfill FeatureSets");
+            return;
+        }
+    };
+    for space in &spaces {
+        if let Err(e) = runtime
+            .repositories
+            .feature_set
+            .ensure_builtin_for_space(&space.id.to_string())
+            .await
+        {
+            warn!(space_id = %space.id, error = %e, "[mcpmuxd] FeatureSet backfill failed");
+        }
+    }
+}
+
 async fn run(args: Args) -> anyhow::Result<()> {
     let _log_guard = init_logging(&args);
     check_args(&args)?;
@@ -97,6 +119,11 @@ async fn run(args: Args) -> anyhow::Result<()> {
         logs_dir = %runtime.logs_dir.display(),
         "mcpmuxd runtime ready"
     );
+
+    // Spaces created before the Starter FeatureSet existed get one now, as
+    // the desktop does when it owns the data directory. An attached desktop
+    // cannot do it for the daemon.
+    backfill_builtin_feature_sets(&runtime).await;
 
     let bind_host = "127.0.0.1";
     let preferred_port = match args.port {

@@ -12,7 +12,9 @@
 //! in-memory state, so the desktop and the daemon keep one source of truth.
 
 use async_trait::async_trait;
-use mcpmux_control::{Method, ServersRemoveParams, ServersSaveParams, ServersTargetParams};
+use mcpmux_control::{
+    server_fields, Method, ServersRemoveParams, ServersSaveParams, ServersTargetParams,
+};
 use mcpmux_core::domain::InstalledServer;
 use mcpmux_core::repository::{InstalledServerRepository, RepoResult};
 use uuid::Uuid;
@@ -105,6 +107,7 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
                 Method::ServersSave,
                 ServersSaveParams {
                     server: server.clone(),
+                    fields: Vec::new(),
                 },
             )
             .await?;
@@ -119,6 +122,7 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
                 Method::ServersSave,
                 ServersSaveParams {
                     server: server.clone(),
+                    fields: Vec::new(),
                 },
             )
             .await?;
@@ -194,7 +198,8 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
             .await?
             .ok_or_else(|| anyhow::anyhow!("installed server {} not found", id))?;
         server.oauth_connected = connected;
-        self.update(&server).await
+        self.save_fields(&server, &[server_fields::OAUTH_CONNECTED])
+            .await
     }
 
     async fn update_inputs(
@@ -207,7 +212,8 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
             .await?
             .ok_or_else(|| anyhow::anyhow!("installed server {} not found", id))?;
         server.input_values = input_values;
-        self.update(&server).await
+        self.save_fields(&server, &[server_fields::INPUT_VALUES])
+            .await
     }
 
     async fn update_cached_definition(
@@ -222,7 +228,28 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
             .ok_or_else(|| anyhow::anyhow!("installed server {} not found", id))?;
         server.server_name = server_name;
         server.cached_definition = cached_definition;
-        self.update(&server).await
+        self.save_fields(&server, &[server_fields::CACHED_DEFINITION])
+            .await
+    }
+}
+
+impl RemoteInstalledServerRepository {
+    /// Write only `fields` of `server`: the daemon leaves every other column
+    /// as it has it, so this cannot undo a concurrent change (an OAuth flow
+    /// completing, the CLI disabling the server) made since `server` was read.
+    async fn save_fields(&self, server: &InstalledServer, fields: &[&str]) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .remote
+            .client()
+            .call(
+                Method::ServersSave,
+                ServersSaveParams {
+                    server: server.clone(),
+                    fields: fields.iter().map(|f| f.to_string()).collect(),
+                },
+            )
+            .await?;
+        Ok(())
     }
 }
 

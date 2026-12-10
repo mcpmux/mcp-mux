@@ -2218,18 +2218,63 @@ async fn servers_save(
     state: &ControlState,
     p: ServersSaveParams,
 ) -> Result<serde_json::Value, ApiError> {
+    use mcpmux_control::server_fields;
+
     let repo = &state.runtime.repositories.installed_server;
     let existing = repo.get(&p.server.id).await?;
 
-    match existing {
-        Some(_) => repo
-            .update(&p.server)
-            .await
-            .map_err(|e| ApiError::conflict(e.to_string()))?,
-        None => repo
-            .install(&p.server)
-            .await
-            .map_err(|e| ApiError::conflict(e.to_string()))?,
+    if !p.fields.is_empty() {
+        // A partial write: only the named columns, each with its own
+        // single-column update, so concurrent writes to other columns stay.
+        if let Some(bad) = p.fields.iter().find(|f| {
+            ![
+                server_fields::OAUTH_CONNECTED,
+                server_fields::INPUT_VALUES,
+                server_fields::CACHED_DEFINITION,
+            ]
+            .contains(&f.as_str())
+        }) {
+            return Err(ApiError::invalid(format!(
+                "servers.save cannot write field '{bad}'"
+            )));
+        }
+        if existing.is_none() {
+            return Err(ApiError::not_found(format!(
+                "installed server {} not found",
+                p.server.id
+            )));
+        }
+        for field in &p.fields {
+            match field.as_str() {
+                server_fields::OAUTH_CONNECTED => {
+                    repo.set_oauth_connected(&p.server.id, p.server.oauth_connected)
+                        .await?
+                }
+                server_fields::INPUT_VALUES => {
+                    repo.update_inputs(&p.server.id, p.server.input_values.clone())
+                        .await?
+                }
+                _ => {
+                    repo.update_cached_definition(
+                        &p.server.id,
+                        p.server.server_name.clone(),
+                        p.server.cached_definition.clone(),
+                    )
+                    .await?
+                }
+            }
+        }
+    } else {
+        match existing {
+            Some(_) => repo
+                .update(&p.server)
+                .await
+                .map_err(|e| ApiError::conflict(e.to_string()))?,
+            None => repo
+                .install(&p.server)
+                .await
+                .map_err(|e| ApiError::conflict(e.to_string()))?,
+        }
     }
 
     let space_id = Uuid::parse_str(&p.server.space_id)

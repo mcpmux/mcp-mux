@@ -235,6 +235,11 @@ pub async fn find_prior_credential(
     server_id: String,
     input_ids: Option<Vec<String>>,
 ) -> Result<Option<PriorCredentialSummary>, String> {
+    // Attached, the values cannot be copied (see get_prior_credential_values),
+    // so do not offer to.
+    if state.is_attached() {
+        return Ok(None);
+    }
     find_prior(
         &*state.installed_server_repository,
         state.space_service().repository().as_ref(),
@@ -258,6 +263,17 @@ pub async fn get_prior_credential_values(
     server_id: String,
     input_ids: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
+    // Attached, secrets stay in the daemon: reads return a placeholder that
+    // only stands for the value stored for that same server, so it cannot be
+    // copied into another Space.
+    if state.is_attached() {
+        return Err(
+            "Reusing saved values from another Space is not available while McpMux is \
+             attached to the mcpmuxd daemon: stored secrets stay in the daemon. Enter the \
+             values instead."
+                .to_string(),
+        );
+    }
     get_prior(
         &*state.installed_server_repository,
         &source_space_id,

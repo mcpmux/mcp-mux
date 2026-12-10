@@ -1868,19 +1868,16 @@ pub async fn disconnect_server(
             .control_client()
             .ok_or_else(|| "not attached to a daemon".to_string())?;
         if logout.unwrap_or(false) {
-            for credential_type in ["access_token", "refresh_token"] {
-                client
-                    .call_typed::<serde_json::Value>(
-                        mcpmux_control::Method::CredentialsDelete,
-                        mcpmux_control::CredentialsDeleteParams {
-                            space_id: space_id.clone(),
-                            server_id: server_id.clone(),
-                            credential_type: credential_type.to_string(),
-                        },
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-            }
+            client
+                .call_typed::<serde_json::Value>(
+                    mcpmux_control::Method::CredentialsClearTokens,
+                    mcpmux_control::CredentialsClearTokensParams {
+                        space_id: space_id.clone(),
+                        server_id: server_id.clone(),
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
         }
         // An OAuth server goes to auth_required, any other to disconnected.
         client

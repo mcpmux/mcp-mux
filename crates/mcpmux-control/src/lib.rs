@@ -1351,6 +1351,17 @@ pub struct DaemonStatus {
 /// reports a lower value, rather than failing later with `unknown_method`.
 pub const ATTACH_API_VERSION: u32 = 1;
 
+/// What reads put in place of a stored secret: an installed server's secret
+/// input values (`servers.get`, `servers.list-full`) and every credential
+/// profile value (`credential-profiles.get`).
+///
+/// Secrets stay in the daemon, as OAuth tokens do. A write that sends this
+/// value back for a key keeps what is stored for it; a write that sends it
+/// with nothing stored behind it, or text that merely contains it (someone
+/// typed into a masked field), is refused.
+pub const REDACTED_SECRET: &str =
+    "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
 /// Deserialize a field where "absent" and "null" mean different things:
 /// absent → `None` (via `#[serde(default)]`), `null` → `Some(None)`,
 /// a value → `Some(Some(value))`. Serde's default maps `null` to `None`.

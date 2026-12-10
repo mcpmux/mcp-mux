@@ -1617,7 +1617,61 @@ async fn attached_desktop_methods_are_served_by_the_daemon() {
     );
     let profile_data = profile_get.data.unwrap();
     let profile_row = profile_data.get("profile").unwrap_or(&profile_data);
-    assert_eq!(profile_row["values"]["api_key"], "secret-value");
+    // Profile values are secrets and stay in the daemon: a read shows that a
+    // value is stored, not the value.
+    assert_eq!(
+        profile_row["values"]["api_key"],
+        mcpmux_control::REDACTED_SECRET
+    );
+    assert!(!profile_data.to_string().contains("secret-value"));
+
+    // Saving the profile as read keeps the stored value...
+    let resave = call(
+        &socket,
+        &request_with(
+            "c4b",
+            "credential-profiles.save",
+            serde_json::json!({ "profile": profile_row }),
+        ),
+    )
+    .await;
+    assert!(
+        resave.ok,
+        "re-saving a redacted profile failed: {:?}",
+        resave.error
+    );
+    // ...but a new profile cannot be made of placeholders, and a value typed
+    // onto the placeholder is refused rather than stored.
+    let mut fresh = profile_row.clone();
+    fresh["id"] = serde_json::json!("33333333-3333-3333-3333-333333333333");
+    let refused = call(
+        &socket,
+        &request_with(
+            "c4c",
+            "credential-profiles.save",
+            serde_json::json!({ "profile": fresh }),
+        ),
+    )
+    .await;
+    assert!(
+        !refused.ok,
+        "a placeholder with nothing stored must be refused"
+    );
+    let mut typed = profile_row.clone();
+    typed["values"]["api_key"] = serde_json::json!(format!("{}x", mcpmux_control::REDACTED_SECRET));
+    let refused = call(
+        &socket,
+        &request_with(
+            "c4d",
+            "credential-profiles.save",
+            serde_json::json!({ "profile": typed }),
+        ),
+    )
+    .await;
+    assert!(
+        !refused.ok,
+        "a value typed onto the placeholder must be refused"
+    );
 
     // ── servers (full view) ──────────────────────────────────────────────
     let full = call(
@@ -1987,10 +2041,27 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
 
     // ── a one-field server write leaves the other columns alone ─────────
     let servers = RemoteInstalledServerRepository::new(remote.clone());
-    let mut installed = InstalledServer::new(&space_id, "partial-server");
+    let definition: mcpmux_core::ServerDefinition = serde_json::from_value(serde_json::json!({
+        "id": "partial-server",
+        "name": "Partial",
+        "transport": {
+            "type": "stdio",
+            "command": "echo",
+            "metadata": {"inputs": [
+                {"id": "api_url", "label": "URL", "secret": false},
+                {"id": "api_key", "label": "Key", "secret": true}
+            ]}
+        }
+    }))
+    .unwrap();
+    let mut installed =
+        InstalledServer::new(&space_id, "partial-server").with_definition(&definition);
     installed
         .input_values
         .insert("api_url".to_string(), "https://one.example".to_string());
+    installed
+        .input_values
+        .insert("api_key".to_string(), "sk-e2e-secret".to_string());
     servers.install(&installed).await.unwrap();
     let stale = servers.get(&installed.id).await.unwrap().unwrap();
     // Someone else changes the inputs after `stale` was read...
@@ -2032,6 +2103,33 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
             .unwrap()
             .unwrap()
             .oauth_connected
+    );
+
+    // Secret inputs never come back out; declared plain inputs do.
+    let read = servers.get(&installed.id).await.unwrap().unwrap();
+    assert_eq!(
+        read.input_values.get("api_key").map(String::as_str),
+        Some(mcpmux_control::REDACTED_SECRET)
+    );
+    let full = call(
+        &socket,
+        &request_with(
+            "r1",
+            "servers.list-full",
+            serde_json::json!({ "space_id": space_id }),
+        ),
+    )
+    .await;
+    assert!(!full.data.unwrap().to_string().contains("sk-e2e-secret"));
+    // Writing the redacted row back keeps the secret, and placeholders
+    // cannot seed a new row.
+    servers.update(&read).await.unwrap();
+    let mut copy = read.clone();
+    copy.id = uuid::Uuid::new_v4();
+    copy.server_id = "copied-server".to_string();
+    assert!(
+        servers.install(&copy).await.is_err(),
+        "placeholders cannot seed a new row"
     );
     let unknown = call(
         &socket,

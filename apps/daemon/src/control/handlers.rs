@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use mcpmux_control::REDACTED_SECRET;
 use mcpmux_control::{
     codes, AuthUrlResponse, BaseDirsAddParams, BaseDirsListParams, BaseDirsRemoveParams,
     BuiltinConfigGetParams, BuiltinConfigSetServerParams, BuiltinConfigSetToolParams,
@@ -1614,9 +1615,11 @@ async fn servers_add(
         return Err(ApiError::conflict(mcpmux_core::DEFINITION_CHANGED));
     }
 
+    let mut inputs = p.inputs;
+    restore_redacted(&mut inputs, None, "input")?;
     let installed = state
         .server_app_service()
-        .install(space, &p.server_id, &definition, p.inputs)
+        .install(space, &p.server_id, &definition, inputs)
         .await
         .map_err(|e| ApiError::conflict(e.to_string()))?;
 
@@ -1881,7 +1884,9 @@ async fn servers_create(
     for m in &moved {
         combined_inputs.extend(m.values.clone());
     }
-    for (k, v) in p.inputs {
+    let mut create_inputs = p.inputs;
+    restore_redacted(&mut create_inputs, None, "input")?;
+    for (k, v) in create_inputs {
         if combined_inputs.contains_key(&k) {
             if let Some(ref bak) = backup {
                 let _ = std::fs::remove_file(bak);
@@ -2034,7 +2039,11 @@ async fn servers_configure(
     // `update_config` replaces whole maps, so merge the caller's changes
     // into the stored values first: a partial file must not erase keys
     // (e.g. a stored API key) it does not mention.
-    let inputs = merge_settings(installed.input_values.clone(), p.inputs);
+    let mut input_changes = p.inputs;
+    if let Some(changes) = input_changes.as_mut() {
+        restore_redacted_changes(changes, &installed.input_values)?;
+    }
+    let inputs = merge_settings(installed.input_values.clone(), input_changes);
     let env = p
         .env
         .map(|changes| merge_settings(installed.env_overrides.clone(), Some(changes)));
@@ -2057,6 +2066,88 @@ async fn servers_configure(
 
 /// Apply key-level changes to a stored map: `Some(value)` sets the key,
 /// `None` removes it, unmentioned keys are kept.
+/// The input ids of `server` whose values are secrets: those its definition
+/// marks secret, and any value it holds for an input the definition does not
+/// declare (literal values moved out of an imported config can be keys).
+fn secret_input_ids(server: &mcpmux_core::InstalledServer) -> std::collections::HashSet<String> {
+    let declared: HashMap<String, bool> = server
+        .get_definition()
+        .map(|d| {
+            d.transport
+                .metadata()
+                .inputs
+                .iter()
+                .map(|input| (input.id.clone(), input.secret))
+                .collect()
+        })
+        .unwrap_or_default();
+    server
+        .input_values
+        .keys()
+        .filter(|id| declared.get(*id).copied().unwrap_or(true))
+        .cloned()
+        .collect()
+}
+
+/// `server` as reads return it: secret input values replaced by
+/// [`REDACTED_SECRET`].
+fn redact_server_secrets(mut server: mcpmux_core::InstalledServer) -> mcpmux_core::InstalledServer {
+    let secret = secret_input_ids(&server);
+    for (id, value) in server.input_values.iter_mut() {
+        if secret.contains(id) && !value.is_empty() {
+            *value = REDACTED_SECRET.to_string();
+        }
+    }
+    server
+}
+
+/// Put the stored value back wherever `incoming` carries the redaction
+/// placeholder, as a read handed it out. A placeholder with nothing stored
+/// behind it, or a value that merely contains it, is refused rather than
+/// stored as the secret.
+fn restore_redacted(
+    incoming: &mut HashMap<String, String>,
+    stored: Option<&HashMap<String, String>>,
+    what: &str,
+) -> Result<(), ApiError> {
+    for (key, value) in incoming.iter_mut() {
+        if value == REDACTED_SECRET {
+            match stored.and_then(|s| s.get(key)) {
+                Some(kept) => *value = kept.clone(),
+                None => {
+                    return Err(ApiError::invalid(format!(
+                        "{what} '{key}' holds the redaction placeholder and nothing is stored \
+                         for it; enter the value"
+                    )))
+                }
+            }
+        } else if value.contains(REDACTED_SECRET) {
+            return Err(ApiError::invalid(format!(
+                "{what} '{key}' contains the redaction placeholder; clear the field and enter \
+                 the whole value"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// [`restore_redacted`] for `servers.configure`'s changes, where `None`
+/// removes a key.
+fn restore_redacted_changes(
+    changes: &mut HashMap<String, Option<String>>,
+    stored: &HashMap<String, String>,
+) -> Result<(), ApiError> {
+    let mut values: HashMap<String, String> = changes
+        .iter()
+        .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
+        .collect();
+    restore_redacted(&mut values, Some(stored), "input")?;
+    for (key, value) in values {
+        changes.insert(key, Some(value));
+    }
+    Ok(())
+}
+
 fn merge_settings(
     mut current: HashMap<String, String>,
     changes: Option<HashMap<String, Option<String>>>,
@@ -2244,7 +2335,7 @@ async fn servers_list_full(
         }
         None => state.runtime.repositories.installed_server.list().await?,
     };
-
+    let rows: Vec<_> = rows.into_iter().map(redact_server_secrets).collect();
     Ok(serde_json::to_value(rows).expect("InstalledServer is serializable"))
 }
 
@@ -2261,7 +2352,8 @@ async fn servers_get(
         .get(&id)
         .await?
         .ok_or_else(|| ApiError::not_found(format!("installed server {} not found", p.id)))?;
-    Ok(serde_json::to_value(server).expect("InstalledServer is serializable"))
+    Ok(serde_json::to_value(redact_server_secrets(server))
+        .expect("InstalledServer is serializable"))
 }
 
 /// `servers.save` creates or replaces one row.
@@ -2277,6 +2369,13 @@ async fn servers_save(
 
     let repo = &state.runtime.repositories.installed_server;
     let existing = repo.get(&p.server.id).await?;
+    let mut p = p;
+    // Reads redact secret inputs; a row sent back keeps what is stored.
+    restore_redacted(
+        &mut p.server.input_values,
+        existing.as_ref().map(|e| &e.input_values),
+        "input",
+    )?;
 
     if !p.fields.is_empty() {
         // A partial write: only the named columns, each with its own
@@ -3613,7 +3712,16 @@ async fn credential_profiles_get(
         .credential_profile
         .get(&id)
         .await
-        .map_err(|e| ApiError::internal(e.to_string()))?;
+        .map_err(|e| ApiError::internal(e.to_string()))?
+        .map(|mut profile| {
+            // Every profile value is a secret: that is what profiles hold.
+            for value in profile.values.values_mut() {
+                if !value.is_empty() {
+                    *value = REDACTED_SECRET.to_string();
+                }
+            }
+            profile
+        });
     Ok(json!({"profile": profile}))
 }
 
@@ -3624,8 +3732,20 @@ async fn credential_profiles_get(
 /// or taken down when a required key is gone.
 async fn credential_profiles_save(
     state: &Arc<ControlState>,
-    p: CredentialProfilesSaveParams,
+    mut p: CredentialProfilesSaveParams,
 ) -> Result<serde_json::Value, ApiError> {
+    let stored = state
+        .runtime
+        .repositories
+        .credential_profile
+        .get(&p.profile.id)
+        .await
+        .map_err(|e| ApiError::internal(e.to_string()))?;
+    restore_redacted(
+        &mut p.profile.values,
+        stored.as_ref().map(|s| &s.values),
+        "credential profile value",
+    )?;
     state
         .runtime
         .repositories
@@ -4482,5 +4602,84 @@ mod custom_server_validation_tests {
             validate_custom_server_params(&upper_scheme).unwrap(),
             "upper-url"
         );
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::*;
+
+    fn server_with_inputs() -> mcpmux_core::InstalledServer {
+        let definition: mcpmux_core::ServerDefinition = serde_json::from_value(json!({
+            "id": "redact",
+            "name": "Redact",
+            "transport": {
+                "type": "stdio",
+                "command": "echo",
+                "metadata": {"inputs": [
+                    {"id": "api_url", "label": "URL", "secret": false},
+                    {"id": "api_key", "label": "Key", "secret": true}
+                ]}
+            }
+        }))
+        .unwrap();
+        let mut server =
+            mcpmux_core::InstalledServer::new("00000000-0000-0000-0000-000000000001", "redact")
+                .with_definition(&definition);
+        server.input_values = HashMap::from([
+            ("api_url".to_string(), "https://example.com".to_string()),
+            ("api_key".to_string(), "sk-live".to_string()),
+            ("undeclared".to_string(), "literal-secret".to_string()),
+            ("empty_key".to_string(), String::new()),
+        ]);
+        server
+    }
+
+    #[test]
+    fn reads_hide_secret_and_undeclared_inputs_only() {
+        let redacted = redact_server_secrets(server_with_inputs());
+        assert_eq!(redacted.input_values["api_url"], "https://example.com");
+        assert_eq!(redacted.input_values["api_key"], REDACTED_SECRET);
+        assert_eq!(redacted.input_values["undeclared"], REDACTED_SECRET);
+        // Nothing to hide: an empty value stays empty, so "not set" shows.
+        assert_eq!(redacted.input_values["empty_key"], "");
+    }
+
+    #[test]
+    fn a_redacted_row_sent_back_keeps_the_stored_values() {
+        let stored = server_with_inputs();
+        let mut incoming = redact_server_secrets(stored.clone()).input_values;
+        incoming.insert("api_url".to_string(), "https://changed.example".to_string());
+        restore_redacted(&mut incoming, Some(&stored.input_values), "input").unwrap();
+        assert_eq!(incoming["api_key"], "sk-live");
+        assert_eq!(incoming["undeclared"], "literal-secret");
+        assert_eq!(incoming["api_url"], "https://changed.example");
+    }
+
+    #[test]
+    fn a_placeholder_without_a_stored_value_is_refused() {
+        let mut incoming = HashMap::from([("api_key".to_string(), REDACTED_SECRET.to_string())]);
+        assert!(restore_redacted(&mut incoming, None, "input").is_err());
+        let stored = HashMap::from([("other".to_string(), "x".to_string())]);
+        assert!(restore_redacted(&mut incoming, Some(&stored), "input").is_err());
+    }
+
+    #[test]
+    fn a_value_typed_onto_the_placeholder_is_refused() {
+        let stored = HashMap::from([("api_key".to_string(), "sk-live".to_string())]);
+        let mut incoming = HashMap::from([("api_key".to_string(), format!("{REDACTED_SECRET}x"))]);
+        assert!(restore_redacted(&mut incoming, Some(&stored), "input").is_err());
+    }
+
+    #[test]
+    fn configure_changes_restore_and_keep_removals() {
+        let stored = HashMap::from([("api_key".to_string(), "sk-live".to_string())]);
+        let mut changes = HashMap::from([
+            ("api_key".to_string(), Some(REDACTED_SECRET.to_string())),
+            ("gone".to_string(), None),
+        ]);
+        restore_redacted_changes(&mut changes, &stored).unwrap();
+        assert_eq!(changes["api_key"].as_deref(), Some("sk-live"));
+        assert_eq!(changes["gone"], None);
     }
 }

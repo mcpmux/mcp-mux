@@ -354,6 +354,61 @@ describe('OAuthClientCredentialsModal', () => {
     expect(secretInput.disabled).toBe(true);
   });
 
+  it('leaving auth method none keeps the saved secret unless its removal was chosen before', async () => {
+    const existingInfo: ServerOAuthClientInfo = {
+      ...baseInfo,
+      userConfigured: true,
+      clientId: 'hs-existing-id',
+      hasClientSecret: true,
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_server_oauth_client') return existingInfo;
+      if (cmd === 'set_server_oauth_client') return existingInfo;
+      return undefined;
+    });
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    const methodSelect = await screen.findByTestId('oauth-auth-method-select');
+    const clearCheckbox = screen.getByTestId('oauth-clear-secret-checkbox') as HTMLInputElement;
+
+    // Trying 'none' and going back to Automatic keeps the saved secret
+    fireEvent.change(methodSelect, { target: { value: 'none' } });
+    expect(clearCheckbox.checked).toBe(true);
+    fireEvent.change(methodSelect, { target: { value: 'auto' } });
+    expect(clearCheckbox.checked).toBe(false);
+
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        'set_server_oauth_client',
+        expect.objectContaining({
+          request: expect.objectContaining({
+            clearClientSecret: false,
+            tokenEndpointAuthMethod: 'auto',
+          }),
+        })
+      )
+    );
+
+    // A removal chosen before trying 'none' stays chosen
+    fireEvent.click(clearCheckbox);
+    expect(clearCheckbox.checked).toBe(true);
+    fireEvent.change(methodSelect, { target: { value: 'none' } });
+    fireEvent.change(methodSelect, { target: { value: 'auto' } });
+    expect(clearCheckbox.checked).toBe(true);
+  });
+
   it('rejects whitespace-only secret and incompatible auth method combinations before backend call', async () => {
     invokeMock.mockResolvedValueOnce(baseInfo);
 

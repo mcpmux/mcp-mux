@@ -70,6 +70,9 @@ export function OAuthClientCredentialsModal({
   const [clientSecret, setClientSecret] = useState('');
   const [showSecret, setShowSecret] = useState(false);
   const [clearSecret, setClearSecret] = useState(false);
+  // What "Remove saved client secret" was before choosing 'none' checked it,
+  // so leaving 'none' gives it back (null: 'none' didn't check it).
+  const clearSecretBeforeNoneRef = useRef<boolean | null>(null);
   const [authMethod, setAuthMethod] = useState<TokenEndpointAuthMethod>('auto');
   const [redirectHost, setRedirectHost] = useState<OAuthRedirectHost>('localhost');
   const [scopes, setScopes] = useState('');
@@ -114,6 +117,7 @@ export function OAuthClientCredentialsModal({
     setClientSecret('');
     setShowSecret(false);
     setClearSecret(false);
+    clearSecretBeforeNoneRef.current = null;
     setAuthMethod('auto');
     setRedirectHost('localhost');
     setScopes('');
@@ -137,6 +141,7 @@ export function OAuthClientCredentialsModal({
         }
         setClientSecret('');
         setClearSecret(false);
+        clearSecretBeforeNoneRef.current = null;
       })
       .catch((err) => {
         if (!active) return;
@@ -580,12 +585,24 @@ export function OAuthClientCredentialsModal({
                   value={authMethod}
                   onChange={(e) => {
                     const next = e.target.value as TokenEndpointAuthMethod;
+                    const previous = authMethod;
                     setAuthMethod(next);
                     if (next === 'none') {
                       setClientSecret('');
-                      if (info?.userConfigured && info.hasClientSecret) {
+                      if (
+                        info?.userConfigured &&
+                        info.hasClientSecret &&
+                        clearSecretBeforeNoneRef.current === null
+                      ) {
+                        clearSecretBeforeNoneRef.current = clearSecret;
                         setClearSecret(true);
                       }
+                    } else if (previous === 'none' && clearSecretBeforeNoneRef.current !== null) {
+                      // 'none' removed the saved secret only for itself: leaving
+                      // it keeps the secret again, unless removal was chosen
+                      // before.
+                      setClearSecret(clearSecretBeforeNoneRef.current);
+                      clearSecretBeforeNoneRef.current = null;
                     }
                     if (error) setError(null);
                   }}

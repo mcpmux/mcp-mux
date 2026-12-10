@@ -1345,6 +1345,10 @@ pub struct DaemonStatus {
     /// (`--public-base-url`), when one is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_base_url: Option<String>,
+    /// The port comes from `--port`, so the `gateway.port` setting does not
+    /// apply until the daemon is started without it.
+    #[serde(default)]
+    pub port_pinned: bool,
 }
 
 /// Level of the management surface a desktop app needs to attach to a daemon.

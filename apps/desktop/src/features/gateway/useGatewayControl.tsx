@@ -47,9 +47,9 @@ export function useGatewayControl() {
   ): Promise<GatewayStartOutcome> => {
     // Attached: the gateway is the daemon's. Its port is in use by the daemon
     // itself, so the free-port probe would wrongly prompt. Start/restart the
-    // service directly.
+    // service directly; without a service to control, the backend says so.
     const svc = await getServiceStatus().catch(() => null);
-    if (svc?.attached && svc.configured) {
+    if (svc?.attached) {
       const url = await invoker(false);
       return {
         status: 'started',

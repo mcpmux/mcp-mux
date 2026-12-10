@@ -1345,6 +1345,7 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
             port
         ));
     }
+    refuse_pinned_daemon_port(&app_state).await?;
 
     app_state
         .gateway_port_service()
@@ -1361,6 +1362,7 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
 /// is in use).
 #[tauri::command]
 pub async fn reset_gateway_port(app_state: State<'_, AppState>) -> Result<(), String> {
+    refuse_pinned_daemon_port(&app_state).await?;
     app_state
         .gateway_port_service()
         .clear_persisted_port()
@@ -1389,6 +1391,20 @@ pub async fn get_gateway_auth_disabled(app_state: State<'_, AppState>) -> Result
             .map(|status| status.auth_disabled);
     }
     Ok(load_gateway_auth_disabled(&app_state).await)
+}
+
+/// Attached to a daemon started with `--port`, the saved port would never
+/// apply: every restart keeps the flag. Refuse instead of saving it.
+async fn refuse_pinned_daemon_port(app_state: &AppState) -> Result<(), String> {
+    if !app_state.is_attached() {
+        return Ok(());
+    }
+    // A daemon that does not answer cannot say; the setting is then saved
+    // and applies if it starts without --port.
+    match daemon_gateway_status(app_state).await {
+        Ok(status) if status.port_pinned => Err(attached_flag_only("its port", "--port")),
+        _ => Ok(()),
+    }
 }
 
 /// The daemon takes its exposure settings from its command line, not from

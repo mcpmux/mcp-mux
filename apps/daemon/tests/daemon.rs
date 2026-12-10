@@ -245,6 +245,9 @@ async fn control_socket_answers_ping_and_status() {
     let data = status.data.unwrap();
     assert_eq!(data["port"], port);
     assert_eq!(data["pid"], child.id());
+    // Started with --port: a saved port would not apply.
+    assert_eq!(data["port_pinned"], true);
+    assert!(data.get("public_base_url").is_none());
 
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
@@ -2195,6 +2198,46 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
         "argument override lost: {export}"
     );
     servers.set_enabled(&installed.id, false).await.unwrap();
+
+    // A flag-only write carries a stale copy of the other columns: an env
+    // placeholder whose key was removed meanwhile must not fail it.
+    let removed = call(
+        &socket,
+        &request_with(
+            "r3",
+            "servers.configure",
+            serde_json::json!({
+                "server_id": "partial-server",
+                "space_id": space_id,
+                "env": {"EXTRA_KEY": null},
+            }),
+        ),
+    )
+    .await;
+    assert!(removed.ok, "servers.configure failed: {:?}", removed.error);
+    let flag_only = call(
+        &socket,
+        &request_with(
+            "r4",
+            "servers.save",
+            serde_json::json!({ "server": read, "fields": ["enabled"] }),
+        ),
+    )
+    .await;
+    assert!(
+        flag_only.ok,
+        "a flag-only save must not check other columns: {:?}",
+        flag_only.error
+    );
+    let whole_row = call(
+        &socket,
+        &request_with("r5", "servers.save", serde_json::json!({ "server": read })),
+    )
+    .await;
+    assert!(
+        !whole_row.ok,
+        "a whole-row save of the stale placeholder has nothing to restore"
+    );
     let mut copy = read.clone();
     copy.id = uuid::Uuid::new_v4();
     copy.server_id = "copied-server".to_string();

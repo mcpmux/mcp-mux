@@ -400,30 +400,35 @@ pub async fn import_space_custom_server(
     // or sit unencrypted in the shared library file.
     let extracted_inputs = mcpmux_core::move_definition_literals_to_inputs(&mut definition);
 
-    let saved = state
-        .server_discovery()
-        .private_library()
-        .save(definition)
-        .await
-        .map_err(|e| e.to_string())?;
+    // Attached, the daemon owns private-library.json: it saves (under its
+    // own write lock, which other daemon-side saves share) and reloads its
+    // catalog. Writing the file from this process too could drop a
+    // concurrent save.
+    let saved = match state.control_client() {
+        Some(client) => {
+            let result: SavePrivateServerResult = client
+                .call_typed(
+                    mcpmux_control::Method::LibrarySave,
+                    mcpmux_control::LibrarySaveParams {
+                        definition,
+                        propagate: false,
+                    },
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            result.definition
+        }
+        None => state
+            .server_discovery()
+            .private_library()
+            .save(definition)
+            .await
+            .map_err(|e| e.to_string())?,
+    };
 
     // Reload immediately after persisting so partial errors below cannot leave
     // discovery out of sync with disk.
     state.server_discovery().reload_private_library().await;
-    // Attached: the daemon's catalog must see the new definition too. Saving
-    // the same definition through it rewrites the file unchanged and reloads.
-    if let Some(client) = state.control_client() {
-        client
-            .call(
-                mcpmux_control::Method::LibrarySave,
-                mcpmux_control::LibrarySaveParams {
-                    definition: saved.clone(),
-                    propagate: false,
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
-    }
 
     let mut linked_space_id = None;
     let mut propagated_spaces = Vec::new();

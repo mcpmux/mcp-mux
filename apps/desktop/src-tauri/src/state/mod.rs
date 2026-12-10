@@ -146,9 +146,12 @@ impl AppState {
         socket: Option<&Path>,
         status: Option<&mcpmux_control::DaemonStatus>,
     ) -> anyhow::Result<Self> {
+        // The daemon's own spelling wins: it stored rows (UserConfig sources)
+        // under it, and they are matched by exact path. A relative or
+        // differently spelled MCPMUX_ATTACH value would miss them.
         let resolved_data_dir = match (data_dir, status) {
-            (Some(dir), _) => dir.to_path_buf(),
-            (None, Some(status)) => PathBuf::from(&status.data_dir),
+            (_, Some(status)) => PathBuf::from(&status.data_dir),
+            (Some(dir), None) => dir.to_path_buf(),
             (None, None) => match std::env::var_os("MCPMUX_DATA_DIR") {
                 Some(dir) => PathBuf::from(dir),
                 // Only a socket was named and the daemon is not answering. The

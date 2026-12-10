@@ -117,6 +117,8 @@ pub struct ControlState {
     /// Locally bound gateway origin, e.g. `http://127.0.0.1:45818`.
     pub gateway_origin: String,
     pub port: u16,
+    /// The port was given with `--port`, which wins over the setting.
+    pub port_pinned: bool,
     /// Credential-profile changes still to apply to running servers.
     pub profile_changes: ProfileChangeQueue,
 }
@@ -413,6 +415,7 @@ async fn status(state: &ControlState) -> Result<serde_json::Value, ApiError> {
         log_dir: Some(state.runtime.logs_dir.to_string_lossy().to_string()),
         attach_api: mcpmux_control::ATTACH_API_VERSION,
         public_base_url,
+        port_pinned: state.port_pinned,
     };
     Ok(serde_json::to_value(status).expect("DaemonStatus is serializable"))
 }
@@ -2457,28 +2460,35 @@ async fn servers_save(
     let repo = &state.runtime.repositories.installed_server;
     let existing = repo.get(&p.server.id).await?;
     let mut p = p;
-    // Reads redact secret inputs; a row sent back keeps what is stored.
-    restore_redacted(
-        &mut p.server.input_values,
-        existing.as_ref().map(|e| &e.input_values),
-        "input",
-    )?;
-    restore_redacted(
-        &mut p.server.env_overrides,
-        existing.as_ref().map(|e| &e.env_overrides),
-        "environment override",
-    )?;
-    restore_redacted(
-        &mut p.server.extra_headers,
-        existing.as_ref().map(|e| &e.extra_headers),
-        "header override",
-    )?;
-    restore_redacted_args(
-        &mut p.server.args_append,
-        existing
-            .as_ref()
-            .map_or(&[][..], |e| e.args_append.as_slice()),
-    )?;
+    // Reads redact secrets; a row sent back keeps what is stored. Only the
+    // maps this write stores are restored (and checked): a one-flag write
+    // must not fail over a stale copy of a column it does not touch.
+    let partial = !p.fields.is_empty();
+    if !partial || p.fields.iter().any(|f| f == server_fields::INPUT_VALUES) {
+        restore_redacted(
+            &mut p.server.input_values,
+            existing.as_ref().map(|e| &e.input_values),
+            "input",
+        )?;
+    }
+    if !partial {
+        restore_redacted(
+            &mut p.server.env_overrides,
+            existing.as_ref().map(|e| &e.env_overrides),
+            "environment override",
+        )?;
+        restore_redacted(
+            &mut p.server.extra_headers,
+            existing.as_ref().map(|e| &e.extra_headers),
+            "header override",
+        )?;
+        restore_redacted_args(
+            &mut p.server.args_append,
+            existing
+                .as_ref()
+                .map_or(&[][..], |e| e.args_append.as_slice()),
+        )?;
+    }
 
     if !p.fields.is_empty() {
         // A partial write: only the named columns, each with its own

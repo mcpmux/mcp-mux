@@ -557,13 +557,7 @@ mod imp {
         if !exe.exists() {
             return None;
         }
-        let cmdline = std::fs::read(proc.join("cmdline")).ok()?;
-        let args = cmdline
-            .split(|b| *b == 0)
-            .filter(|a| !a.is_empty())
-            .skip(1)
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect();
+        let args = super::cmdline_args(&std::fs::read(proc.join("cmdline")).ok()?);
         let cwd = std::fs::read_link(proc.join("cwd")).ok();
         let env = std::fs::read(proc.join("environ"))
             .ok()
@@ -710,7 +704,10 @@ mod imp {
         // Relaunch the daemon the way it was started. The old one must have
         // exited and released the data-dir lock first, or the new one exits
         // at once.
-        let original = process.target()?.and_then(command_line);
+        let original = match process.target()? {
+            Some(pid) => Some(command_line(pid).ok_or_else(|| super::launch_unknown(pid))?),
+            None => None,
+        };
         stop(None, process)?;
         match original {
             Some(launch) => spawn(&launch),
@@ -904,7 +901,10 @@ mod imp {
         // reachable. The old one must be gone before the new one takes the
         // lock.
         spawn_check.clone()?;
-        let original = process.target()?.and_then(command_line);
+        let original = match process.target()? {
+            Some(pid) => Some(command_line(pid).ok_or_else(|| super::launch_unknown(pid))?),
+            None => None,
+        };
         // Windows does not tell another process's working directory, so a
         // relative path could not be resolved as the daemon resolved it.
         if let Some((flag, value)) = original
@@ -923,6 +923,30 @@ mod imp {
             None => start(data_dir, spawn_check),
         }
     }
+}
+
+/// The arguments in a `/proc/<pid>/cmdline`, without the program. Each
+/// argument ends with a NUL; only that terminator is dropped, so an empty
+/// argument (`--log-dir ""`) stays one.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn cmdline_args(raw: &[u8]) -> Vec<String> {
+    raw.strip_suffix(&[0])
+        .unwrap_or(raw)
+        .split(|b| *b == 0)
+        .skip(1)
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect()
+}
+
+/// The refusal for a running daemon whose command line cannot be read:
+/// relaunching it with defaults would drop its flags (`--port`,
+/// `--key-provider`, ...) after it was already stopped.
+#[cfg_attr(not(any(target_os = "linux", target_os = "windows")), allow(dead_code))]
+fn launch_unknown(pid: u32) -> String {
+    format!(
+        "cannot read how mcpmuxd (pid {pid}) was started, so restarting it from here could \
+         drop its flags. Restart it where it was started."
+    )
 }
 
 /// Environment variables mcpmuxd reads: a relaunch passes them as the
@@ -1085,7 +1109,17 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments_of, job_is_running, job_pid, relative_path_flag};
+    use super::{arguments_of, cmdline_args, job_is_running, job_pid, relative_path_flag};
+
+    #[test]
+    fn proc_cmdline_keeps_empty_arguments() {
+        assert_eq!(
+            cmdline_args(b"/usr/bin/mcpmuxd\0--log-dir\0\0--port\x005000\0"),
+            ["--log-dir", "", "--port", "5000"]
+        );
+        assert_eq!(cmdline_args(b"/usr/bin/mcpmuxd\0"), Vec::<String>::new());
+        assert_eq!(cmdline_args(b""), Vec::<String>::new());
+    }
 
     #[test]
     fn relative_daemon_paths_are_found_in_windows_arguments() {

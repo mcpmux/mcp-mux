@@ -283,7 +283,7 @@ pub(crate) fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Whether "Ask to map new folders" is on. Without app state (teardown)
 /// this reports the default, on.
-async fn workspace_prompt_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+pub(crate) async fn workspace_prompt_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     use tauri::Manager;
     let Some(settings_repository) = app
         .try_state::<AppState>()

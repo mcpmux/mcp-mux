@@ -906,6 +906,37 @@ async fn control_socket_streams_events_after_subscribe_ack() {
     .await;
     assert!(duplicate.is_err(), "SpaceCreated was delivered twice");
 
+    // A new row written through servers.save is an install, reported as
+    // ServerInstalled (the attached desktop's own event bus reaches no one).
+    let row = mcpmux_core::domain::InstalledServer::new(
+        "00000000-0000-0000-0000-000000000001",
+        "saved-server",
+    );
+    write_frame(
+        &mut other_write,
+        &RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: "c2".to_string(),
+            method: "servers.save".to_string(),
+            params: serde_json::json!({ "server": row }),
+        },
+    )
+    .await
+    .unwrap();
+    let response: ResponseEnvelope = read_frame(&mut other_reader).await.unwrap();
+    assert!(response.ok, "servers.save failed: {:?}", response.error);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let envelope: EventEnvelope = read_frame(&mut reader).await.unwrap();
+            if let mcpmux_core::DomainEvent::ServerInstalled { server_id, .. } = envelope.event {
+                assert_eq!(server_id, "saved-server");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ServerInstalled for a new row");
+
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }

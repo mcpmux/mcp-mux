@@ -83,7 +83,11 @@ struct LocalServices {
     space_service: Option<mcpmux_core::service::SpaceService>,
     gateway_port_service: Option<Arc<mcpmux_core::service::GatewayPortService>>,
     server_discovery: Option<Arc<mcpmux_core::service::ServerDiscoveryService>>,
-    server_log_manager: Option<Arc<mcpmux_core::service::ServerLogManager>>,
+    /// The daemon's log directory and a manager reading it. Attached, the
+    /// daemon may move it (`--log-dir` on a restart): see
+    /// [`AppState::follow_daemon_log_dir`].
+    server_log_manager:
+        Option<std::sync::RwLock<(PathBuf, Arc<mcpmux_core::service::ServerLogManager>)>>,
     event_bus: Option<mcpmux_core::SharedEventBus>,
 }
 
@@ -211,11 +215,14 @@ impl AppState {
             .and_then(|s| s.log_dir.as_deref())
             .map(PathBuf::from)
             .unwrap_or_else(|| resolved_data_dir.join("logs"));
-        let server_log_manager = Arc::new(mcpmux_core::service::ServerLogManager::new(
-            mcpmux_core::domain::LogConfig {
-                base_dir: logs_dir,
-                ..Default::default()
-            },
+        let server_log_manager = std::sync::RwLock::new((
+            logs_dir.clone(),
+            Arc::new(mcpmux_core::service::ServerLogManager::new(
+                mcpmux_core::domain::LogConfig {
+                    base_dir: logs_dir,
+                    ..Default::default()
+                },
+            )),
         ));
 
         let space_service = mcpmux_core::service::SpaceService::new(space_repository.clone());
@@ -390,8 +397,38 @@ impl AppState {
             Backend::Local(runtime) => runtime.server_log_manager.clone(),
             Backend::Attached { services, .. } => services
                 .server_log_manager
-                .clone()
-                .expect("the attached backend always builds a ServerLogManager"),
+                .as_ref()
+                .expect("the attached backend always builds a ServerLogManager")
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .1
+                .clone(),
+        }
+    }
+
+    /// Attached: read server logs from where the daemon says it writes them
+    /// now. A daemon that was not answering at attach time, or restarted
+    /// with another `--log-dir`, reports it in `status`.
+    pub fn follow_daemon_log_dir(&self, log_dir: Option<&str>) {
+        let (Backend::Attached { services, .. }, Some(dir)) = (&self.backend, log_dir) else {
+            return;
+        };
+        let Some(lock) = services.server_log_manager.as_ref() else {
+            return;
+        };
+        let dir = PathBuf::from(dir);
+        let mut current = lock.write().unwrap_or_else(|e| e.into_inner());
+        if current.0 != dir {
+            tracing::info!(log_dir = %dir.display(), "[State] following the daemon's log directory");
+            *current = (
+                dir.clone(),
+                Arc::new(mcpmux_core::service::ServerLogManager::new(
+                    mcpmux_core::domain::LogConfig {
+                        base_dir: dir,
+                        ..Default::default()
+                    },
+                )),
+            );
         }
     }
 

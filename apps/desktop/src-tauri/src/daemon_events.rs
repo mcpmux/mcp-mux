@@ -13,7 +13,7 @@
 use std::sync::Arc;
 
 use mcpmux_control_client::SharedControlClient;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::commands::gateway::map_domain_event_to_ui;
 
@@ -47,6 +47,13 @@ pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedContr
                     serde_json::json!({}),
                 )
                 .await;
+            if let Ok(s) = &status {
+                // A daemon that came up (or restarted) after this app
+                // attached may log elsewhere (`--log-dir`).
+                if let Some(app_state) = app_handle.try_state::<crate::AppState>() {
+                    app_state.follow_daemon_log_dir(s.log_dir.as_deref());
+                }
+            }
             let now = status.as_ref().ok().map(|s| s.gateway_url.clone());
             if reported.as_ref() != Some(&now) {
                 let event = match &status {
@@ -78,6 +85,28 @@ pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedContr
 
             let result = client
                 .subscribe(move |envelope| {
+                    // As the local bridge does: bring the window forward for
+                    // a folder that needs mapping (when the prompt is on)
+                    // before the sheet opens, or it opens behind other apps.
+                    // The setting is read over the socket, so off this
+                    // callback.
+                    if matches!(
+                        envelope.event,
+                        mcpmux_core::DomainEvent::WorkspaceNeedsBinding { .. }
+                    ) {
+                        let handler = handler.clone();
+                        let event = envelope.event.clone();
+                        tauri::async_runtime::spawn(async move {
+                            if crate::commands::gateway::workspace_prompt_enabled(&handler).await {
+                                crate::commands::gateway::focus_main_window(&handler);
+                            }
+                            let (channel, payload) = map_domain_event_to_ui(&event);
+                            if let Err(e) = handler.emit(channel, payload) {
+                                tracing::warn!(error = %e, "[DaemonEvents] failed to emit event to the UI");
+                            }
+                        });
+                        return;
+                    }
                     let (channel, payload) = map_domain_event_to_ui(&envelope.event);
                     if let Err(e) = handler.emit(channel, payload) {
                         tracing::warn!(

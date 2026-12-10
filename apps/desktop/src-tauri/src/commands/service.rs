@@ -524,17 +524,22 @@ mod imp {
     }
 
     /// Whether the unit is the way to control the daemon: it exists, and
-    /// either it runs the daemon this app sees or nothing runs. A daemon
-    /// started by hand (or by the CLI) next to the unit, even an active unit
-    /// serving another data directory, is controlled by pid.
+    /// either its main process is the daemon this app sees, or nothing
+    /// answers and the unit is idle (so starting it is the way to start
+    /// one). A daemon started by hand (or by the CLI) next to the unit, and
+    /// an active unit that answers on no socket of ours (it may serve
+    /// another data directory), are not the unit's: they go by pid.
     fn use_unit(process: DaemonProcess) -> bool {
         if !unit_available() {
             return false;
         }
         match process {
-            DaemonProcess::NotRunning => true,
-            DaemonProcess::Verified(pid) => unit_active() && unit_main_pid() == Some(pid),
-            DaemonProcess::Unverified(_) => unit_active(),
+            DaemonProcess::NotRunning => !unit_active(),
+            // Unverified: the pid the daemon reports, which systemd (in the
+            // same pid namespace as the daemon) also sees.
+            DaemonProcess::Verified(pid) | DaemonProcess::Unverified(pid) => {
+                unit_active() && unit_main_pid() == Some(pid)
+            }
         }
     }
 
@@ -660,7 +665,9 @@ mod imp {
             return ServiceStatus {
                 configured: true,
                 attached,
-                running: unit_active() || process.is_running(),
+                // This app's daemon answering, not merely an active unit:
+                // the unit may run another data directory's daemon.
+                running: process.is_running(),
                 label: Some(name),
                 plist_path: unit_file().map(|p| p.to_string_lossy().into_owned()),
             };

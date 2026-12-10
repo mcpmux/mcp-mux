@@ -2484,6 +2484,7 @@ async fn servers_save(
 
     let repo = &state.runtime.repositories.installed_server;
     let existing = repo.get(&p.server.id).await?;
+    let created = existing.is_none();
     let mut p = p;
     // Reads redact secrets; a row sent back keeps what is stored. Only the
     // maps this write stores are restored (and checked): a one-flag write
@@ -2603,9 +2604,23 @@ async fn servers_save(
 
     let space_id = Uuid::parse_str(&p.server.space_id)
         .map_err(|e| ApiError::invalid(format!("invalid space id: {e}")))?;
-    state.emit(DomainEvent::ServerConfigUpdated {
-        space_id,
-        server_id: p.server.server_id.clone(),
+    // A new row is an install, as ServerAppService::install reports it
+    // locally (the attached desktop's own event bus reaches no one).
+    state.emit(if created {
+        DomainEvent::ServerInstalled {
+            space_id,
+            server_id: p.server.server_id.clone(),
+            server_name: p
+                .server
+                .server_name
+                .clone()
+                .unwrap_or_else(|| p.server.server_id.clone()),
+        }
+    } else {
+        DomainEvent::ServerConfigUpdated {
+            space_id,
+            server_id: p.server.server_id.clone(),
+        }
     });
 
     Ok(json!({

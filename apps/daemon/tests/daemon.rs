@@ -2001,6 +2001,40 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
     let manual = sets.get_with_members(&parent.id).await.unwrap().unwrap();
     assert!(!manual.auto_include);
 
+    // With a feature in the Space, the toggle off makes it a member...
+    {
+        use mcpmux_control_client::repositories::RemoteServerFeatureRepository;
+        use mcpmux_core::repository::ServerFeatureRepository;
+        let features = RemoteServerFeatureRepository::new(remote.clone());
+        features
+            .upsert(&mcpmux_core::domain::ServerFeature::tool(
+                &space_id, "srv", "alpha",
+            ))
+            .await
+            .unwrap();
+    }
+    sets.set_auto_include(&parent.id, true).await.unwrap();
+    sets.set_auto_include(&parent.id, false).await.unwrap();
+    let toggled = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    assert_eq!(
+        toggled.members.len(),
+        1,
+        "turning auto off keeps what it granted"
+    );
+    // ...but an explicit empty list on an auto set is a manual "grant
+    // nothing", stored as sent.
+    sets.set_auto_include(&parent.id, true).await.unwrap();
+    let mut nothing = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    nothing.auto_include = false;
+    nothing.members.clear();
+    sets.update(&nothing).await.unwrap();
+    let stored = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    assert!(!stored.auto_include);
+    assert!(
+        stored.members.is_empty(),
+        "an explicit empty member list must grant nothing"
+    );
+
     // ── a workspace binding is edited in place, by id ───────────────────
     let bindings = RemoteWorkspaceBindingRepository::new(remote.clone());
     let one = workspaces.path().join("one");

@@ -2134,17 +2134,29 @@ fn redact_server_secrets(mut server: mcpmux_core::InstalledServer) -> mcpmux_cor
             *value = REDACTED_SECRET.to_string();
         }
     }
+    let tag = args_tag(&server.args_append);
     for (index, arg) in server.args_append.iter_mut().enumerate() {
         if !arg.is_empty() {
-            *arg = format!("{REDACTED_SECRET}#{index}");
+            *arg = format!("{REDACTED_SECRET}#{index}@{tag}");
         }
     }
     server
 }
 
+/// A tag of a stored argument list, keyed with a secret drawn when the
+/// daemon starts: it tells whether the list changed since a read, without
+/// letting anyone outside the daemon test guesses against it.
+fn args_tag(args: &[String]) -> String {
+    use std::hash::BuildHasher;
+    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+        std::sync::OnceLock::new();
+    format!("{:016x}", KEY.get_or_init(Default::default).hash_one(args))
+}
+
 /// [`restore_redacted`] for argument overrides, whose placeholders carry the
 /// index of the stored argument they stand for.
 fn restore_redacted_args(incoming: &mut [String], stored: &[String]) -> Result<(), ApiError> {
+    let tag = args_tag(stored);
     for arg in incoming.iter_mut() {
         let Some(rest) = arg.strip_prefix(REDACTED_SECRET) else {
             if arg.contains(REDACTED_SECRET) {
@@ -2155,9 +2167,22 @@ fn restore_redacted_args(incoming: &mut [String], stored: &[String]) -> Result<(
             }
             continue;
         };
-        let kept = rest
-            .strip_prefix('#')
-            .and_then(|index| index.parse::<usize>().ok())
+        let Some((index, read_tag)) = rest.strip_prefix('#').and_then(|r| r.split_once('@')) else {
+            return Err(ApiError::invalid(
+                "an argument override holds a malformed redaction placeholder; enter the value",
+            ));
+        };
+        if read_tag != tag {
+            // The stored list changed since the caller read it: an index
+            // into the old list could pick another argument.
+            return Err(ApiError::conflict(
+                "the server's argument overrides changed since they were read; reload and \
+                 try again",
+            ));
+        }
+        let kept = index
+            .parse::<usize>()
+            .ok()
             .and_then(|index| stored.get(index));
         match kept {
             Some(kept) => *arg = kept.clone(),
@@ -4330,29 +4355,25 @@ async fn feature_sets_save(
     let repo = &state.runtime.repositories.feature_set;
     let existing = repo.get_with_members(&feature_set.id).await?;
     match &existing {
-        Some(before) => {
+        Some(_) if p.auto_include_toggle => {
             // Turning auto-include on or off is more than a flag: off keeps
-            // what the set granted as its members, on drops the members. Let
-            // the repository do that, then write the rest of the row over the
-            // result. Explicit members sent with auto off are a manual
-            // selection, which `update` applies as it is.
-            let toggles = before.auto_include != feature_set.auto_include
-                && (feature_set.auto_include || feature_set.members.is_empty());
-            if toggles {
-                repo.set_auto_include(&feature_set.id, feature_set.auto_include)
-                    .await
-                    .map_err(|e| ApiError::conflict(e.to_string()))?;
-                let after = repo
-                    .get_with_members(&feature_set.id)
-                    .await?
-                    .ok_or_else(|| ApiError::not_found("FeatureSet not found"))?;
-                feature_set.members = after.members;
-                feature_set.auto_include = after.auto_include;
-            }
-            repo.update(&feature_set)
+            // what the set granted as its members, on drops the members.
+            repo.set_auto_include(&feature_set.id, feature_set.auto_include)
                 .await
-                .map_err(|e| ApiError::conflict(e.to_string()))?
+                .map_err(|e| ApiError::conflict(e.to_string()))?;
+            let after = repo
+                .get_with_members(&feature_set.id)
+                .await?
+                .ok_or_else(|| ApiError::not_found("FeatureSet not found"))?;
+            feature_set.members = after.members;
+            feature_set.auto_include = after.auto_include;
         }
+        // Stored as sent: an explicit member list, even an empty one with
+        // auto-include off, is a manual selection.
+        Some(_) => repo
+            .update(&feature_set)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?,
         None => repo
             .create(&feature_set)
             .await
@@ -4859,7 +4880,7 @@ mod redaction_tests {
             assert!(!shown.contains(secret), "{secret} leaked");
         }
         assert_eq!(redacted.env_overrides["OPENAI_API_KEY"], REDACTED_SECRET);
-        assert_eq!(redacted.args_append[1], format!("{REDACTED_SECRET}#1"));
+        assert!(redacted.args_append[1].starts_with(&format!("{REDACTED_SECRET}#1@")));
 
         // The caller moved the arguments and added one: each placeholder
         // still finds its own stored value.
@@ -4871,8 +4892,19 @@ mod redaction_tests {
         restore_redacted_args(&mut args, &stored.args_append).unwrap();
         assert_eq!(args, ["--verbose", "t0k3n", "--token"]);
 
-        let mut unknown = vec![format!("{REDACTED_SECRET}#7")];
+        let mut unknown = vec![format!(
+            "{REDACTED_SECRET}#7@{}",
+            args_tag(&stored.args_append)
+        )];
         assert!(restore_redacted_args(&mut unknown, &stored.args_append).is_err());
+        let mut untagged = vec![format!("{REDACTED_SECRET}#1")];
+        assert!(restore_redacted_args(&mut untagged, &stored.args_append).is_err());
+        // The stored list changed since the read: an index into the old
+        // list could pick another argument, so the write is refused.
+        let mut changed = stored.args_append.clone();
+        changed.insert(0, "--verbose".to_string());
+        let mut stale = vec![redacted.args_append[1].clone()];
+        assert!(restore_redacted_args(&mut stale, &changed).is_err());
         let mut bare = vec![REDACTED_SECRET.to_string()];
         assert!(restore_redacted_args(&mut bare, &stored.args_append).is_err());
         let mut typed = vec![format!("x{REDACTED_SECRET}#0")];

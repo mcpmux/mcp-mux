@@ -28,6 +28,14 @@ impl RemoteFeatureSetRepository {
     /// `auto_include` — keeping the caller's id, as the SQLite repository
     /// does for both `create` and `update`.
     async fn save(&self, feature_set: &FeatureSet) -> RepoResult<()> {
+        self.save_with(feature_set, false).await
+    }
+
+    async fn save_with(
+        &self,
+        feature_set: &FeatureSet,
+        auto_include_toggle: bool,
+    ) -> RepoResult<()> {
         let _: serde_json::Value = self
             .remote
             .client()
@@ -35,6 +43,7 @@ impl RemoteFeatureSetRepository {
                 Method::FeatureSetsSave,
                 FeatureSetsSaveParams {
                     feature_set: feature_set.clone(),
+                    auto_include_toggle,
                 },
             )
             .await?;
@@ -176,6 +185,6 @@ impl FeatureSetRepository for RemoteFeatureSetRepository {
             .await?
             .ok_or_else(|| anyhow::anyhow!("FeatureSet not found: {feature_set_id}"))?;
         fs.auto_include = enabled;
-        self.update(&fs).await
+        self.save_with(&fs, true).await
     }
 }

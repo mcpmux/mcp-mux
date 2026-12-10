@@ -664,6 +664,12 @@ pub struct FeatureSetsAddMemberParams {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FeatureSetsSaveParams {
     pub feature_set: mcpmux_core::domain::FeatureSet,
+    /// The write only turns auto-include on or off. The repository's toggle
+    /// then applies: off keeps what the set granted as members, on drops
+    /// them. Without it the row is stored as sent, so an empty member list
+    /// with auto-include off grants nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_include_toggle: bool,
 }
 
 /// `legacy-clients.save` creates or replaces one row of the desktop's client
@@ -1368,8 +1374,10 @@ pub const ATTACH_API_VERSION: u32 = 1;
 /// value back for a key keeps what is stored for it; a write that sends it
 /// with nothing stored behind it, or text that merely contains it (someone
 /// typed into a masked field), is refused. Argument overrides are a list, so
-/// each carries its position: `<placeholder>#<index>` stands for the stored
-/// argument at that index, wherever the caller moved it.
+/// each carries its position and a tag of the list it was read from:
+/// `<placeholder>#<index>@<tag>` stands for the stored argument at that
+/// index, wherever the caller moved it, as long as the stored list has not
+/// changed since the read.
 pub const REDACTED_SECRET: &str =
     "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 

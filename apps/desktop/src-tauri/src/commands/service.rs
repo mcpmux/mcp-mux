@@ -513,11 +513,29 @@ mod imp {
             .unwrap_or(false)
     }
 
+    /// The pid of the unit's main process, when it runs one.
+    fn unit_main_pid() -> Option<u32> {
+        let name = unit();
+        systemctl(&["show", "-p", "MainPID", "--value", name.as_str()])
+            .ok()
+            .filter(|o| o.status.success())
+            .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+            .filter(|pid| *pid != 0)
+    }
+
     /// Whether the unit is the way to control the daemon: it exists, and
-    /// either it runs the daemon or nothing else does. A daemon started by
-    /// hand (or by the CLI) next to an inactive unit is controlled by pid.
+    /// either it runs the daemon this app sees or nothing runs. A daemon
+    /// started by hand (or by the CLI) next to the unit, even an active unit
+    /// serving another data directory, is controlled by pid.
     fn use_unit(process: DaemonProcess) -> bool {
-        unit_available() && (unit_active() || process == DaemonProcess::NotRunning)
+        if !unit_available() {
+            return false;
+        }
+        match process {
+            DaemonProcess::NotRunning => true,
+            DaemonProcess::Verified(pid) => unit_active() && unit_main_pid() == Some(pid),
+            DaemonProcess::Unverified(_) => unit_active(),
+        }
     }
 
     fn unit_command(verb: &str) -> Result<(), String> {

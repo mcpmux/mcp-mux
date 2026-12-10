@@ -1,10 +1,26 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Bell, Check, Copy, Loader2, Lock, Power, RefreshCw, Sliders } from 'lucide-react';
-import { Card, Button } from '@mcpmux/ui';
+import {
+  ArrowRight,
+  Bell,
+  Check,
+  Copy,
+  Loader2,
+  Lock,
+  Power,
+  RefreshCw,
+  Sliders,
+} from 'lucide-react';
+import { Card, Button, useToast, ToastContainer } from '@mcpmux/ui';
 import { useViewSpace, useNavigateTo, useSetPendingSettingsSection } from '@/stores';
 import { useGatewayControl } from '@/features/gateway/useGatewayControl';
 import { useGatewayEvents } from '@/hooks/useDomainEvents';
-import { getGatewayStatus, listOAuthClients, restartGateway, startGateway, stopGateway } from '@/lib/api/gateway';
+import {
+  getGatewayStatus,
+  listOAuthClients,
+  restartGateway,
+  startGateway,
+  stopGateway,
+} from '@/lib/api/gateway';
 import { getServiceStatus, type ServiceStatus } from '@/lib/api/service';
 import { ConnectIDEsGrid } from './ConnectIDEs';
 import { useGatewayAuthRequired } from '@/hooks/useGatewayAuthRequired';
@@ -28,17 +44,18 @@ function extractPort(url: string | null): string {
  */
 export function ConnectionCard() {
   const viewSpace = useViewSpace();
+  // Service control refuses with reasons the user needs (a daemon it did not
+  // start, a command line it cannot read, ...): show them.
+  const { toasts, error: showError, dismiss } = useToast();
   const navigateTo = useNavigateTo();
   const setPendingSettingsSection = useSetPendingSettingsSection();
   const gatewayControl = useGatewayControl();
 
-  const [status, setStatus] = useState<{ running: boolean; url: string | null; managed: boolean }>(
-    {
-      running: false,
-      url: null,
-      managed: false,
-    }
-  );
+  const [status, setStatus] = useState<{ running: boolean; url: string | null; managed: boolean }>({
+    running: false,
+    url: null,
+    managed: false,
+  });
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const authRequired = useGatewayAuthRequired();
   const [copied, setCopied] = useState(false);
@@ -139,6 +156,10 @@ export function ConnectionCard() {
       }
     } catch (e) {
       console.error('[ConnectionCard] toggle failed', e);
+      showError(
+        status.running ? 'Could not stop the gateway' : 'Could not start the gateway',
+        String(e)
+      );
     } finally {
       setBusy(false);
     }
@@ -152,6 +173,7 @@ export function ConnectionCard() {
       await reloadStatus();
     } catch (e) {
       console.error('[ConnectionCard] restart service failed', e);
+      showError('Could not restart the service', String(e));
     } finally {
       setBusy(false);
     }
@@ -160,6 +182,7 @@ export function ConnectionCard() {
   return (
     <>
       {gatewayControl.ConfirmDialogElement}
+      <ToastContainer toasts={toasts} onClose={dismiss} />
       <Card className="relative overflow-hidden p-0" data-testid="gateway-status-card">
         {/* Hairline gradient — present on both states, brighter when running.
           Gives the hero card a subtle sense of depth without a heavy header

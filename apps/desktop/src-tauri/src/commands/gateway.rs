@@ -1930,6 +1930,19 @@ pub async fn disconnect_server(
         let client = app_state
             .control_client()
             .ok_or_else(|| "not attached to a daemon".to_string())?;
+        // Disconnect first, as the local path does: a running instance could
+        // otherwise refresh and store new tokens after they were cleared.
+        // An OAuth server goes to auth_required, any other to disconnected.
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersDisconnect,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
         if logout.unwrap_or(false) {
             client
                 .call_typed::<serde_json::Value>(
@@ -1942,17 +1955,6 @@ pub async fn disconnect_server(
                 .await
                 .map_err(|e| e.to_string())?;
         }
-        // An OAuth server goes to auth_required, any other to disconnected.
-        client
-            .call_typed::<serde_json::Value>(
-                mcpmux_control::Method::ServersDisconnect,
-                mcpmux_control::ServersDisconnectParams {
-                    space_id: Some(space_id.clone()),
-                    server_id: server_id.clone(),
-                },
-            )
-            .await
-            .map_err(|e| e.to_string())?;
         return Ok(());
     }
 

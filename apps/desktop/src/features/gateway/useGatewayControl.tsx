@@ -103,8 +103,7 @@ export function useGatewayControl() {
   const start = async (opts?: { port?: number }): Promise<GatewayStartOutcome> => {
     try {
       return await runStart(
-        (allowFallback) =>
-          startGateway({ port: opts?.port, allowDynamicFallback: allowFallback }),
+        (allowFallback) => startGateway({ port: opts?.port, allowDynamicFallback: allowFallback }),
         opts?.port
       );
     } catch (err) {

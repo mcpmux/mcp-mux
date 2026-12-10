@@ -18,6 +18,7 @@ mod instance;
 mod oauth;
 mod oauth_registration;
 mod oauth_utils;
+mod registration_guard;
 mod routing;
 mod server_manager;
 mod service;
@@ -40,6 +41,7 @@ pub use oauth::{
     OAuthCallback, OAuthCompleteEvent, OAuthInitResult, OAuthTokenInfo, OutboundOAuthManager,
 };
 pub use oauth_utils::{checked_oauth_url, is_acceptable_oauth_endpoint};
+pub use registration_guard::{FlowSuperseded, FlowTicket, RegistrationGuards};
 
 // SOLID Services
 pub use connection::{ConnectionResult, ConnectionService};

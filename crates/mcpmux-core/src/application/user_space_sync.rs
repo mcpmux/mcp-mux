@@ -54,42 +54,71 @@ impl UserSpaceSyncService {
         }
     }
 
-    /// Attach a credential repository so removed user-config servers also
-    /// purge their stored OAuth/API credentials.
+    /// Attach a credential repository so
+    /// [`purge_removed_server_credentials`](Self::purge_removed_server_credentials)
+    /// can delete the stored OAuth/API credentials of removed servers.
     pub fn with_credential_repo(mut self, repo: Arc<dyn CredentialRepository>) -> Self {
         self.credential_repo = Some(repo);
         self
     }
 
-    /// Attach an outbound OAuth repository so removed user-config servers do
-    /// not leave orphaned pre-registered or DCR client credentials behind.
+    /// Attach an outbound OAuth repository so
+    /// [`purge_removed_server_credentials`](Self::purge_removed_server_credentials)
+    /// can delete the pre-registered or DCR client of removed servers.
     pub fn with_outbound_oauth_repo(mut self, repo: Arc<dyn OutboundOAuthRepository>) -> Self {
         self.outbound_oauth_repo = Some(repo);
         self
     }
 
-    async fn cleanup_removed_server(&self, space_id: &str, server_id: &str) {
+    /// Delete the stored credentials and outbound OAuth client of servers a
+    /// sync removed from `space_id`.
+    ///
+    /// A sync never does this itself: a removal it applies may not last (an
+    /// import that is undone, an editor saving a half-edited file), and the
+    /// server's tokens and client secret must survive that. Call this once the
+    /// removal is committed. A server that is installed again by then is
+    /// skipped.
+    pub async fn purge_removed_server_credentials(&self, space_id: &str, server_ids: &[String]) {
         let Ok(space_uuid) = uuid::Uuid::parse_str(space_id) else {
             return;
         };
-        if let Some(ref cred_repo) = self.credential_repo {
-            if let Err(e) = cred_repo.delete_all(&space_uuid, server_id).await {
-                warn!(
-                    space_id = %space_id,
-                    server_id = %server_id,
-                    error = %e,
-                    "Failed to delete credentials for removed user-config server"
-                );
+        for server_id in server_ids {
+            match self
+                .installed_repo
+                .get_by_server_id(space_id, server_id)
+                .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => continue,
+                Err(e) => {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Not purging credentials: can't tell whether the server is installed"
+                    );
+                    continue;
+                }
             }
-        }
-        if let Some(ref oauth_repo) = self.outbound_oauth_repo {
-            if let Err(e) = oauth_repo.delete(&space_uuid, server_id).await {
-                warn!(
-                    space_id = %space_id,
-                    server_id = %server_id,
-                    error = %e,
-                    "Failed to delete outbound OAuth client for removed user-config server"
-                );
+            if let Some(ref cred_repo) = self.credential_repo {
+                if let Err(e) = cred_repo.delete_all(&space_uuid, server_id).await {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Failed to delete credentials for removed user-config server"
+                    );
+                }
+            }
+            if let Some(ref oauth_repo) = self.outbound_oauth_repo {
+                if let Err(e) = oauth_repo.delete(&space_uuid, server_id).await {
+                    warn!(
+                        space_id = %space_id,
+                        server_id = %server_id,
+                        error = %e,
+                        "Failed to delete outbound OAuth client for removed user-config server"
+                    );
+                }
             }
         }
     }
@@ -232,8 +261,6 @@ impl UserSpaceSyncService {
                 .uninstall(&stale.id)
                 .await
                 .with_context(|| format!("Failed to uninstall server: {}", stale.server_id))?;
-            self.cleanup_removed_server(&stale.space_id, &stale.server_id)
-                .await;
         }
 
         let file_server_ids: HashSet<String> = definitions.iter().map(|d| d.id.clone()).collect();
@@ -298,8 +325,6 @@ impl UserSpaceSyncService {
                     .uninstall(&existing_server.id)
                     .await
                     .with_context(|| format!("Failed to uninstall server: {}", server_id))?;
-                self.cleanup_removed_server(&existing_server.space_id, server_id)
-                    .await;
 
                 info!("Removed server no longer in config: {}", server_id);
                 result.removed.push(server_id.clone());
@@ -339,8 +364,6 @@ impl UserSpaceSyncService {
                 .uninstall(&server.id)
                 .await
                 .with_context(|| format!("Failed to uninstall server: {}", server.server_id))?;
-            self.cleanup_removed_server(&server.space_id, &server.server_id)
-                .await;
 
             info!("Removed server: {}", server.server_id);
             removed.push(server.server_id);

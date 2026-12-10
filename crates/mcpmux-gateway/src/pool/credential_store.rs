@@ -18,6 +18,8 @@ use rmcp::transport::auth::{AuthError, CredentialStore, OAuthTokenResponse, Stor
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use super::registration_guard::FlowTicket;
+
 /// Database-backed credential store for rmcp OAuth integration.
 ///
 /// This adapter bridges our encrypted database storage to rmcp's CredentialStore trait,
@@ -32,6 +34,9 @@ pub struct DatabaseCredentialStore {
     server_url: String,
     credential_repo: Arc<dyn CredentialRepository>,
     backend_oauth_repo: Arc<dyn OutboundOAuthRepository>,
+    /// Set for the store of one sign-in: its writes are refused once the
+    /// sign-in has been cancelled or its client changed.
+    flow_ticket: Option<FlowTicket>,
 }
 
 impl DatabaseCredentialStore {
@@ -48,7 +53,16 @@ impl DatabaseCredentialStore {
             server_url: server_url.into(),
             credential_repo,
             backend_oauth_repo,
+            flow_ticket: None,
         }
+    }
+
+    /// Tie this store to one sign-in, so a code exchange that finishes after
+    /// the sign-in was cancelled (e.g. the user saved or cleared the server's
+    /// OAuth client meanwhile) stores neither tokens nor a registration.
+    pub fn with_flow_ticket(mut self, ticket: FlowTicket) -> Self {
+        self.flow_ticket = Some(ticket);
+        self
     }
 
     /// Build an OAuthTokenResponse from separate access_token and refresh_token credentials.
@@ -71,6 +85,19 @@ impl DatabaseCredentialStore {
 
     /// Save SDK's StoredCredentials to our typed credential rows.
     async fn save_to_database(&self, creds: &StoredCredentials) -> Result<(), AuthError> {
+        // A sign-in's writes run under the server's registration lock, and only
+        // while the sign-in is still current.
+        let _registration_lock = match &self.flow_ticket {
+            Some(ticket) => Some(ticket.lock_for_write().await.map_err(|e| {
+                warn!(
+                    "[CredentialStore] Not saving OAuth credentials for {}/{}: {}",
+                    self.space_id, self.server_id, e
+                );
+                AuthError::InternalError(format!("OAuth sign-in superseded: {e}"))
+            })?),
+            None => None,
+        };
+
         // Inspect the stored registration via zero-decryption summary BEFORE
         // persisting tokens or registration. If an in-flight OAuth exchange or
         // token refresh finishes after the user saved or replaced the server's
@@ -311,6 +338,14 @@ impl CredentialStore for DatabaseCredentialStore {
     }
 
     async fn clear(&self) -> Result<(), AuthError> {
+        // A superseded sign-in must not clear tokens a newer one stored.
+        let _registration_lock = match &self.flow_ticket {
+            Some(ticket) => match ticket.lock_for_write().await {
+                Ok(lock) => Some(lock),
+                Err(_) => return Ok(()),
+            },
+            None => None,
+        };
         self.credential_repo
             .clear_tokens(&self.space_id, &self.server_id)
             .await

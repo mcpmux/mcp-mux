@@ -36,6 +36,7 @@ use uuid::Uuid;
 use super::credential_store::DatabaseCredentialStore;
 use super::oauth_registration::{self, RegisteredClient};
 use super::oauth_utils;
+use super::registration_guard::{FlowSuperseded, RegistrationGuards};
 
 /// Default OAuth timeout (5 minutes for user to complete browser auth)
 const DEFAULT_OAUTH_TIMEOUT: Duration = Duration::from_secs(300);
@@ -94,6 +95,11 @@ impl OAuthTokenInfo {
         self.refresh_token.is_some()
     }
 }
+
+/// App setting holding the preferred OAuth callback port.
+const CALLBACK_PORT_SETTING: &str = "oauth.callback_port";
+/// App setting holding the port used while the preferred one is taken.
+const CALLBACK_FALLBACK_PORT_SETTING: &str = "oauth.callback_fallback_port";
 
 /// Pending OAuth flow - keyed by state parameter for callback routing
 struct PendingOAuthFlow {
@@ -158,8 +164,8 @@ fn is_ipv6_loopback_unavailable(err: &std::io::Error) -> bool {
 ///
 /// The callback server is started once and shared across all concurrent OAuth flows,
 /// ensuring consistent port usage (like VS Code's 33418) for DCR registration.
-/// If the preferred port is unavailable, a dynamic port is allocated and persisted
-/// for future use.
+/// If the preferred port is unavailable, a fallback port is used, and kept for
+/// later runs while the preferred port stays taken.
 pub struct OutboundOAuthManager {
     /// Pending flows keyed by OAuth state parameter (for callback routing)
     pending_by_state: Arc<DashMap<String, PendingOAuthFlow>>,
@@ -183,6 +189,8 @@ pub struct OutboundOAuthManager {
     settings_repo: Option<Arc<dyn mcpmux_core::AppSettingsRepository>>,
     /// Space repository for looking up space names (for DCR client_name)
     space_repo: Option<Arc<dyn mcpmux_core::SpaceRepository>>,
+    /// Orders a sign-in's writes against cancels and client changes
+    registration_guards: RegistrationGuards,
 }
 
 /// Persistent callback server state
@@ -222,7 +230,20 @@ impl OutboundOAuthManager {
             callback_server: Arc::new(Mutex::new(None)),
             settings_repo: None,
             space_repo: None,
+            registration_guards: RegistrationGuards::new(),
         }
+    }
+
+    /// Hold the server's client-registration lock. Changing or clearing a
+    /// pre-registered client holds it while it cancels the server's flow and
+    /// writes, so a sign-in that started earlier can neither overwrite the
+    /// new registration nor bring a cleared one back.
+    pub async fn lock_client_registration(
+        &self,
+        space_id: Uuid,
+        server_id: &str,
+    ) -> tokio::sync::OwnedMutexGuard<()> {
+        self.registration_guards.lock(space_id, server_id).await
     }
 
     pub fn with_log_manager(mut self, log_manager: Arc<ServerLogManager>) -> Self {
@@ -562,6 +583,9 @@ impl OutboundOAuthManager {
     /// Called when disconnecting to ensure a fresh flow can start on reconnect.
     /// Note: The persistent callback server keeps running - only the pending flow is removed.
     pub fn cancel_flow(&self, space_id: Uuid, server_id: &str) {
+        // Also stops a sign-in still discovering metadata, before it has a
+        // pending flow to remove: its next write sees the new generation.
+        self.registration_guards.bump(space_id, server_id);
         let key = (space_id, server_id.to_string());
         if let Some((_, state)) = self.active_by_server.remove(&key) {
             info!(
@@ -718,31 +742,16 @@ impl OutboundOAuthManager {
         ))
     }
 
-    /// Try to bind to preferred port (both IPv4 + IPv6 loopback when available),
-    /// falling back to a transient dynamic port.
-    ///
-    /// Returns `(v4_listener, optional_v6_listener, source_description)`
-    async fn try_bind_with_fallback(
-        preferred_port: u16,
-    ) -> Result<(
-        tokio::net::TcpListener,
-        Option<tokio::net::TcpListener>,
-        &'static str,
-    )> {
-        match Self::bind_loopback_pair(preferred_port).await {
-            Ok((v4, v6)) => {
-                info!("[OAuth] Bound to preferred port {}", preferred_port);
-                Ok((v4, v6, "preferred"))
-            }
-            Err(e) => {
-                warn!(
-                    "[OAuth] Preferred port {} unavailable ({}), allocating transient dynamic port",
-                    preferred_port, e
-                );
-                let (v4, v6) = Self::bind_dynamic_loopback_pair().await?;
-                Ok((v4, v6, "dynamic"))
-            }
-        }
+    /// Read a non-zero port from app settings.
+    async fn read_port_setting(&self, key: &str) -> Option<u16> {
+        let settings = self.settings_repo.as_ref()?;
+        settings
+            .get(key)
+            .await
+            .ok()
+            .flatten()
+            .and_then(|s| s.parse::<u16>().ok())
+            .filter(|&p| p > 0)
     }
 
     /// Get or start the shared callback server
@@ -752,11 +761,13 @@ impl OutboundOAuthManager {
     /// this minimizes DCR re-registration and keeps pre-registered redirect URIs
     /// stable across restarts.
     ///
-    /// Port resolution order:
-    /// 1. Persisted port (from previous run) - if available on loopback
-    /// 2. Default preferred port (45819) - if available on loopback
-    /// 3. Transient dynamic port allocation - used for this session only and NOT
-    ///    persisted over the preferred port so restarts recover 45819 cleanly
+    /// Port resolution order (a port counts as available when both 127.0.0.1
+    /// and, where IPv6 loopback exists, [::1] bind):
+    /// 1. Persisted preferred port (`oauth.callback_port`, 45819 by default)
+    /// 2. Default port (45819), when the persisted one differs
+    /// 3. Saved fallback port (`oauth.callback_fallback_port`)
+    /// 4. A new dynamic port, saved as the fallback. The preferred port is never
+    ///    overwritten, so later runs return to it once it is free.
     ///
     /// The server routes callbacks to the correct flow using the `state` parameter.
     ///
@@ -780,49 +791,39 @@ impl OutboundOAuthManager {
             return Ok(state.port);
         }
 
-        // Try to get persisted port from settings (ignore invalid/zero values)
-        let persisted_port = if let Some(ref settings) = self.settings_repo {
-            settings
-                .get("oauth.callback_port")
-                .await
-                .ok()
-                .flatten()
-                .and_then(|s| s.parse::<u16>().ok())
-                .filter(|&p| p > 0)
-        } else {
-            None
-        };
+        let persisted_port = self.read_port_setting(CALLBACK_PORT_SETTING).await;
+        let fallback_port = self.read_port_setting(CALLBACK_FALLBACK_PORT_SETTING).await;
 
-        // Start new shared callback server
-        // Port resolution: persisted > default > transient dynamic
-        let (listener, v6_listener, port_source) = if let Some(port) = persisted_port {
+        // Port resolution: persisted (or default) > default > saved fallback >
+        // new dynamic port, saved as the fallback for later runs
+        let preferred_port = persisted_port.unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT);
+        let mut candidates = vec![(preferred_port, "preferred")];
+        if preferred_port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
+            candidates.push((branding::DEFAULT_OAUTH_CALLBACK_PORT, "default"));
+        }
+        if let Some(port) = fallback_port.filter(|p| candidates.iter().all(|(c, _)| c != p)) {
+            candidates.push((port, "fallback"));
+        }
+
+        let mut bound = None;
+        for (port, source) in candidates {
             match Self::bind_loopback_pair(port).await {
                 Ok((v4, v6)) => {
-                    info!("[OAuth] Using persisted callback port {}", port);
-                    (v4, v6, "persisted")
+                    bound = Some((v4, v6, source));
+                    break;
                 }
-                Err(e) => {
-                    if port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
-                        warn!(
-                            "[OAuth] Persisted port {} unavailable ({}), trying default port {}",
-                            port,
-                            e,
-                            branding::DEFAULT_OAUTH_CALLBACK_PORT
-                        );
-                        Self::try_bind_with_fallback(branding::DEFAULT_OAUTH_CALLBACK_PORT).await?
-                    } else {
-                        warn!(
-                            "[OAuth] Default callback port {} unavailable ({}), \
-                             allocating transient dynamic port",
-                            port, e
-                        );
-                        let (v4, v6) = Self::bind_dynamic_loopback_pair().await?;
-                        (v4, v6, "dynamic")
-                    }
-                }
+                Err(e) => warn!(
+                    "[OAuth] Callback port {} ({}) unavailable: {}",
+                    port, source, e
+                ),
             }
-        } else {
-            Self::try_bind_with_fallback(branding::DEFAULT_OAUTH_CALLBACK_PORT).await?
+        }
+        let (listener, v6_listener, port_source) = match bound {
+            Some(bound) => bound,
+            None => {
+                let (v4, v6) = Self::bind_dynamic_loopback_pair().await?;
+                (v4, v6, "dynamic")
+            }
         };
 
         let port = listener.local_addr()?.port();
@@ -831,15 +832,22 @@ impl OutboundOAuthManager {
             port, port_source
         );
 
-        // Persist the preferred callback port on initial setup, but never
-        // overwrite an already-persisted port (or save a random ephemeral
-        // dynamic port) when falling back during a transient port conflict.
-        if persisted_port.is_none() && port_source != "dynamic" {
-            if let Some(ref settings) = self.settings_repo {
-                if let Err(e) = settings.set("oauth.callback_port", &port.to_string()).await {
-                    warn!("[OAuth] Failed to persist callback port {}: {}", port, e);
+        // Persist the preferred port on initial setup. A fallback never replaces
+        // it, so the port users register (45819 by default) comes back as soon
+        // as it is free; a new dynamic port is saved as the fallback, so while
+        // the preferred port stays taken every run uses the same other port
+        // (stable redirect URIs for DCR clients and pre-registered apps).
+        if let Some(ref settings) = self.settings_repo {
+            let save = match port_source {
+                "preferred" if persisted_port.is_none() => Some(CALLBACK_PORT_SETTING),
+                "dynamic" => Some(CALLBACK_FALLBACK_PORT_SETTING),
+                _ => None,
+            };
+            if let Some(key) = save {
+                if let Err(e) = settings.set(key, &port.to_string()).await {
+                    warn!("[OAuth] Failed to persist {} {}: {}", key, port, e);
                 } else {
-                    info!("[OAuth] Persisted callback port {} for future use", port);
+                    info!("[OAuth] Persisted {} {} for future use", key, port);
                 }
             }
         }
@@ -1296,6 +1304,10 @@ impl OutboundOAuthManager {
             space_id, server_id
         );
 
+        // Taken before the registration is read: any cancel from here on (a
+        // Set/Clear of the client, disconnect, disable) supersedes this sign-in.
+        let ticket = self.registration_guards.ticket(space_id, server_id);
+
         // Check for existing valid/refreshable credentials
         if let Some(token_info) = self
             .get_stored_token(credential_repo.as_ref(), space_id, server_id)
@@ -1333,12 +1345,24 @@ impl OutboundOAuthManager {
         let existing_registration = match backend_oauth_repo.get(&space_id, server_id).await {
             Ok(reg) => reg,
             Err(e) => {
-                let is_user_configured_row = backend_oauth_repo
-                    .get_summary(&space_id, server_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .is_some_and(|s| s.user_configured);
+                // Without knowing whether the row is user-configured, a new DCR
+                // client could overwrite the user's pre-registered credentials.
+                let summary = match backend_oauth_repo.get_summary(&space_id, server_id).await {
+                    Ok(summary) => summary,
+                    Err(summary_err) => {
+                        let msg = format!(
+                            "Can't read the stored OAuth client registration ({}; {}). \
+                             Not registering a new client in its place; retry, or clear \
+                             OAuth Client credentials for this server.",
+                            e, summary_err
+                        );
+                        warn!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+                        self.log(&space_id_str, server_id, LogLevel::Error, msg.clone(), None)
+                            .await;
+                        return Err(anyhow::anyhow!("{}", msg));
+                    }
+                };
+                let is_user_configured_row = summary.is_some_and(|s| s.user_configured);
                 if is_user_configured_row {
                     let msg = format!(
                         "Stored pre-registered OAuth client secret could not be decrypted ({}). \
@@ -1503,7 +1527,8 @@ impl OutboundOAuthManager {
                 server_url,
                 credential_repo.clone(),
                 backend_oauth_repo.clone(),
-            );
+            )
+            .with_flow_ticket(ticket.clone());
             manager.set_credential_store(store);
         }
 
@@ -1625,6 +1650,12 @@ impl OutboundOAuthManager {
                 // code exchange so reconnects and token refreshes after restart pin it
                 // without re-discovering. Preserve user_configured and client_secret.
                 if is_user_configured {
+                    // The user may have saved or cleared the client during
+                    // discovery; then `reg` is stale and must not be written back.
+                    let _write = match ticket.lock_for_write().await {
+                        Ok(write) => write,
+                        Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                    };
                     let mut updated = reg.clone();
                     updated.server_url = server_url.to_string();
                     updated.redirect_uri = Some(redirect_uri.clone());
@@ -1641,8 +1672,16 @@ impl OutboundOAuthManager {
                     }
                 }
 
-                // Get scopes from discovered metadata
-                let scopes = Self::get_scopes_from_metadata(&discovered_metadata);
+                // A pre-registered app's own scopes when the user set them, since
+                // the app may allow fewer than the server advertises; otherwise
+                // the scopes from discovered metadata
+                let scopes = match reg.scope_override() {
+                    Some(scopes) => {
+                        info!("[OAuth] Using the client's configured scopes: {:?}", scopes);
+                        scopes
+                    }
+                    None => Self::get_scopes_from_metadata(&discovered_metadata),
+                };
 
                 // Configure the existing registration, with its client secret if set,
                 // and start the session without registering again
@@ -1702,7 +1741,12 @@ impl OutboundOAuthManager {
                         reg.redirect_uri, redirect_uri
                     );
                 }
-                // Delete the old registration since it can't be reused
+                // Delete the old registration since it can't be reused, unless the
+                // user replaced or cleared it since this sign-in read it
+                let _write = match ticket.lock_for_write().await {
+                    Ok(write) => write,
+                    Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                };
                 if let Err(e) = backend_oauth_repo.delete(&space_id, server_id).await {
                     warn!("[OAuth] Failed to delete old DCR: {}", e);
                 }
@@ -1876,9 +1920,14 @@ impl OutboundOAuthManager {
                         metadata_for_storage.as_ref(),
                         registered_client.as_ref(),
                     );
+                    let _write = match ticket.lock_for_write().await {
+                        Ok(write) => write,
+                        Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
+                    };
                     let saved = self
                         .save_registration(backend_oauth_repo.as_ref(), &registration)
                         .await;
+                    drop(_write);
                     // Without the saved registration, the tokens would be stored with a
                     // bare one and every refresh would go out without the secret. A
                     // public client loses nothing but its metadata, so it carries on.
@@ -1999,6 +2048,9 @@ impl OutboundOAuthManager {
         .await;
 
         // Register this flow for callback routing (shared server routes by state parameter)
+        if let Err(e) = ticket.check() {
+            return Err(self.superseded(&space_id_str, server_id, e).await);
+        }
         let callback_rx = self.register_pending_flow(
             state.clone(),
             space_id,
@@ -2009,6 +2061,16 @@ impl OutboundOAuthManager {
         // Store OAuth state for token exchange (keyed by state)
         self.oauth_states
             .insert(state.clone(), Arc::new(Mutex::new(oauth_state)));
+
+        // A cancel bumps the generation before it removes the pending flow, so
+        // one that ran between the check above and the insert is seen here.
+        if let Err(e) = ticket.check() {
+            self.pending_by_state.remove(&state);
+            self.oauth_states.remove(&state);
+            self.active_by_server
+                .remove_if(&(space_id, server_id.to_string()), |_, v| v == &state);
+            return Err(self.superseded(&space_id_str, server_id, e).await);
+        }
 
         // Spawn callback handler task (callback_rx will receive from shared server)
         let server_id_clone = server_id.to_string();
@@ -2022,6 +2084,7 @@ impl OutboundOAuthManager {
         let completion_tx = self.completion_tx.clone();
         let backend_oauth_repo_clone = backend_oauth_repo.clone();
         let flow_client_id_clone = flow_client_id.clone();
+        let flow_ticket = ticket;
 
         // Clone log manager for the spawned task
         let log_manager_clone = self.log_manager.clone();
@@ -2222,14 +2285,20 @@ impl OutboundOAuthManager {
                         // issued to it, so the next attempt registers a fresh client.
                         // Any other failure says nothing about the registration.
                         if Self::is_invalid_client(&e) {
-                            let dropped = Self::drop_rejected_client(
-                                backend_oauth_repo_clone.as_ref(),
-                                credential_repo_clone.as_ref(),
-                                space_id,
-                                &server_id_clone,
-                                &flow_client_id_clone,
-                            )
-                            .await;
+                            // A superseded sign-in leaves whatever is stored now alone.
+                            let dropped = match flow_ticket.lock_for_write().await {
+                                Ok(_write) => {
+                                    Self::drop_rejected_client(
+                                        backend_oauth_repo_clone.as_ref(),
+                                        credential_repo_clone.as_ref(),
+                                        space_id,
+                                        &server_id_clone,
+                                        &flow_client_id_clone,
+                                    )
+                                    .await
+                                }
+                                Err(_) => Ok(RejectedClientOutcome::KeptDifferentClient),
+                            };
                             match dropped {
                                 Ok(RejectedClientOutcome::KeptDifferentClient) => info!(
                                     "[OAuth] Client rejected for {}/{}, but the stored \
@@ -2401,6 +2470,20 @@ impl OutboundOAuthManager {
     }
 
     /// Extract state parameter from auth URL
+    /// Log and build the error for a sign-in superseded while it was starting.
+    async fn superseded(
+        &self,
+        space_id: &str,
+        server_id: &str,
+        reason: FlowSuperseded,
+    ) -> anyhow::Error {
+        let msg = format!("OAuth sign-in stopped: {}", reason);
+        info!("[OAuth] {} ({}/{})", msg, space_id, server_id);
+        self.log(space_id, server_id, LogLevel::Info, msg.clone(), None)
+            .await;
+        anyhow::anyhow!("{}", msg)
+    }
+
     fn extract_state_from_url(url: &str) -> Option<String> {
         url::Url::parse(url)
             .ok()?

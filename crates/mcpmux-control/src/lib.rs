@@ -675,6 +675,11 @@ pub struct ServersOAuthClientSetParams {
     /// Preferred loopback redirect host (`localhost` default or `127.0.0.1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redirect_host: Option<String>,
+    /// Scopes to request (space- or comma-separated), as set in the OAuth app.
+    /// Omitted keeps the saved scopes; empty requests the server's advertised
+    /// scopes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<String>,
 }
 
 impl std::fmt::Debug for ServersOAuthClientSetParams {
@@ -693,6 +698,7 @@ impl std::fmt::Debug for ServersOAuthClientSetParams {
                 &self.token_endpoint_auth_method,
             )
             .field("redirect_host", &self.redirect_host)
+            .field("scopes", &self.scopes)
             .finish()
     }
 }
@@ -875,6 +881,9 @@ pub struct OAuthClientStatusResponse {
     pub callback_port: u16,
     pub localhost_redirect_uri: String,
     pub loopback_ip_redirect_uri: String,
+    /// Scopes requested for a user-configured client, when overridden.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scopes: Option<String>,
 }
 
 /// `port.get` / `port.set` / `port.clear` response.
@@ -999,15 +1008,48 @@ pub enum FrameError {
     Io(#[from] std::io::Error),
 }
 
+/// Counts the bytes a serializer writes, so a frame buffer can be allocated
+/// at its final size.
+struct ByteCounter(usize);
+
+impl std::io::Write for ByteCounter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Append `data` to `buf`. When `buf` must grow, the bytes move into a new
+/// buffer and the old one is wiped (a plain `Vec` growth would free it as is).
+fn extend_zeroizing(buf: &mut zeroize::Zeroizing<Vec<u8>>, data: &[u8]) {
+    if buf.capacity() - buf.len() < data.len() {
+        let wanted = (buf.len() + data.len()).max(buf.capacity() * 2);
+        let mut grown = zeroize::Zeroizing::new(Vec::with_capacity(wanted.min(MAX_FRAME_LEN + 1)));
+        grown.extend_from_slice(buf);
+        *buf = grown;
+    }
+    buf.extend_from_slice(data);
+}
+
 /// Serialize `value` as one newline-terminated JSON frame.
-/// The temporary byte buffer is zeroized on drop so sensitive RPC payloads
-/// (such as OAuth client secrets) do not linger in freed heap memory.
+///
+/// Best effort against leaving secrets (such as OAuth client secrets) in
+/// freed memory: the frame is serialized once to measure it, then into a
+/// buffer of exactly that size, which never reallocates and is wiped on drop.
+/// Copies made by the OS (socket buffers) are out of reach.
 pub async fn write_frame<W, T>(writer: &mut W, value: &T) -> Result<(), FrameError>
 where
     W: tokio::io::AsyncWrite + Unpin,
     T: Serialize,
 {
-    let mut bytes = zeroize::Zeroizing::new(serde_json::to_vec(value)?);
+    let mut counter = ByteCounter(0);
+    serde_json::to_writer(&mut counter, value)?;
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(counter.0 + 1));
+    serde_json::to_writer(&mut *bytes, value)?;
     bytes.push(b'\n');
     tokio::io::AsyncWriteExt::write_all(writer, &bytes).await?;
     tokio::io::AsyncWriteExt::flush(writer).await?;
@@ -1016,7 +1058,11 @@ where
 
 /// Read exactly one newline-terminated JSON frame. Rejects frames larger than
 /// [`MAX_FRAME_LEN`] before buffering beyond the cap.
-/// The temporary frame buffer is zeroized on drop.
+///
+/// Best effort against leaving secrets in freed memory: the frame buffer is
+/// wiped on drop, and so is each smaller buffer it outgrows. Copies outside
+/// this function (the reader's own buffer, strings in the parsed value) are
+/// the caller's to handle; see [`take_params`].
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, FrameError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -1032,7 +1078,7 @@ where
             if buf.len() + pos > MAX_FRAME_LEN {
                 return Err(FrameError::TooLarge);
             }
-            buf.extend_from_slice(&available[..pos]);
+            extend_zeroizing(&mut buf, &available[..pos]);
             tokio::io::AsyncBufReadExt::consume(reader, pos + 1);
             break;
         }
@@ -1040,11 +1086,25 @@ where
             return Err(FrameError::TooLarge);
         }
         let len = available.len();
-        buf.extend_from_slice(available);
+        extend_zeroizing(&mut buf, available);
         tokio::io::AsyncBufReadExt::consume(reader, len);
     }
 
     Ok(serde_json::from_slice(&buf)?)
+}
+
+/// Deserialize a request's params by moving them out of the envelope.
+///
+/// Strings move into `T` instead of being copied, so a secret in the params
+/// (e.g. `servers.oauth-client.set`'s `client_secret`) is left only in `T`,
+/// which can wipe it, and not also in the envelope's `serde_json::Value`.
+pub fn take_params<T: DeserializeOwned>(request: &mut RequestEnvelope) -> serde_json::Result<T> {
+    let params = std::mem::take(&mut request.params);
+    if params.is_null() {
+        serde_json::from_value(serde_json::json!({}))
+    } else {
+        serde_json::from_value(params)
+    }
 }
 
 #[cfg(test)]
@@ -1081,6 +1141,7 @@ mod tests {
             clear_client_secret: false,
             token_endpoint_auth_method: Some("client_secret_post".to_string()),
             redirect_host: Some("localhost".to_string()),
+            scopes: None,
         };
         let debug = format!("{params:?}");
         assert!(!debug.contains("super-secret-token"), "leaked: {debug}");
@@ -1111,6 +1172,63 @@ mod tests {
         let decoded: RequestEnvelope = read_frame(&mut reader).await.unwrap();
         assert_eq!(decoded.request_id, "abc");
         assert_eq!(decoded.method, "ping");
+    }
+
+    #[tokio::test]
+    async fn frames_larger_than_the_read_buffer_round_trip() {
+        // Several reader-buffer refills, so the frame buffer grows a few times.
+        let big = "x".repeat(100_000);
+        let request = RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: "big".to_string(),
+            method: "ping".to_string(),
+            params: serde_json::json!({ "blob": big }),
+        };
+        let mut wire = Vec::new();
+        write_frame(&mut wire, &request).await.unwrap();
+        assert_eq!(wire.last(), Some(&b'\n'));
+        write_frame(&mut wire, &request).await.unwrap();
+
+        let mut reader = tokio::io::BufReader::with_capacity(1024, std::io::Cursor::new(wire));
+        for _ in 0..2 {
+            let decoded: RequestEnvelope = read_frame(&mut reader).await.unwrap();
+            assert_eq!(decoded.params["blob"].as_str().map(str::len), Some(100_000));
+        }
+        let end: Result<RequestEnvelope, _> = read_frame(&mut reader).await;
+        assert!(matches!(end, Err(FrameError::Closed)));
+    }
+
+    #[test]
+    fn extend_zeroizing_keeps_bytes_across_growth() {
+        let mut buf = zeroize::Zeroizing::new(Vec::new());
+        for chunk in [&b"ab"[..], b"cdef", b"", b"ghijklmnop"] {
+            extend_zeroizing(&mut buf, chunk);
+        }
+        assert_eq!(&buf[..], b"abcdefghijklmnop");
+    }
+
+    #[test]
+    fn take_params_moves_the_secret_out_of_the_envelope() {
+        let mut request = RequestEnvelope {
+            version: PROTOCOL_VERSION,
+            request_id: "r".to_string(),
+            method: Method::ServersOAuthClientSet.as_str().to_string(),
+            params: serde_json::json!({
+                "server_id": "hubspot",
+                "client_id": "cid",
+                "client_secret": "s3cret",
+            }),
+        };
+        let params: ServersOAuthClientSetParams = take_params(&mut request).unwrap();
+        assert_eq!(params.client_secret.as_deref(), Some("s3cret"));
+        assert!(request.params.is_null(), "no copy is left in the envelope");
+
+        let mut empty = RequestEnvelope {
+            params: serde_json::Value::Null,
+            ..request
+        };
+        let ping: Empty = take_params(&mut empty).unwrap();
+        let _ = ping;
     }
 
     #[tokio::test]

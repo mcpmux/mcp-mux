@@ -1133,9 +1133,10 @@ async fn protected_dcr_endpoint_is_classified_as_dcr_not_supported() {
 /// C2 & S3: `shutdown_callback_server()` releases both IPv4 and IPv6 loopback
 /// listeners immediately so a subsequent manager (e.g. after gateway restart)
 /// rebinds the exact same preferred port; and when the preferred port is
-/// transiently busy, the dynamic fallback port is NOT persisted over SQLite.
+/// busy, the dynamic fallback port is saved as the fallback (reused on the
+/// next start) but never over the preferred `oauth.callback_port`.
 #[tokio::test]
-async fn callback_server_shutdown_releases_port_and_dynamic_fallback_is_not_persisted() {
+async fn callback_server_shutdown_releases_port_and_fallback_port_is_stable() {
     use mcpmux_core::AppSettingsRepository;
     use mcpmux_storage::SqliteAppSettingsRepository;
 
@@ -1190,7 +1191,27 @@ async fn callback_server_shutdown_releases_port_and_dynamic_fallback_is_not_pers
         Some(preferred_port.to_string().as_str()),
         "transient dynamic fallback port must never overwrite persisted oauth.callback_port"
     );
+    assert_eq!(
+        settings_repo
+            .get("oauth.callback_fallback_port")
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(dynamic_port.to_string().as_str()),
+        "the dynamic port is saved as the fallback"
+    );
     manager2.shutdown_callback_server().await;
+
+    // 2b. While the preferred and default ports stay taken, the next start
+    //     reuses the same fallback port instead of a new random one, so DCR
+    //     clients and pre-registered apps keep a stable redirect URI.
+    let manager2b = OutboundOAuthManager::new().with_settings_repo(Arc::clone(&settings_repo));
+    assert_eq!(
+        manager2b.ensure_callback_port().await.unwrap(),
+        dynamic_port,
+        "a fallback port must stay stable across restarts"
+    );
+    manager2b.shutdown_callback_server().await;
     drop(_hold_default_v4);
 
     // 3. Shutting down manager1 releases preferred_port immediately so manager3
@@ -1244,4 +1265,199 @@ async fn ipv6_loopback_addr_in_use_triggers_clean_port_fallback() {
     );
     manager.shutdown_callback_server().await;
     drop(v6_squatter);
+}
+
+/// HubSpot-like metadata whose authorization-server document answers slowly,
+/// so a sign-in spends a while in discovery.
+async fn mount_slow_hubspot_like_metadata(mock_server: &MockServer, delay: Duration) {
+    let base = mock_server.uri();
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-protected-resource"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "resource": base,
+            "authorization_servers": [base],
+            "scopes_supported": [],
+        })))
+        .mount(mock_server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/.well-known/oauth-authorization-server"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({
+                    "issuer": base,
+                    "authorization_endpoint": format!("{}/oauth/authorize/user", base),
+                    "token_endpoint": format!("{}/oauth/v3/token", base),
+                    "response_types_supported": ["code"],
+                    "code_challenge_methods_supported": ["S256"],
+                    "token_endpoint_auth_methods_supported": ["client_secret_post"],
+                    "scopes_supported": [],
+                }))
+                .set_delay(delay),
+        )
+        .mount(mock_server)
+        .await;
+}
+
+fn user_client(space_id: Uuid, server_url: &str, client_id: &str) -> OutboundOAuthRegistration {
+    OutboundOAuthRegistration::new(
+        space_id,
+        SERVER_ID,
+        server_url,
+        client_id,
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some(format!("{client_id}-secret")))
+    .with_user_configured(true)
+}
+
+/// A Set or Clear of the pre-registered client while a sign-in is still in
+/// metadata discovery supersedes that sign-in: it must neither write the old
+/// client back over the new one, nor bring a cleared client back, nor open a
+/// browser for the old client.
+#[tokio::test]
+async fn set_or_clear_during_discovery_supersedes_the_sign_in() {
+    for clear in [false, true] {
+        let mock_server = MockServer::start().await;
+        mount_slow_hubspot_like_metadata(&mock_server, Duration::from_millis(500)).await;
+        let base = mock_server.uri();
+
+        let cred_repo: Arc<dyn CredentialRepository> = Arc::new(MockCredentialRepository::new());
+        let oauth_repo: Arc<dyn OutboundOAuthRepository> =
+            Arc::new(MockOutboundOAuthRepository::new());
+        let manager = Arc::new(OutboundOAuthManager::new());
+        let space_id = Uuid::new_v4();
+        oauth_repo
+            .save(&user_client(space_id, &base, "client-a"))
+            .await
+            .unwrap();
+
+        let flow = {
+            let (manager, cred_repo, oauth_repo, base) = (
+                manager.clone(),
+                cred_repo.clone(),
+                oauth_repo.clone(),
+                base.clone(),
+            );
+            tokio::spawn(async move {
+                manager
+                    .start_oauth_flow(cred_repo, oauth_repo, space_id, SERVER_ID, &base)
+                    .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // What set/clear_preregistered_oauth_client do, in this order.
+        {
+            let _lock = manager.lock_client_registration(space_id, SERVER_ID).await;
+            manager.cancel_flow_for_space(space_id, SERVER_ID);
+            if clear {
+                oauth_repo.delete(&space_id, SERVER_ID).await.unwrap();
+            } else {
+                oauth_repo
+                    .save(&user_client(space_id, &base, "client-b"))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        let err = flow
+            .await
+            .unwrap()
+            .expect_err("a superseded sign-in must not continue");
+        assert!(err.to_string().contains("OAuth sign-in stopped"), "{err}");
+        let stored = oauth_repo.get(&space_id, SERVER_ID).await.unwrap();
+        if clear {
+            assert!(stored.is_none(), "a cleared client must not come back");
+        } else {
+            let stored = stored.expect("new client kept");
+            assert_eq!(stored.client_id, "client-b");
+            assert_eq!(stored.client_secret.as_deref(), Some("client-b-secret"));
+        }
+        assert!(!manager.is_pending(space_id, SERVER_ID));
+        manager.shutdown_callback_server().await;
+    }
+}
+
+/// A registration store that can't be read at all (e.g. SQLITE_BUSY), while
+/// recording any write.
+#[derive(Default)]
+struct UnreadableOAuthRepo {
+    writes: std::sync::atomic::AtomicUsize,
+}
+
+#[async_trait::async_trait]
+impl OutboundOAuthRepository for UnreadableOAuthRepo {
+    async fn get(
+        &self,
+        _space_id: &Uuid,
+        _server_id: &str,
+    ) -> anyhow::Result<Option<OutboundOAuthRegistration>> {
+        anyhow::bail!("database is locked")
+    }
+
+    async fn save(&self, _registration: &OutboundOAuthRegistration) -> anyhow::Result<()> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn delete(&self, _space_id: &Uuid, _server_id: &str) -> anyhow::Result<()> {
+        self.writes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+
+    async fn list_for_space(
+        &self,
+        _space_id: &Uuid,
+    ) -> anyhow::Result<Vec<OutboundOAuthRegistration>> {
+        anyhow::bail!("database is locked")
+    }
+}
+
+/// When neither the registration nor its summary can be read, the stored row
+/// may be the user's pre-registered client: the sign-in must fail instead of
+/// registering a new DCR client over it.
+#[tokio::test]
+async fn unreadable_registration_and_summary_do_not_fall_back_to_dcr() {
+    let mock_server = MockServer::start().await;
+    let base = mock_server.uri();
+    mount_hubspot_like_metadata(
+        &mock_server,
+        serde_json::json!({ "registration_endpoint": format!("{}/register", base) }),
+    )
+    .await;
+    Mock::given(method("POST"))
+        .and(path("/register"))
+        .respond_with(ResponseTemplate::new(201).set_body_json(serde_json::json!({
+            "client_id": "dcr-client",
+            "redirect_uris": ["http://127.0.0.1:45819/oauth2redirect"],
+        })))
+        .expect(0)
+        .mount(&mock_server)
+        .await;
+
+    let oauth_repo = Arc::new(UnreadableOAuthRepo::default());
+    let manager = OutboundOAuthManager::new();
+    let err = manager
+        .start_oauth_flow(
+            Arc::new(MockCredentialRepository::new()),
+            oauth_repo.clone(),
+            Uuid::new_v4(),
+            SERVER_ID,
+            &base,
+        )
+        .await
+        .expect_err("an unreadable registration must stop the sign-in");
+    assert!(
+        err.to_string().contains("Not registering a new client"),
+        "{err}"
+    );
+    assert_eq!(
+        oauth_repo.writes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "nothing may be written over the unreadable registration"
+    );
+    manager.shutdown_callback_server().await;
 }

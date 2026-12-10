@@ -220,6 +220,10 @@ fn test_new_schema_objects_exist_after_migration() {
         column_exists(&db, "outbound_oauth_clients", "user_configured"),
         "migration 028 must add outbound_oauth_clients.user_configured"
     );
+    assert!(
+        column_exists(&db, "outbound_oauth_clients", "scopes"),
+        "migration 029 must add outbound_oauth_clients.scopes"
+    );
 }
 
 #[test]
@@ -246,7 +250,8 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
-                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;",
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;",
             )
             .expect("roll schema back to pre-020");
         assert!(
@@ -255,7 +260,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         );
     }
 
-    // 2. Reopen — run_migrations() must re-apply 020..=028.
+    // 2. Reopen — run_migrations() must re-apply 020..=029.
     let db = Database::open(&path).expect("reopen older DB");
     assert!(
         table_exists(&db, "inbound_client_api_keys"),
@@ -269,6 +274,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         "token_endpoint_auth_method",
         "client_secret_expires_at",
         "user_configured",
+        "scopes",
     ] {
         assert!(column_exists(&db, "outbound_oauth_clients", column));
     }
@@ -300,6 +306,7 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
                  INSERT INTO spaces (id, name, created_at, updated_at)
                      VALUES ('space-1', 'Old', datetime('now'), datetime('now'));
                  INSERT INTO outbound_oauth_clients
@@ -350,6 +357,7 @@ fn test_028_upgrade_from_027_preserves_credential_profiles_and_oauth_clients() {
             .execute_batch(
                 "DELETE FROM schema_migrations WHERE version >= 28;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
                  INSERT INTO spaces (id, name, created_at, updated_at)
                      VALUES ('space-27', 'V27 Space', datetime('now'), datetime('now'));
                  INSERT INTO credential_profiles (id, name, server_id, values_encrypted, created_at, updated_at)
@@ -433,6 +441,7 @@ fn reapply_023(path: &std::path::Path, seed: &str) -> Database {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
                  DELETE FROM app_settings WHERE key = 'gateway.auth_disabled';
                  {seed}"
             ))

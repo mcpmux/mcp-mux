@@ -110,6 +110,12 @@ pub struct OutboundOAuthRegistration {
     #[serde(default)]
     pub user_configured: bool,
 
+    /// Scopes to request for a user-configured client, space-separated, as set
+    /// in the user's OAuth app. `None` requests the scopes the server
+    /// advertises (as for DCR/CIMD clients).
+    #[serde(default)]
+    pub scopes: Option<String>,
+
     /// When the client was registered
     pub created_at: DateTime<Utc>,
 
@@ -132,6 +138,9 @@ pub struct OutboundOAuthClientSummary {
     pub token_endpoint_auth_method: Option<String>,
     pub redirect_uri: Option<String>,
     pub user_configured: bool,
+    /// Scope override of a user-configured client (space-separated), if any.
+    #[serde(default)]
+    pub scopes: Option<String>,
 }
 
 impl OutboundOAuthClientSummary {
@@ -152,6 +161,7 @@ impl From<OutboundOAuthRegistration> for OutboundOAuthClientSummary {
             token_endpoint_auth_method: reg.token_endpoint_auth_method.clone(),
             redirect_uri: reg.redirect_uri.clone(),
             user_configured: reg.user_configured,
+            scopes: reg.scopes.clone(),
         }
     }
 }
@@ -263,6 +273,43 @@ pub fn validate_auth_method_secret_combination(
     }
 }
 
+/// Maximum accepted length for a pre-registered client's scope override.
+pub const MAX_OAUTH_SCOPES_LEN: usize = 4096;
+
+/// Validate and normalize a pre-registered client's scope override.
+///
+/// Accepts scopes separated by spaces or commas. Each must be an RFC 6749
+/// §3.3 scope token (printable ASCII except space, `"` and `\`). Duplicates
+/// are dropped, order is kept. Returns the space-separated scopes, or `None`
+/// when there are none (request the scopes the server advertises).
+pub fn normalize_preregistered_scopes(raw: &str) -> Result<Option<String>, String> {
+    if raw.len() > MAX_OAUTH_SCOPES_LEN {
+        return Err(format!(
+            "scopes exceed maximum length of {MAX_OAUTH_SCOPES_LEN} bytes"
+        ));
+    }
+    let mut scopes: Vec<&str> = Vec::new();
+    for scope in raw.split(|c: char| c.is_whitespace() || c == ',') {
+        if scope.is_empty() {
+            continue;
+        }
+        if let Some(bad) = scope
+            .chars()
+            .find(|&c| !matches!(c, '\x21' | '\x23'..='\x5B' | '\x5D'..='\x7E'))
+        {
+            return Err(format!(
+                "scope '{}' contains an invalid character {:?}",
+                scope.escape_debug(),
+                bad
+            ));
+        }
+        if !scopes.contains(&scope) {
+            scopes.push(scope);
+        }
+    }
+    Ok((!scopes.is_empty()).then(|| scopes.join(" ")))
+}
+
 /// Validate and normalize an optional loopback `redirect_host` choice for a
 /// pre-registered OAuth client. Defaults to `"localhost"` when omitted.
 pub fn normalize_preregistered_redirect_host(
@@ -299,6 +346,7 @@ impl OutboundOAuthRegistration {
             redirect_uri: Some(redirect_uri.into()),
             metadata: None,
             user_configured: false,
+            scopes: None,
             created_at: now,
             updated_at: now,
         }
@@ -326,6 +374,7 @@ impl OutboundOAuthRegistration {
             redirect_uri: Some(redirect_uri.into()),
             metadata: Some(metadata),
             user_configured: false,
+            scopes: None,
             created_at: now,
             updated_at: now,
         }
@@ -335,6 +384,25 @@ impl OutboundOAuthRegistration {
     pub fn with_user_configured(mut self, user_configured: bool) -> Self {
         self.user_configured = user_configured;
         self
+    }
+
+    /// Set the scopes to request (space-separated); `None` requests the
+    /// scopes the server advertises
+    pub fn with_scopes(mut self, scopes: Option<String>) -> Self {
+        self.scopes = scopes;
+        self
+    }
+
+    /// The scope override of a user-configured client, split into scopes.
+    /// `None` when the client has none, or isn't user-configured.
+    pub fn scope_override(&self) -> Option<Vec<String>> {
+        if !self.user_configured {
+            return None;
+        }
+        self.scopes
+            .as_deref()
+            .map(|scopes| scopes.split_whitespace().map(str::to_string).collect())
+            .filter(|scopes: &Vec<String>| !scopes.is_empty())
     }
 
     /// Loopback host preferred by this registration (`"localhost"` or `"127.0.0.1"`).
@@ -399,6 +467,7 @@ impl std::fmt::Debug for OutboundOAuthRegistration {
             .field("redirect_uri", &self.redirect_uri)
             .field("metadata", &self.metadata)
             .field("user_configured", &self.user_configured)
+            .field("scopes", &self.scopes)
             .field("created_at", &self.created_at)
             .field("updated_at", &self.updated_at)
             .finish()
@@ -520,6 +589,44 @@ mod tests {
         let mut user_no_uri = user_localhost.clone();
         user_no_uri.redirect_uri = None;
         assert_eq!(user_no_uri.callback_host(), "localhost");
+    }
+
+    #[test]
+    fn scope_override_normalization_and_use() {
+        assert_eq!(normalize_preregistered_scopes("").unwrap(), None);
+        assert_eq!(normalize_preregistered_scopes(" , ").unwrap(), None);
+        assert_eq!(
+            normalize_preregistered_scopes(
+                "crm.objects.contacts.read, oauth  crm.objects.contacts.read"
+            )
+            .unwrap()
+            .as_deref(),
+            Some("crm.objects.contacts.read oauth")
+        );
+        assert_eq!(
+            normalize_preregistered_scopes("api://app-id/user_impersonation offline_access")
+                .unwrap()
+                .as_deref(),
+            Some("api://app-id/user_impersonation offline_access")
+        );
+        assert!(normalize_preregistered_scopes("bad\"scope").is_err());
+        assert!(normalize_preregistered_scopes("caf\u{e9}").is_err());
+        assert!(normalize_preregistered_scopes(&"a".repeat(MAX_OAUTH_SCOPES_LEN + 1)).is_err());
+
+        let user = registration()
+            .with_user_configured(true)
+            .with_scopes(Some("a b".to_string()));
+        assert_eq!(
+            user.scope_override(),
+            Some(vec!["a".to_string(), "b".to_string()])
+        );
+        // Only a user-configured client's override counts
+        let dcr = registration().with_scopes(Some("a b".to_string()));
+        assert_eq!(dcr.scope_override(), None);
+        assert_eq!(
+            registration().with_user_configured(true).scope_override(),
+            None
+        );
     }
 
     #[test]

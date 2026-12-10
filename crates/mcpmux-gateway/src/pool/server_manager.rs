@@ -1114,6 +1114,16 @@ impl ServerManager {
     /// or cancelled flow overwrite a newer connection/authentication flow (for
     /// example an immediate "Save & Connect" right after cancelling an older
     /// flow).
+    ///
+    /// The failure applies only when it comes from the flow the state records
+    /// (its authorization URL carries `flow_state`). With no flow recorded:
+    /// - a cancellation is always stale, since whatever cancelled the flow
+    ///   (disconnect, disable, cancel, a client change) already set the state;
+    /// - while a connect or sign-in is starting (`Connecting`, or
+    ///   `Authenticating` before its URL is recorded) the failure belongs to an
+    ///   older flow, and the new one sets its own outcome;
+    /// - otherwise (e.g. a flow started without `set_authenticating`) the
+    ///   failure is shown as before.
     pub async fn handle_oauth_failure(
         &self,
         key: &ServerKey,
@@ -1121,9 +1131,15 @@ impl ServerManager {
         message: String,
         cancelled: bool,
     ) {
-        if let Some(entry) = self.states.get(key) {
-            let state = entry.read().await;
-            if let Some(ref auth) = state.auth {
+        let Some(entry) = self.states.get(key) else {
+            if !cancelled {
+                self.set_auth_required(key, Some(message)).await;
+            }
+            return;
+        };
+        let state = entry.read().await;
+        match state.auth.as_ref() {
+            Some(auth) => {
                 let active_state = url::Url::parse(&auth.auth_url).ok().and_then(|u| {
                     u.query_pairs()
                         .find(|(k, _)| k == "state")
@@ -1132,21 +1148,35 @@ impl ServerManager {
                 if active_state.as_deref().is_some_and(|s| s != flow_state) {
                     debug!(
                         server_id = %key.server_id,
-                        "[ServerManager] Ignoring stale OAuth failure for superseded flow"
+                        "[ServerManager] Ignoring OAuth failure from a superseded flow"
                     );
                     return;
                 }
-            } else if cancelled && state.status != ConnectionStatus::Authenticating {
+            }
+            None if cancelled => {
                 debug!(
                     server_id = %key.server_id,
                     status = ?state.status,
-                    "[ServerManager] Ignoring OAuth cancellation event after state already reset"
+                    "[ServerManager] Ignoring OAuth cancellation; state was already reset"
                 );
                 return;
             }
-        } else if cancelled {
-            return;
+            None if matches!(
+                state.status,
+                ConnectionStatus::Connecting | ConnectionStatus::Authenticating
+            ) =>
+            {
+                debug!(
+                    server_id = %key.server_id,
+                    status = ?state.status,
+                    "[ServerManager] Ignoring OAuth failure while a newer flow is starting"
+                );
+                return;
+            }
+            None => {}
         }
+        drop(state);
+        drop(entry);
 
         self.set_auth_required(key, Some(message)).await;
     }

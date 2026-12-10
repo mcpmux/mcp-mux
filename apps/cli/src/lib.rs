@@ -443,6 +443,7 @@ async fn run_servers_oauth_client(
             clear_secret,
             auth_method,
             redirect_host,
+            scopes,
         } => {
             let mut secret = resolve_cli_client_secret(
                 *client_secret_stdin,
@@ -457,6 +458,7 @@ async fn run_servers_oauth_client(
                 clear_client_secret: *clear_secret,
                 token_endpoint_auth_method: auth_method.clone(),
                 redirect_host: redirect_host.clone(),
+                scopes: scopes.clone(),
             };
             let value = client.call(Method::ServersOAuthClientSet, &params).await?;
             emit(&cli.output, &value, render_oauth_client_status)
@@ -510,7 +512,9 @@ fn resolve_cli_client_secret(
 fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::Zeroizing<String>> {
     use std::io::Read;
 
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    // Sized for the whole capped input up front: a growing Vec would free
+    // earlier copies of the secret without wiping them.
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_SECRET_INPUT_BYTES + 1));
     reader
         .take((MAX_SECRET_INPUT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
@@ -622,8 +626,9 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
     std::io::stderr().flush()?;
 
     // Read directly from fd rather than BufRead::read_line so EINTR from Ctrl+C
-    // is observed immediately instead of retried by stdlib.
-    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    // is observed immediately instead of retried by stdlib. Sized for the cap,
+    // so pushes never reallocate (and free an unwiped copy).
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_SECRET_INPUT_BYTES));
     let mut byte = 0u8;
     loop {
         if PROMPT_INTERRUPTED.load(Ordering::SeqCst) {
@@ -770,7 +775,8 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
     eprint!("OAuth client secret: ");
     std::io::stderr().flush()?;
 
-    let mut input = zeroize::Zeroizing::new(String::new());
+    // Sized for the capped input, so reading never reallocates.
+    let mut input = zeroize::Zeroizing::new(String::with_capacity(MAX_SECRET_INPUT_BYTES + 1));
     let mut locked = std::io::stdin()
         .lock()
         .take((MAX_SECRET_INPUT_BYTES + 1) as u64);
@@ -1661,6 +1667,15 @@ fn render_oauth_client_status(value: &Value) -> Result<()> {
             &auth_method
         }
     );
+    let scopes = str_at(value, "scopes");
+    println!(
+        "scopes: {}",
+        if scopes.is_empty() {
+            "advertised by the server"
+        } else {
+            &scopes
+        }
+    );
     println!("redirect_uri: {}", str_at(value, "redirect_uri"));
     Ok(())
 }
@@ -2254,6 +2269,8 @@ mod tests {
             "client_secret_post",
             "--redirect-host",
             "localhost",
+            "--scopes",
+            "crm.objects.contacts.read oauth",
         ])
         .unwrap();
         match parsed.command {
@@ -2267,10 +2284,12 @@ mod tests {
                                 client_secret_stdin,
                                 auth_method,
                                 redirect_host,
+                                scopes,
                                 ..
                             },
                     },
             } => {
+                assert_eq!(scopes.as_deref(), Some("crm.objects.contacts.read oauth"));
                 assert_eq!(server_id, "hubspot");
                 assert_eq!(client_id, "hs-123");
                 assert!(client_secret_stdin);

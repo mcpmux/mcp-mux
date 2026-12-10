@@ -405,34 +405,37 @@ impl PoolService {
         // inserted (and spawned) behind the sweeps below.
         self.shutting_down.store(true, Ordering::SeqCst);
 
-        // Close established connections first, so waiting on a slow in-flight
-        // connect below can never delay them past a caller's timeout.
-        let mut total = self.drain_instances().await;
-
-        // Wait for connects that were already past the flag check. Each holds
-        // its key's lock until it has reaped its own instance
-        // (`reap_if_shutting_down`), so once every lock has been acquired none
-        // is still spawning. Locks created after the flag was set belong to
-        // callers that will see it and bail.
-        let locks: Vec<_> = self
-            .connect_locks
-            .iter()
-            .map(|entry| Arc::clone(entry.value()))
-            .collect();
-        for lock in locks {
-            drop(lock.lock().await);
-        }
-
-        // Anything inserted between the first sweep and those connects ending.
-        total += self.drain_instances().await;
-
         // Release the shared OAuth loopback callback server sockets (IPv4 + IPv6)
-        // immediately so restarting the gateway can rebind the preferred callback
-        // port (45819) instead of falling back to an ephemeral port.
-        self.connection_service
-            .oauth_manager()
-            .shutdown_callback_server()
-            .await;
+        // alongside the drain, not after it: callers bound the whole shutdown
+        // with a timeout, and a slow drain must not leave the callback port held
+        // for the next gateway start, which would then fall back to another port.
+        let oauth_manager = self.connection_service.oauth_manager();
+        let release_callback = oauth_manager.shutdown_callback_server();
+
+        let drain = async {
+            // Close established connections first, so waiting on a slow in-flight
+            // connect below can never delay them past a caller's timeout.
+            let total = self.drain_instances().await;
+
+            // Wait for connects that were already past the flag check. Each holds
+            // its key's lock until it has reaped its own instance
+            // (`reap_if_shutting_down`), so once every lock has been acquired none
+            // is still spawning. Locks created after the flag was set belong to
+            // callers that will see it and bail.
+            let locks: Vec<_> = self
+                .connect_locks
+                .iter()
+                .map(|entry| Arc::clone(entry.value()))
+                .collect();
+            for lock in locks {
+                drop(lock.lock().await);
+            }
+
+            // Anything inserted between the first sweep and those connects ending.
+            total + self.drain_instances().await
+        };
+
+        let ((), total) = tokio::join!(release_callback, drain);
 
         info!(
             "[PoolService] Released {} backend connection(s) for gateway shutdown",

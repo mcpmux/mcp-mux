@@ -976,7 +976,7 @@ async fn test_outbound_oauth_save_checkpoints_wal_on_secret_rotation_and_clear()
 }
 
 #[tokio::test]
-async fn test_user_space_sync_removal_cleans_up_outbound_oauth_and_credentials() {
+async fn test_user_space_sync_removal_purges_credentials_only_once_committed() {
     use mcpmux_core::application::UserSpaceSyncService;
 
     let temp_dir = tempfile::tempdir().unwrap();
@@ -1050,26 +1050,14 @@ async fn test_user_space_sync_removal_cleans_up_outbound_oauth_and_credentials()
     .await
     .unwrap();
 
-    // Remove the server from <space_id>.json and re-sync
-    std::fs::write(
-        &space_file,
-        serde_json::json!({ "mcpServers": {} }).to_string(),
-    )
-    .unwrap();
-    let result = sync_service
-        .sync_from_file(&space.id.to_string(), &space_file)
-        .await
-        .unwrap();
-    assert_eq!(result.removed, vec!["custom-hubspot".to_string()]);
-
-    assert!(
+    let space_id = space.id.to_string();
+    let has_client = || async {
         OutboundOAuthRepository::get(oauth_repo.as_ref(), &space.id, "custom-hubspot")
             .await
             .unwrap()
-            .is_none(),
-        "UserSpaceSyncService removal must delete orphaned outbound_oauth_clients row"
-    );
-    assert!(
+            .is_some()
+    };
+    let has_token = || async {
         CredentialRepository::get(
             cred_repo.as_ref(),
             &space.id,
@@ -1078,7 +1066,69 @@ async fn test_user_space_sync_removal_cleans_up_outbound_oauth_and_credentials()
         )
         .await
         .unwrap()
-        .is_none(),
-        "UserSpaceSyncService removal must delete orphaned credentials"
+        .is_some()
+    };
+
+    // 1. Removing the server from <space_id>.json and re-syncing keeps its
+    //    credentials: the removal may be undone (a failed import, an editor
+    //    saving a half-edited file).
+    std::fs::write(
+        &space_file,
+        serde_json::json!({ "mcpServers": {} }).to_string(),
+    )
+    .unwrap();
+    let result = sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    assert_eq!(result.removed, vec!["custom-hubspot".to_string()]);
+    assert!(
+        has_client().await,
+        "a sync must not delete the OAuth client"
+    );
+    assert!(has_token().await, "a sync must not delete the tokens");
+
+    // 2. The server comes back (the import was undone): a late purge skips it.
+    std::fs::write(
+        &space_file,
+        serde_json::json!({
+            "mcpServers": { "custom-hubspot": { "url": "https://mcp.hubspot.com/" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    sync_service
+        .purge_removed_server_credentials(&space_id, &result.removed)
+        .await;
+    assert!(
+        has_client().await,
+        "a reinstalled server keeps its OAuth client"
+    );
+    assert!(has_token().await, "a reinstalled server keeps its tokens");
+
+    // 3. Once a removal is committed, purging deletes both.
+    std::fs::write(
+        &space_file,
+        serde_json::json!({ "mcpServers": {} }).to_string(),
+    )
+    .unwrap();
+    let result = sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    sync_service
+        .purge_removed_server_credentials(&space_id, &result.removed)
+        .await;
+    assert!(
+        !has_client().await,
+        "a committed removal must delete the orphaned outbound_oauth_clients row"
+    );
+    assert!(
+        !has_token().await,
+        "a committed removal must delete the orphaned credentials"
     );
 }

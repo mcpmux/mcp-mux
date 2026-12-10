@@ -31,6 +31,8 @@ export interface ServerOAuthClientInfo {
   callbackPort: number;
   localhostRedirectUri: string;
   loopbackIpRedirectUri: string;
+  /** Scopes requested for a user-configured client, when overridden. */
+  scopes?: string | null;
 }
 
 /** Request payload for saving a pre-registered OAuth client. */
@@ -40,6 +42,11 @@ export interface SetServerOAuthClientRequest {
   clearClientSecret?: boolean;
   tokenEndpointAuthMethod?: TokenEndpointAuthMethod | null;
   redirectHost?: OAuthRedirectHost;
+  /**
+   * Scopes to request (space- or comma-separated). Omitted keeps the saved
+   * scopes; an empty string requests the scopes the server advertises.
+   */
+  scopes?: string;
 }
 
 /** Get McpMux's active loopback OAuth redirect URLs. */

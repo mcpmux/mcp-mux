@@ -72,6 +72,7 @@ export function OAuthClientCredentialsModal({
   const [clearSecret, setClearSecret] = useState(false);
   const [authMethod, setAuthMethod] = useState<TokenEndpointAuthMethod>('auto');
   const [redirectHost, setRedirectHost] = useState<OAuthRedirectHost>('localhost');
+  const [scopes, setScopes] = useState('');
   const [copied, setCopied] = useState(false);
 
   const targetKey = `${spaceId}:${serverId}`;
@@ -115,6 +116,7 @@ export function OAuthClientCredentialsModal({
     setClearSecret(false);
     setAuthMethod('auto');
     setRedirectHost('localhost');
+    setScopes('');
     setCopied(false);
     setConfirmingClear(false);
 
@@ -126,10 +128,12 @@ export function OAuthClientCredentialsModal({
           setClientId(data.clientId ?? '');
           setRedirectHost(data.redirectHost);
           setAuthMethod((data.tokenEndpointAuthMethod as TokenEndpointAuthMethod | null) ?? 'auto');
+          setScopes(data.scopes ?? '');
         } else {
           setClientId('');
           setRedirectHost('localhost');
           setAuthMethod('auto');
+          setScopes('');
         }
         setClientSecret('');
         setClearSecret(false);
@@ -225,8 +229,12 @@ export function OAuthClientCredentialsModal({
         clientId: trimmedClientId,
         clientSecret: hasSecretInput ? clientSecret : undefined,
         clearClientSecret: clearSecret,
-        tokenEndpointAuthMethod: authMethod === 'auto' ? null : authMethod,
+        // Always send the selected method. 'auto' explicitly resets a saved
+        // override; null/undefined would mean "keep the saved method".
+        tokenEndpointAuthMethod: authMethod,
         redirectHost,
+        // Always sent: empty requests the scopes the server advertises.
+        scopes: scopes.trim(),
       });
       if (!mountedRef.current || targetKeyRef.current !== requestTarget) return;
       onSaved(updated, shouldConnect);
@@ -592,6 +600,37 @@ export function OAuthClientCredentialsModal({
                   </option>
                   <option value="none">none (public client / PKCE only)</option>
                 </select>
+              </div>
+
+              {/* Scopes */}
+              <div>
+                <label
+                  htmlFor="oauth-scopes-input"
+                  className="mb-1 block text-sm font-medium text-[rgb(var(--foreground))]"
+                >
+                  Scopes{' '}
+                  <span className="text-xs font-normal text-[rgb(var(--muted))]">(optional)</span>
+                </label>
+                <input
+                  id="oauth-scopes-input"
+                  type="text"
+                  value={scopes}
+                  onChange={(e) => {
+                    setScopes(e.target.value);
+                    if (error) setError(null);
+                  }}
+                  placeholder="Leave empty to request the scopes the server advertises"
+                  autoComplete="off"
+                  autoCorrect="off"
+                  autoCapitalize="off"
+                  spellCheck={false}
+                  disabled={formDisabled}
+                  className="input w-full font-mono text-sm"
+                  data-testid="oauth-scopes-input"
+                />
+                <p className="mt-1 text-xs text-[rgb(var(--muted))]">
+                  The scopes your OAuth app allows, separated by spaces.
+                </p>
               </div>
             </>
           )}

@@ -14,10 +14,11 @@
 use std::fmt;
 
 use mcpmux_core::{
-    branding, normalize_preregistered_redirect_host, normalize_token_endpoint_auth_method,
-    validate_auth_method_secret_combination, validate_preregistered_client_id,
-    validate_preregistered_client_secret, AppSettingsRepository, DomainEvent, InstalledServer,
-    OutboundOAuthClientSummary, OutboundOAuthRegistration,
+    branding, normalize_preregistered_redirect_host, normalize_preregistered_scopes,
+    normalize_token_endpoint_auth_method, validate_auth_method_secret_combination,
+    validate_preregistered_client_id, validate_preregistered_client_secret, AppSettingsRepository,
+    DomainEvent, InstalledServer, OutboundOAuthClientSummary, OutboundOAuthRegistration,
+    TransportConfig,
 };
 use mcpmux_gateway::pool::checked_oauth_url;
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
@@ -55,6 +56,10 @@ pub struct SetOutboundOAuthClientInput {
     pub token_endpoint_auth_method: Option<String>,
     /// Preferred loopback callback host (`localhost` default or `127.0.0.1`).
     pub redirect_host: Option<String>,
+    /// Scopes to request, separated by spaces or commas. `None` keeps the
+    /// existing user-configured override on updates; `Some("")` removes it
+    /// (request the scopes the server advertises).
+    pub scopes: Option<String>,
 }
 
 impl fmt::Debug for SetOutboundOAuthClientInput {
@@ -71,6 +76,7 @@ impl fmt::Debug for SetOutboundOAuthClientInput {
                 &self.token_endpoint_auth_method,
             )
             .field("redirect_host", &self.redirect_host)
+            .field("scopes", &self.scopes)
             .finish()
     }
 }
@@ -114,15 +120,31 @@ pub async fn resolve_oauth_callback_port(
         .unwrap_or(branding::DEFAULT_OAUTH_CALLBACK_PORT)
 }
 
+/// Verify that `installed`'s cached definition declares an HTTP transport,
+/// without resolving inputs or linked credential profiles.
+fn ensure_http_transport(
+    installed: &InstalledServer,
+    server_id: &str,
+) -> Result<(), OutboundOAuthError> {
+    let definition = installed.get_definition().ok_or_else(|| {
+        OutboundOAuthError::Invalid(format!("Server '{server_id}' has no cached definition"))
+    })?;
+    match definition.transport {
+        TransportConfig::Http { .. } => Ok(()),
+        TransportConfig::Stdio { .. } => Err(OutboundOAuthError::Invalid(
+            "Pre-registered OAuth clients are only supported for HTTP servers".to_string(),
+        )),
+    }
+}
+
 /// Verify that `installed` uses an HTTP transport (resolving any linked PR #299
-/// `CredentialProfile` placeholders) and, when `require_acceptable_oauth_url` is
-/// set, enforce that the resolved URL is a concrete `https://` or loopback
-/// `http://` endpoint with no unresolved `${input:...}` templates.
+/// `CredentialProfile` placeholders) and that the resolved URL is a concrete
+/// `https://` or loopback `http://` endpoint with no unresolved `${input:...}`
+/// templates.
 async fn resolve_http_server_url(
     runtime: &Runtime,
     installed: &InstalledServer,
     server_id: &str,
-    require_acceptable_oauth_url: bool,
 ) -> Result<String, OutboundOAuthError> {
     let definition = installed.get_definition().ok_or_else(|| {
         OutboundOAuthError::Invalid(format!("Server '{server_id}' has no cached definition"))
@@ -144,10 +166,6 @@ async fn resolve_http_server_url(
             "Pre-registered OAuth clients are only supported for HTTP servers".to_string(),
         )
     })?;
-
-    if !require_acceptable_oauth_url {
-        return Ok(raw_url.to_string());
-    }
 
     if raw_url.trim().is_empty() {
         return Err(OutboundOAuthError::Invalid(
@@ -173,6 +191,23 @@ async fn resolve_http_server_url(
     })?;
 
     Ok(parsed.into())
+}
+
+/// Hold the server's client-registration lock when a gateway is running (no
+/// sign-in can be in progress without one).
+async fn lock_client_registration(
+    handles: &OutboundOAuthRuntimeHandles<'_>,
+    space_id: Uuid,
+    server_id: &str,
+) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+    match handles.pool_service {
+        Some(pool) => Some(
+            pool.oauth_manager()
+                .lock_client_registration(space_id, server_id)
+                .await,
+        ),
+        None => None,
+    }
 }
 
 /// Tear down live connections, pending OAuth flows, stored tokens, cached
@@ -283,7 +318,7 @@ pub async fn set_preregistered_oauth_client(
             ))
         })?;
 
-    let server_url = resolve_http_server_url(runtime, &installed, server_id, true).await?;
+    let server_url = resolve_http_server_url(runtime, &installed, server_id).await?;
 
     let client_id =
         validate_preregistered_client_id(&input.client_id).map_err(OutboundOAuthError::Invalid)?;
@@ -298,6 +333,10 @@ pub async fn set_preregistered_oauth_client(
         )),
         None => None,
     };
+
+    // Held from the read of the current registration until the new one is
+    // written: a sign-in that started earlier can't write in between.
+    let _registration_lock = lock_client_registration(&handles, space_id, server_id).await;
 
     let repo = &runtime.repositories.backend_oauth;
     // Zero-decryption metadata lookup first so replacing or clearing an
@@ -358,6 +397,13 @@ pub async fn set_preregistered_oauth_client(
     validate_auth_method_secret_combination(auth_method.as_deref(), effective_secret.is_some())
         .map_err(OutboundOAuthError::Invalid)?;
 
+    // Like the auth method: kept on partial updates when omitted.
+    let scopes = match input.scopes.as_deref() {
+        Some(raw) => normalize_preregistered_scopes(raw).map_err(OutboundOAuthError::Invalid)?,
+        None if existing_is_user => existing_summary.as_ref().and_then(|s| s.scopes.clone()),
+        None => None,
+    };
+
     let default_host = existing_summary
         .as_ref()
         .filter(|s| s.user_configured)
@@ -391,6 +437,7 @@ pub async fn set_preregistered_oauth_client(
         redirect_uri: Some(redirect_uri),
         metadata: None,
         user_configured: true,
+        scopes,
         created_at: now,
         updated_at: now,
     };
@@ -443,9 +490,15 @@ pub async fn clear_preregistered_oauth_client(
         })?;
 
     // Reject stdio servers before touching pool instances, tokens, or ServerManager.
-    let _ = resolve_http_server_url(runtime, &installed, server_id, false).await?;
+    // Only the cached definition's transport kind is checked: resolving the full
+    // transport would decrypt a linked credential profile, and an unreadable
+    // profile (e.g. after a master key reset) must not block clearing the client.
+    ensure_http_transport(&installed, server_id)?;
 
-    // Tear down live instance, pending OAuth flows, and tokens before deleting.
+    // Tear down live instance, pending OAuth flows, and tokens before deleting,
+    // holding the registration lock so a sign-in that started earlier can't
+    // write the registration back after it is deleted.
+    let _registration_lock = lock_client_registration(&handles, space_id, server_id).await;
     reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
 
     runtime
@@ -486,11 +539,14 @@ mod tests {
     use std::sync::Arc;
 
     use mcpmux_core::{
-        AuthConfig, CredentialProfile, HostingType, InstalledServer, OutboundOAuthRegistration,
-        OutboundOAuthRepository, ServerDefinition, ServerSource, Space, TransportConfig,
-        TransportMetadata,
+        AuthConfig, CredentialProfile, CredentialProfileRepository, HostingType, InstalledServer,
+        OutboundOAuthRegistration, OutboundOAuthRepository, ServerDefinition, ServerSource, Space,
+        TransportConfig, TransportMetadata,
     };
-    use mcpmux_storage::{generate_master_key, FieldEncryptor, SqliteOutboundOAuthRepository};
+    use mcpmux_storage::{
+        generate_master_key, FieldEncryptor, SqliteCredentialProfileRepository,
+        SqliteOutboundOAuthRepository,
+    };
 
     use crate::{KeyProviderPolicy, RuntimeBuilder};
 
@@ -605,6 +661,7 @@ mod tests {
                 clear_client_secret: false,
                 token_endpoint_auth_method: None,
                 redirect_host: None,
+                scopes: None,
             },
             OutboundOAuthRuntimeHandles::default(),
         )
@@ -632,6 +689,7 @@ mod tests {
                 clear_client_secret: false,
                 token_endpoint_auth_method: None,
                 redirect_host: None,
+                scopes: None,
             },
             OutboundOAuthRuntimeHandles::default(),
         )
@@ -669,6 +727,7 @@ mod tests {
                 clear_client_secret: false,
                 token_endpoint_auth_method: Some("client_secret_post".to_string()),
                 redirect_host: None,
+                scopes: None,
             },
             OutboundOAuthRuntimeHandles::default(),
         )
@@ -728,6 +787,7 @@ mod tests {
                 clear_client_secret: false,
                 token_endpoint_auth_method: None,
                 redirect_host: None,
+                scopes: None,
             },
             OutboundOAuthRuntimeHandles::default(),
         )
@@ -746,6 +806,185 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(saved.client_secret.as_deref(), Some("recovered-secret"));
+    }
+
+    #[tokio::test]
+    async fn scope_override_is_normalized_kept_on_partial_updates_and_removable() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "scoped",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        let input = |scopes: Option<&str>| SetOutboundOAuthClientInput {
+            client_id: "cid".to_string(),
+            client_secret: None,
+            clear_client_secret: false,
+            token_endpoint_auth_method: None,
+            redirect_host: None,
+            scopes: scopes.map(str::to_string),
+        };
+        let set = |scopes: Option<&'static str>| {
+            set_preregistered_oauth_client(
+                &runtime,
+                space.id,
+                "scoped",
+                input(scopes),
+                OutboundOAuthRuntimeHandles::default(),
+            )
+        };
+
+        let (summary, _) = set(Some("contacts.read, offline_access contacts.read"))
+            .await
+            .unwrap();
+        assert_eq!(
+            summary.scopes.as_deref(),
+            Some("contacts.read offline_access")
+        );
+
+        // Omitted: kept
+        let (summary, _) = set(None).await.unwrap();
+        assert_eq!(
+            summary.scopes.as_deref(),
+            Some("contacts.read offline_access")
+        );
+        let stored = runtime
+            .repositories
+            .backend_oauth
+            .get(&space.id, "scoped")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stored.scope_override(),
+            Some(vec![
+                "contacts.read".to_string(),
+                "offline_access".to_string()
+            ])
+        );
+
+        // Invalid: rejected, nothing changes
+        assert!(matches!(
+            set(Some("bad\"scope")).await,
+            Err(OutboundOAuthError::Invalid(_))
+        ));
+
+        // Empty: removed (request the advertised scopes again)
+        let (summary, _) = set(Some("")).await.unwrap();
+        assert_eq!(summary.scopes, None);
+    }
+
+    #[tokio::test]
+    async fn clear_is_not_blocked_by_an_unreadable_credential_profile() {
+        let (_dir, runtime, space) = test_runtime().await;
+
+        // A linked profile encrypted under another master key (e.g. after a key reset)
+        let mut values = HashMap::new();
+        values.insert("TENANT".to_string(), "acme".to_string());
+        let profile = CredentialProfile::new("Acme", "locked-profile", values);
+        let wrong_key = Arc::new(FieldEncryptor::new(&generate_master_key().unwrap()).unwrap());
+        SqliteCredentialProfileRepository::new(runtime.database.clone(), wrong_key)
+            .save(&profile)
+            .await
+            .unwrap();
+        assert!(runtime
+            .repositories
+            .credential_profile
+            .get(&profile.id)
+            .await
+            .is_err());
+
+        install_http_server(
+            &runtime,
+            &space,
+            "locked-profile",
+            "https://${input:TENANT}.example.com/mcp",
+            true,
+            Some(profile.id),
+        )
+        .await;
+        OutboundOAuthRepository::save(
+            runtime.repositories.backend_oauth.as_ref(),
+            &OutboundOAuthRegistration::new(
+                space.id,
+                "locked-profile",
+                "https://acme.example.com/mcp",
+                "cid",
+                "http://localhost:45819/oauth2redirect",
+            )
+            .with_user_configured(true),
+        )
+        .await
+        .unwrap();
+
+        clear_preregistered_oauth_client(
+            &runtime,
+            space.id,
+            "locked-profile",
+            OutboundOAuthRuntimeHandles::default(),
+        )
+        .await
+        .expect("an unreadable credential profile must not block clearing the OAuth client");
+        assert!(runtime
+            .repositories
+            .backend_oauth
+            .get_summary(&space.id, "locked-profile")
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn clear_rejects_stdio_servers() {
+        let (_dir, runtime, space) = test_runtime().await;
+        let def = ServerDefinition {
+            id: "stdio-server".to_string(),
+            name: "stdio-server".to_string(),
+            description: None,
+            alias: None,
+            icon: None,
+            categories: vec![],
+            transport: TransportConfig::Stdio {
+                command: "echo".to_string(),
+                args: vec![],
+                env: HashMap::new(),
+                metadata: TransportMetadata::default(),
+            },
+            auth: None,
+            installation: None,
+            publisher: None,
+            source: ServerSource::default(),
+            badges: vec![],
+            hosting_type: HostingType::default(),
+            license: None,
+            license_url: None,
+            capabilities: None,
+            sponsored: None,
+            media: None,
+            changelog_url: None,
+        };
+        let installed =
+            InstalledServer::new(space.id.to_string(), "stdio-server").with_definition(&def);
+        runtime
+            .repositories
+            .installed_server
+            .install(&installed)
+            .await
+            .unwrap();
+
+        let err = clear_preregistered_oauth_client(
+            &runtime,
+            space.id,
+            "stdio-server",
+            OutboundOAuthRuntimeHandles::default(),
+        )
+        .await
+        .expect_err("stdio servers have no OAuth client to clear");
+        assert!(matches!(err, OutboundOAuthError::Invalid(_)));
     }
 
     #[tokio::test]
@@ -784,6 +1023,7 @@ mod tests {
                 clear_client_secret: false,
                 token_endpoint_auth_method: None,
                 redirect_host: None,
+                scopes: None,
             },
             OutboundOAuthRuntimeHandles::default(),
         )

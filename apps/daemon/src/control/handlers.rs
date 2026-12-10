@@ -239,7 +239,7 @@ async fn find_installed(
 /// the connection loop and never reaches here.
 pub async fn dispatch(
     state: &ControlState,
-    request: &RequestEnvelope,
+    request: &mut RequestEnvelope,
 ) -> Result<serde_json::Value, ApiError> {
     let method = Method::parse(&request.method).ok_or_else(|| ApiError {
         code: codes::UNKNOWN_METHOD,
@@ -285,7 +285,13 @@ pub async fn dispatch(
         Method::ServersAuthenticate => servers_authenticate(state, params(request)?).await,
         Method::OAuthRedirectUri => oauth_redirect_uri(state).await,
         Method::ServersOAuthClientGet => servers_oauth_client_get(state, params(request)?).await,
-        Method::ServersOAuthClientSet => servers_oauth_client_set(state, params(request)?).await,
+        // Moved out of the envelope, so the client secret is left only in the
+        // params struct, which wipes it.
+        Method::ServersOAuthClientSet => {
+            let params = mcpmux_control::take_params(request)
+                .map_err(|e| ApiError::invalid(e.to_string()))?;
+            servers_oauth_client_set(state, params).await
+        }
         Method::ServersOAuthClientClear => {
             servers_oauth_client_clear(state, params(request)?).await
         }
@@ -1761,9 +1767,7 @@ async fn servers_create(
 
     let sync = mcpmux_core::application::UserSpaceSyncService::new(
         state.runtime.repositories.installed_server.clone(),
-    )
-    .with_credential_repo(state.runtime.repositories.credential.clone())
-    .with_outbound_oauth_repo(state.runtime.repositories.backend_oauth.clone());
+    );
     if let Err(e) = sync.sync_from_file(&space.to_string(), &space_config).await {
         undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
         if let Some(ref bak) = backup {
@@ -2134,6 +2138,7 @@ fn build_oauth_client_status(
                 callback_port,
                 localhost_redirect_uri,
                 loopback_ip_redirect_uri,
+                scopes: summary.scopes,
             }
         }
         None => OAuthClientStatusResponse {
@@ -2148,6 +2153,7 @@ fn build_oauth_client_status(
             callback_port,
             localhost_redirect_uri,
             loopback_ip_redirect_uri,
+            scopes: None,
         },
     }
 }
@@ -2206,6 +2212,7 @@ async fn servers_oauth_client_set(
         clear_client_secret: p.clear_client_secret,
         token_endpoint_auth_method: p.token_endpoint_auth_method.clone(),
         redirect_host: p.redirect_host.clone(),
+        scopes: p.scopes.clone(),
     };
     let handles = OutboundOAuthRuntimeHandles {
         pool_service: Some(state.pool_service.as_ref()),
@@ -2941,6 +2948,11 @@ async fn config_import(
         undo_import(&sync, &space.to_string(), &space_config, backup.as_deref()).await;
         return Err(e);
     }
+
+    // The import is committed: only now delete the tokens and OAuth clients of
+    // the servers it removed (an undone import must give them back intact).
+    sync.purge_removed_server_credentials(&space.to_string(), &result.removed)
+        .await;
 
     Ok(serde_json::to_value(ConfigImportResponse {
         space_id: space.to_string(),

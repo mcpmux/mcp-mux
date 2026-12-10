@@ -375,6 +375,113 @@ async fn test_cancel_auth_requires_authenticating_state() {
 }
 
 // ============================================================================
+// Stale OAuth failure events (handle_oauth_failure)
+// ============================================================================
+
+type GwStatus = mcpmux_gateway::pool::ConnectionStatus;
+
+async fn status_of(harness: &ServerManagerTestHarness, key: &ServerKey) -> GwStatus {
+    harness.manager.get_status(key).await.expect("state").0
+}
+
+#[tokio::test]
+async fn stale_cancellation_does_not_reset_a_sign_in_that_is_starting() {
+    let harness = ServerManagerTestHarness::new().await;
+    let key = test_key("server-1");
+
+    // A Set/Clear reset the server, then the user clicked Connect: the new flow
+    // is Authenticating but has not recorded its authorization URL yet.
+    harness.manager.set_auth_required(&key, None).await;
+    harness.manager.start_auth(&key).await.unwrap();
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Authenticating);
+
+    // The old flow's cancellation (and any other failure of it) arrives now.
+    harness
+        .manager
+        .handle_oauth_failure(&key, "old-flow", "Flow cancelled".to_string(), true)
+        .await;
+    harness
+        .manager
+        .handle_oauth_failure(&key, "old-flow", "Token exchange failed".to_string(), false)
+        .await;
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Authenticating);
+
+    // Its lock is still held: a second start is refused rather than run twice.
+    assert!(harness.manager.start_auth(&key).await.is_err());
+}
+
+#[tokio::test]
+async fn oauth_failure_applies_only_to_the_recorded_flow() {
+    let harness = ServerManagerTestHarness::new().await;
+    let key = test_key("server-1");
+
+    harness
+        .manager
+        .set_authenticating(
+            &key,
+            "https://auth.example.com/authorize?client_id=c&state=new-flow".to_string(),
+        )
+        .await;
+
+    harness
+        .manager
+        .handle_oauth_failure(&key, "old-flow", "Flow cancelled".to_string(), true)
+        .await;
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Authenticating);
+
+    harness
+        .manager
+        .handle_oauth_failure(&key, "new-flow", "access_denied".to_string(), false)
+        .await;
+    let (status, _, _, message) = harness.manager.get_status(&key).await.unwrap();
+    assert_eq!(status, GwStatus::AuthRequired);
+    assert_eq!(message.as_deref(), Some("access_denied"));
+}
+
+#[tokio::test]
+async fn oauth_failure_while_connecting_is_left_to_the_connect() {
+    let harness = ServerManagerTestHarness::new().await;
+    let key = test_key("server-1");
+
+    harness.manager.set_connecting(&key).await;
+    harness
+        .manager
+        .handle_oauth_failure(&key, "old-flow", "Token exchange failed".to_string(), false)
+        .await;
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Connecting);
+}
+
+#[tokio::test]
+async fn oauth_failure_without_a_recorded_flow_is_still_shown() {
+    let harness = ServerManagerTestHarness::new().await;
+    let key = test_key("server-1");
+
+    // E.g. a flow started by a bulk connect, which never records its URL.
+    harness
+        .manager
+        .set_error(&key, "earlier error".to_string())
+        .await;
+    harness
+        .manager
+        .handle_oauth_failure(&key, "some-flow", "invalid_client".to_string(), false)
+        .await;
+    let (status, _, _, message) = harness.manager.get_status(&key).await.unwrap();
+    assert_eq!(status, GwStatus::AuthRequired);
+    assert_eq!(message.as_deref(), Some("invalid_client"));
+
+    // A cancellation never changes the state on its own.
+    harness
+        .manager
+        .set_connected(&key, Default::default())
+        .await;
+    harness
+        .manager
+        .handle_oauth_failure(&key, "some-flow", "Flow cancelled".to_string(), true)
+        .await;
+    assert_eq!(status_of(&harness, &key).await, GwStatus::Connected);
+}
+
+// ============================================================================
 // Helper Functions
 // ============================================================================
 

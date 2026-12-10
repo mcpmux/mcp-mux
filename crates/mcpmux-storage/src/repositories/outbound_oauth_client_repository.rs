@@ -23,13 +23,13 @@ use crate::Database;
 /// Columns `get` and `list_for_space` read, in `RegistrationRow::from_row` order
 const SELECT_COLUMNS: &str = "id, space_id, server_id, server_url, client_id, redirect_uri, \
      metadata_json, created_at, updated_at, client_secret_encrypted, \
-     client_secret_expires_at, token_endpoint_auth_method, user_configured";
+     client_secret_expires_at, token_endpoint_auth_method, user_configured, scopes";
 
 /// Columns `get_summary` and `list_summaries_for_space` read — checks whether a
 /// secret is stored without reading or decrypting the ciphertext.
 const SUMMARY_COLUMNS: &str = "space_id, server_id, server_url, client_id, \
      (client_secret_encrypted IS NOT NULL AND client_secret_encrypted != '') AS has_client_secret, \
-     token_endpoint_auth_method, redirect_uri, user_configured";
+     token_endpoint_auth_method, redirect_uri, user_configured, scopes";
 
 /// A registration row as stored, before the client secret is decrypted
 struct RegistrationRow {
@@ -46,6 +46,7 @@ struct RegistrationRow {
     client_secret_expires_at: Option<String>,
     token_endpoint_auth_method: Option<String>,
     user_configured: bool,
+    scopes: Option<String>,
 }
 
 impl RegistrationRow {
@@ -64,6 +65,7 @@ impl RegistrationRow {
             client_secret_expires_at: row.get(10)?,
             token_endpoint_auth_method: row.get(11)?,
             user_configured: row.get::<_, i64>(12)? != 0,
+            scopes: row.get(13)?,
         })
     }
 }
@@ -79,6 +81,7 @@ fn summary_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<OutboundOAuthCl
         token_endpoint_auth_method: row.get(5)?,
         redirect_uri: row.get(6)?,
         user_configured: row.get::<_, i64>(7)? != 0,
+        scopes: row.get(8)?,
     })
 }
 
@@ -164,6 +167,7 @@ impl SqliteOutboundOAuthRepository {
             redirect_uri: row.redirect_uri,
             metadata,
             user_configured: row.user_configured,
+            scopes: row.scopes,
             created_at: Self::parse_datetime(&row.created_at),
             updated_at: Self::parse_datetime(&row.updated_at),
         })
@@ -239,8 +243,8 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
             "INSERT INTO outbound_oauth_clients (
                 id, space_id, server_id, server_url, client_id, redirect_uri, metadata_json,
                 created_at, updated_at, client_secret_encrypted, client_secret_expires_at,
-                token_endpoint_auth_method, user_configured
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+                token_endpoint_auth_method, user_configured, scopes
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)
              ON CONFLICT(space_id, server_id) DO UPDATE SET
                 server_url = excluded.server_url,
                 client_id = excluded.client_id,
@@ -250,7 +254,8 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
                 client_secret_encrypted = excluded.client_secret_encrypted,
                 client_secret_expires_at = excluded.client_secret_expires_at,
                 token_endpoint_auth_method = excluded.token_endpoint_auth_method,
-                user_configured = excluded.user_configured",
+                user_configured = excluded.user_configured,
+                scopes = excluded.scopes",
             params![
                 reg.id.to_string(),
                 reg.space_id.to_string(),
@@ -265,6 +270,7 @@ impl OutboundOAuthRepository for SqliteOutboundOAuthRepository {
                 reg.client_secret_expires_at.map(|dt| dt.to_rfc3339()),
                 reg.token_endpoint_auth_method,
                 i64::from(reg.user_configured),
+                reg.scopes,
             ],
         )?;
         db.checkpoint_wal();

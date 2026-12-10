@@ -35,9 +35,7 @@ beforeEach(() => {
 describe('isDcrNotSupportedError', () => {
   it('matches structured code and DCR-not-supported gateway errors case-insensitively', () => {
     expect(isDcrNotSupportedError('Client registration failed [dcr_not_supported]')).toBe(true);
-    expect(
-      isDcrNotSupportedError('HTTP 400: {"error":"registration_not_supported"}')
-    ).toBe(true);
+    expect(isDcrNotSupportedError('HTTP 400: {"error":"registration_not_supported"}')).toBe(true);
     expect(
       isDcrNotSupportedError('Dynamic client registration not supported by authorization server')
     ).toBe(true);
@@ -137,6 +135,7 @@ describe('OAuthClientCredentialsModal', () => {
           clearClientSecret: false,
           tokenEndpointAuthMethod: 'client_secret_post',
           redirectHost: 'localhost',
+          scopes: '',
         },
       })
     );
@@ -209,6 +208,7 @@ describe('OAuthClientCredentialsModal', () => {
           clearClientSecret: false,
           tokenEndpointAuthMethod: 'client_secret_post',
           redirectHost: '127.0.0.1',
+          scopes: '',
         },
       })
     );
@@ -227,6 +227,101 @@ describe('OAuthClientCredentialsModal', () => {
       })
     );
     expect(onCleared).toHaveBeenCalled();
+  });
+
+  it('sends an explicit auto reset when switching a saved override back to Automatic', async () => {
+    const existingInfo: ServerOAuthClientInfo = {
+      ...baseInfo,
+      userConfigured: true,
+      clientId: 'hs-existing-id',
+      hasClientSecret: true,
+      tokenEndpointAuthMethod: 'client_secret_post',
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_server_oauth_client') return existingInfo;
+      if (cmd === 'set_server_oauth_client')
+        return { ...existingInfo, hasClientSecret: false, tokenEndpointAuthMethod: null };
+      return undefined;
+    });
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    const methodSelect = (await screen.findByTestId(
+      'oauth-auth-method-select'
+    )) as HTMLSelectElement;
+    expect(methodSelect.value).toBe('client_secret_post');
+
+    fireEvent.change(methodSelect, { target: { value: 'auto' } });
+    fireEvent.click(screen.getByTestId('oauth-clear-secret-checkbox'));
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+
+    // null would tell the backend to keep the saved client_secret_post, and
+    // removing the secret would then be rejected.
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith('set_server_oauth_client', {
+        spaceId: 'space-1',
+        serverId: 'hubspot',
+        request: {
+          clientId: 'hs-existing-id',
+          clientSecret: undefined,
+          clearClientSecret: true,
+          tokenEndpointAuthMethod: 'auto',
+          redirectHost: 'localhost',
+          scopes: '',
+        },
+      })
+    );
+  });
+
+  it('loads saved scopes and sends the edited scopes (empty resets to advertised)', async () => {
+    const existingInfo: ServerOAuthClientInfo = {
+      ...baseInfo,
+      userConfigured: true,
+      clientId: 'hs-existing-id',
+      hasClientSecret: true,
+      tokenEndpointAuthMethod: 'client_secret_post',
+      scopes: 'crm.objects.contacts.read oauth',
+    };
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_server_oauth_client') return existingInfo;
+      if (cmd === 'set_server_oauth_client') return existingInfo;
+      return undefined;
+    });
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    const scopesInput = (await screen.findByTestId('oauth-scopes-input')) as HTMLInputElement;
+    expect(scopesInput.value).toBe('crm.objects.contacts.read oauth');
+
+    fireEvent.change(scopesInput, { target: { value: '  ' } });
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith(
+        'set_server_oauth_client',
+        expect.objectContaining({
+          request: expect.objectContaining({ scopes: '' }),
+        })
+      )
+    );
   });
 
   it('auto-checks clearSecret and disables secret input when selecting auth method none', async () => {

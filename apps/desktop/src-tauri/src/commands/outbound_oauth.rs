@@ -55,6 +55,8 @@ pub struct ServerOAuthClientInfo {
     pub callback_port: u16,
     pub localhost_redirect_uri: String,
     pub loopback_ip_redirect_uri: String,
+    /// Scopes requested for a user-configured client, when overridden.
+    pub scopes: Option<String>,
 }
 
 /// Request payload for saving a pre-registered OAuth client.
@@ -76,6 +78,10 @@ pub struct SetServerOAuthClientRequest {
     /// Preferred loopback callback host (`localhost` default or `127.0.0.1`).
     #[serde(default)]
     pub redirect_host: Option<String>,
+    /// Scopes to request (space- or comma-separated). Omitted keeps the saved
+    /// scopes; empty requests the scopes the server advertises.
+    #[serde(default)]
+    pub scopes: Option<String>,
 }
 
 impl std::fmt::Debug for SetServerOAuthClientRequest {
@@ -92,6 +98,7 @@ impl std::fmt::Debug for SetServerOAuthClientRequest {
                 &self.token_endpoint_auth_method,
             )
             .field("redirect_host", &self.redirect_host)
+            .field("scopes", &self.scopes)
             .finish()
     }
 }
@@ -145,6 +152,7 @@ fn build_client_info(
                 callback_port,
                 localhost_redirect_uri,
                 loopback_ip_redirect_uri,
+                scopes: summary.scopes,
             }
         }
         None => ServerOAuthClientInfo {
@@ -159,6 +167,7 @@ fn build_client_info(
             callback_port,
             localhost_redirect_uri,
             loopback_ip_redirect_uri,
+            scopes: None,
         },
     }
 }
@@ -286,6 +295,7 @@ pub async fn set_server_oauth_client(
         clear_client_secret: request.clear_client_secret,
         token_endpoint_auth_method: request.token_endpoint_auth_method.clone(),
         redirect_host: request.redirect_host.clone(),
+        scopes: request.scopes.clone(),
     };
     let handles = OutboundOAuthRuntimeHandles {
         pool_service: pool_service.as_deref(),
@@ -354,6 +364,7 @@ mod tests {
             clear_client_secret: false,
             token_endpoint_auth_method: Some("client_secret_post".to_string()),
             redirect_host: Some("localhost".to_string()),
+            scopes: None,
         };
         let debug = format!("{req:?}");
         assert!(
@@ -374,6 +385,7 @@ mod tests {
             token_endpoint_auth_method: Some("client_secret_post".to_string()),
             redirect_uri: Some("http://localhost:45819/oauth2redirect".to_string()),
             user_configured: true,
+            scopes: Some("crm.objects.contacts.read".to_string()),
         };
         let info = build_client_info(
             &summary.space_id.to_string(),
@@ -386,6 +398,7 @@ mod tests {
         assert!(!json.contains("\"clientSecret\""));
         assert!(!json.contains("\"client_secret\""));
         assert_eq!(info.redirect_uri, "http://localhost:45819/oauth2redirect");
+        assert!(json.contains("\"scopes\":\"crm.objects.contacts.read\""));
     }
 
     #[test]

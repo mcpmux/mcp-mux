@@ -2,14 +2,13 @@
 
 use async_trait::async_trait;
 use mcpmux_control::{
-    FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
-    FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
-    FeatureSetsUpdateParams, Method,
+    FeatureSetsAddMemberParams, FeatureSetsDeleteParams, FeatureSetsGetParams,
+    FeatureSetsListParams, FeatureSetsRemoveMemberParams, FeatureSetsSaveParams, Method,
 };
 use mcpmux_core::domain::{FeatureSet, FeatureSetMember, MemberMode};
 use mcpmux_core::repository::{FeatureSetRepository, RepoResult};
 
-use super::{decode_option, Remote};
+use super::Remote;
 
 /// A [`FeatureSetRepository`] backed by the daemon's control protocol.
 #[derive(Clone)]
@@ -21,6 +20,25 @@ impl RemoteFeatureSetRepository {
     /// Build the repository on top of a shared control client.
     pub fn new(remote: Remote) -> Self {
         Self { remote }
+    }
+}
+
+impl RemoteFeatureSetRepository {
+    /// Write the whole row — name, description, icon, members and
+    /// `auto_include` — keeping the caller's id, as the SQLite repository
+    /// does for both `create` and `update`.
+    async fn save(&self, feature_set: &FeatureSet) -> RepoResult<()> {
+        let _: serde_json::Value = self
+            .remote
+            .client()
+            .call(
+                Method::FeatureSetsSave,
+                FeatureSetsSaveParams {
+                    feature_set: feature_set.clone(),
+                },
+            )
+            .await?;
+        Ok(())
     }
 }
 
@@ -44,15 +62,12 @@ impl FeatureSetRepository for RemoteFeatureSetRepository {
     }
 
     async fn get(&self, id: &str) -> RepoResult<Option<FeatureSet>> {
-        let value = self
-            .remote
-            .client()
-            .call(
+        self.remote
+            .call_optional(
                 Method::FeatureSetsGet,
                 FeatureSetsGetParams { id: id.to_string() },
             )
-            .await?;
-        decode_option(value)
+            .await
     }
 
     async fn get_with_members(&self, id: &str) -> RepoResult<Option<FeatureSet>> {
@@ -61,43 +76,14 @@ impl FeatureSetRepository for RemoteFeatureSetRepository {
     }
 
     async fn create(&self, feature_set: &FeatureSet) -> RepoResult<()> {
-        let space_id = feature_set
-            .space_id
-            .clone()
-            .ok_or_else(|| anyhow::anyhow!("a FeatureSet must belong to a Space"))?;
-        let _: serde_json::Value = self
-            .remote
-            .client()
-            .call(
-                Method::FeatureSetsCreate,
-                FeatureSetsCreateParams {
-                    space_id,
-                    name: feature_set.name.clone(),
-                    description: feature_set.description.clone(),
-                    icon: feature_set.icon.clone(),
-                },
-            )
-            .await?;
-        Ok(())
+        if feature_set.space_id.is_none() {
+            anyhow::bail!("a FeatureSet must belong to a Space");
+        }
+        self.save(feature_set).await
     }
 
     async fn update(&self, feature_set: &FeatureSet) -> RepoResult<()> {
-        // The protocol applies a partial update: `None` leaves the field
-        // unchanged. The repository contract is "write this whole struct",
-        // so send the current values — except for the optional fields, where
-        // an absent value must not overwrite what is stored with `None`.
-        let params = FeatureSetsUpdateParams {
-            id: feature_set.id.clone(),
-            name: Some(feature_set.name.clone()),
-            description: feature_set.description.clone(),
-            icon: feature_set.icon.clone(),
-        };
-        let _: serde_json::Value = self
-            .remote
-            .client()
-            .call(Method::FeatureSetsUpdate, params)
-            .await?;
-        Ok(())
+        self.save(feature_set).await
     }
 
     async fn delete(&self, id: &str) -> RepoResult<()> {
@@ -145,8 +131,9 @@ impl FeatureSetRepository for RemoteFeatureSetRepository {
                     server_id: String::new(),
                     space_id: None,
                     feature_type: None,
-                    name: Some(feature_id.to_string()),
+                    name: None,
                     mode: Some(mode.to_string()),
+                    feature_id: Some(feature_id.to_string()),
                 },
             )
             .await?;

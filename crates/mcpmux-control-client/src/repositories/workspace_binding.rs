@@ -59,6 +59,9 @@ impl WorkspaceBindingRepository for RemoteWorkspaceBindingRepository {
                     space_id: uuid_str(&binding.space_id),
                     feature_set_ids: binding.feature_set_ids.clone(),
                     binding_type: Some(binding_type.to_string()),
+                    // Keep the caller's id; for an existing id the daemon
+                    // updates that row in place.
+                    id: Some(uuid_str(&binding.id)),
                 },
             )
             .await?;
@@ -66,9 +69,9 @@ impl WorkspaceBindingRepository for RemoteWorkspaceBindingRepository {
     }
 
     async fn update(&self, binding: &WorkspaceBinding) -> RepoResult<()> {
-        // Rebinding to a different Space is a delete + bind: the daemon's
-        // `workspaces.bind` refuses to overwrite an existing root.
-        self.delete(&binding.id).await?;
+        // `workspaces.bind` with the binding's id updates that row in one
+        // write, root included, so a rejected edit leaves the old binding
+        // intact and the id stays stable.
         self.create(binding).await
     }
 

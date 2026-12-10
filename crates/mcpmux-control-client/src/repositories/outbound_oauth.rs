@@ -58,6 +58,7 @@ impl RemoteOutboundOAuthRepository {
             server_url: registration.server_url.clone(),
             client_id: registration.client_id.clone(),
             client_secret: registration.client_secret.clone(),
+            has_client_secret: registration.client_secret.is_some(),
             client_secret_expires_at: registration.client_secret_expires_at,
             token_endpoint_auth_method: registration.token_endpoint_auth_method.clone(),
             redirect_uri: registration.redirect_uri.clone(),

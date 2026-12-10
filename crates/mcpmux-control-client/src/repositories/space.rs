@@ -9,7 +9,7 @@ use mcpmux_core::domain::Space;
 use mcpmux_core::repository::{RepoResult, SpaceRepository};
 use uuid::Uuid;
 
-use super::{decode_option, parse_uuid, uuid_str, Remote};
+use super::{parse_uuid, uuid_str, Remote};
 
 /// A [`SpaceRepository`] backed by the daemon's control protocol.
 #[derive(Clone)]
@@ -33,17 +33,14 @@ impl SpaceRepository for RemoteSpaceRepository {
     }
 
     async fn get(&self, id: &Uuid) -> RepoResult<Option<Space>> {
-        let value = self
-            .remote
-            .client()
-            .call(
+        self.remote
+            .call_optional(
                 Method::SpacesGet,
                 SpacesGetParams {
                     space_id: uuid_str(id),
                 },
             )
-            .await?;
-        decode_option(value)
+            .await
     }
 
     async fn create(&self, space: &Space) -> RepoResult<()> {
@@ -54,6 +51,9 @@ impl SpaceRepository for RemoteSpaceRepository {
                 SpacesCreateParams {
                     name: space.name.clone(),
                     icon: space.icon.clone(),
+                    // Keep the id the caller generated: it is the one handed
+                    // back to the UI.
+                    id: Some(uuid_str(&space.id)),
                 },
             )
             .await?;

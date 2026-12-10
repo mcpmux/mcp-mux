@@ -1669,9 +1669,9 @@ async fn attached_desktop_methods_are_served_by_the_daemon() {
         oauth_save.error
     );
 
-    // The client secret is `skip_serializing` in the domain type, so the
-    // wire type carries it explicitly. If the daemon dropped it, the
-    // attached desktop could not refresh an expired token.
+    // The secret goes in on save but never comes back out: the daemon runs
+    // every OAuth exchange itself, so no client needs it. A read reports only
+    // that one is stored.
     let oauth_get = call(
         &socket,
         &request_with(
@@ -1687,7 +1687,8 @@ async fn attached_desktop_methods_are_served_by_the_daemon() {
         oauth_get.error
     );
     let registration = oauth_get.data.unwrap()["registration"].clone();
-    assert_eq!(registration["client_secret"], "e2e-secret");
+    assert!(registration["client_secret"].is_null());
+    assert_eq!(registration["has_client_secret"], true);
 
     let oauth_delete = call(
         &socket,
@@ -1855,4 +1856,176 @@ async fn attach_client_reconnects_after_daemon_restart() {
         libc::kill(second.id() as libc::pid_t, libc::SIGTERM);
     }
     let _ = second.wait();
+}
+
+/// The attached desktop writes through the same repository traits as the
+/// local backend, so ids the caller chose, explicit FeatureSet members,
+/// binding ids and the desktop's client list must survive the round trip,
+/// and secrets the daemon minted must not come back out.
+#[tokio::test]
+async fn attach_mode_writes_keep_ids_members_and_bindings() {
+    use mcpmux_control_client::repositories::{
+        Remote, RemoteFeatureSetRepository, RemoteInboundMcpClientRepository,
+        RemoteSpaceRepository, RemoteWorkspaceBindingRepository,
+    };
+    use mcpmux_control_client::SharedControlClient;
+    use mcpmux_core::domain::{Client, FeatureSet, FeatureSetMember, Space, WorkspaceBinding};
+    use mcpmux_core::repository::{
+        FeatureSetRepository, InboundMcpClientRepository, SpaceRepository,
+        WorkspaceBindingRepository,
+    };
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let workspaces = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    let client = SharedControlClient::connect(None, Some(socket.as_path()))
+        .await
+        .expect("connect to the daemon");
+    let remote = Remote::new(client);
+
+    // ── a Space keeps the id the caller gave it ─────────────────────────
+    let spaces = RemoteSpaceRepository::new(remote.clone());
+    let space = Space::new("Attached Space");
+    spaces.create(&space).await.unwrap();
+    let stored = spaces
+        .get(&space.id)
+        .await
+        .unwrap()
+        .expect("the Space is stored under the caller's id");
+    assert_eq!(stored.name, "Attached Space");
+    assert!(
+        spaces.get(&uuid::Uuid::new_v4()).await.unwrap().is_none(),
+        "an unknown id reads as None, not as an error"
+    );
+    let space_id = space.id.to_string();
+
+    // ── a FeatureSet keeps its id and members through create and update ─
+    let sets = RemoteFeatureSetRepository::new(remote.clone());
+    let target = FeatureSet::new_custom("Target", &space_id);
+    sets.create(&target).await.unwrap();
+    let mut parent = FeatureSet::new_custom("Parent", &space_id);
+    parent
+        .members
+        .push(FeatureSetMember::include_featureset(&parent.id, &target.id));
+    sets.create(&parent).await.unwrap();
+    let stored = sets
+        .get_with_members(&parent.id)
+        .await
+        .unwrap()
+        .expect("the FeatureSet is stored under the caller's id");
+    assert_eq!(stored.members.len(), 1);
+    assert_eq!(stored.members[0].member_id, target.id);
+
+    let mut renamed = stored.clone();
+    renamed.name = "Parent renamed".to_string();
+    sets.update(&renamed).await.unwrap();
+    let stored = sets.get_with_members(&parent.id).await.unwrap().unwrap();
+    assert_eq!(stored.name, "Parent renamed");
+    assert_eq!(
+        stored.members.len(),
+        1,
+        "renaming a FeatureSet must not drop its members"
+    );
+
+    // ── a workspace binding is edited in place, by id ───────────────────
+    let bindings = RemoteWorkspaceBindingRepository::new(remote.clone());
+    let one = workspaces.path().join("one");
+    let two = workspaces.path().join("two");
+    std::fs::create_dir_all(&one).unwrap();
+    std::fs::create_dir_all(&two).unwrap();
+    let mut binding = WorkspaceBinding::new_multi(
+        one.to_string_lossy().to_string(),
+        space.id,
+        vec![parent.id.clone()],
+    );
+    bindings.create(&binding).await.unwrap();
+    binding.workspace_root = two.to_string_lossy().to_string();
+    bindings.update(&binding).await.unwrap();
+    let mine: Vec<_> = bindings
+        .list()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|b| b.space_id == space.id)
+        .collect();
+    assert_eq!(mine.len(), 1, "moving a binding must not duplicate it");
+    assert_eq!(mine[0].id, binding.id);
+    assert!(mine[0].workspace_root.ends_with("two"));
+
+    // Another binding cannot take that folder over.
+    let intruder = WorkspaceBinding::new_multi(two.to_string_lossy().to_string(), space.id, vec![]);
+    assert!(bindings.create(&intruder).await.is_err());
+
+    // ── the desktop's client list keeps ids and names ───────────────────
+    let clients = RemoteInboundMcpClientRepository::new(remote.clone());
+    let mut row = Client::new("Attached IDE", "cursor");
+    clients.create(&row).await.unwrap();
+    assert_eq!(
+        clients
+            .get(&row.id)
+            .await
+            .unwrap()
+            .expect("client stored")
+            .name,
+        "Attached IDE"
+    );
+    row.name = "Renamed IDE".to_string();
+    clients.update(&row).await.unwrap();
+    assert_eq!(
+        clients.get(&row.id).await.unwrap().unwrap().name,
+        "Renamed IDE"
+    );
+    assert!(clients.list().await.unwrap().iter().any(|c| c.id == row.id));
+    clients.delete(&row.id).await.unwrap();
+    assert!(clients.get(&row.id).await.unwrap().is_none());
+
+    // ── OAuth tokens go in but never come back out ──────────────────────
+    let token = serde_json::json!({
+        "credential": {
+            "space_id": space_id,
+            "server_id": "redact-server",
+            "credential_type": "access_token",
+            "value": "e2e-token-value",
+        }
+    });
+    let saved = call(&socket, &request_with("k1", "credentials.save", token)).await;
+    assert!(saved.ok, "credentials.save failed: {:?}", saved.error);
+    let read = call(
+        &socket,
+        &request_with(
+            "k2",
+            "credentials.get",
+            serde_json::json!({
+                "space_id": space_id,
+                "server_id": "redact-server",
+                "credential_type": "access_token",
+            }),
+        ),
+    )
+    .await;
+    assert!(read.ok, "credentials.get failed: {:?}", read.error);
+    let read = read.data.unwrap();
+    assert_eq!(read["credential"]["credential_type"], "access_token");
+    assert_eq!(read["credential"]["value"], "");
+    assert!(!read.to_string().contains("e2e-token-value"));
+
+    // Saving a redacted read back would wipe the token, so it is refused.
+    let echoed = call(
+        &socket,
+        &request_with(
+            "k3",
+            "credentials.save",
+            serde_json::json!({ "credential": read["credential"] }),
+        ),
+    )
+    .await;
+    assert!(!echoed.ok, "an empty credential value must be refused");
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
 }

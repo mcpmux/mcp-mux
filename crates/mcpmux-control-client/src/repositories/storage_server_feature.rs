@@ -86,20 +86,12 @@ impl RemoteStorageServerFeatureRepository {
                     server_id: server_id.to_string(),
                     space_id: Some(space_id.to_string()),
                     feature_type: feature_type.map(|t| t.as_str().to_string()),
+                    full: true,
                 },
             )
             .await?;
-        let summary: Vec<serde_json::Value> = super::decode_list(value)?;
-        let mut out = Vec::with_capacity(summary.len());
-        for item in summary {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            if let Ok(uuid) = uuid::Uuid::parse_str(id) {
-                if let Some(feature) = self.get_core(&uuid).await? {
-                    out.push(Self::to_storage(&feature));
-                }
-            }
-        }
-        Ok(out)
+        let features: Vec<CoreFeature> = super::decode_list(value)?;
+        Ok(features.iter().map(Self::to_storage).collect())
     }
 
     /// Read one core feature by id.

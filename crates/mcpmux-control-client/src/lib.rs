@@ -79,6 +79,38 @@ async fn open_pipe_with_retry(path: &str) -> std::io::Result<NamedPipeClient> {
     }
 }
 
+/// The daemon answered, and refused the request.
+///
+/// Displays as `<code>: <message>`, the form the CLI prints. Match on
+/// [`DaemonError::code`] (one of [`mcpmux_control::codes`]) rather than on the
+/// text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DaemonError {
+    pub code: String,
+    pub message: String,
+}
+
+impl std::fmt::Display for DaemonError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.code, self.message)
+    }
+}
+
+impl std::error::Error for DaemonError {}
+
+impl DaemonError {
+    /// The daemon error carried by `err`, if the daemon is what refused.
+    pub fn of(err: &anyhow::Error) -> Option<&DaemonError> {
+        err.chain()
+            .find_map(|cause| cause.downcast_ref::<DaemonError>())
+    }
+
+    /// Whether `err` is the daemon reporting that the target does not exist.
+    pub fn is_not_found(err: &anyhow::Error) -> bool {
+        Self::of(err).is_some_and(|e| e.code == mcpmux_control::codes::NOT_FOUND)
+    }
+}
+
 /// Connected control-socket or Named Pipe client.
 pub struct ControlClient {
     #[cfg(unix)]
@@ -173,21 +205,40 @@ impl ControlClient {
     }
 
     /// Send one request and decode the response, mapping daemon errors to
-    /// `anyhow` errors tagged with the stable wire code.
+    /// [`DaemonError`]s tagged with the stable wire code.
     pub async fn call(
         &mut self,
         method: Method,
         params: impl Serialize,
     ) -> Result<serde_json::Value> {
+        let request_id = self
+            .send_request(method, serde_json::to_value(params)?)
+            .await?;
+        self.read_response(&request_id).await
+    }
+
+    /// Write one request frame and return its id.
+    ///
+    /// When this fails the daemon has not received a complete request, so
+    /// nothing ran: a caller may safely send it again on a new connection.
+    pub(crate) async fn send_request(
+        &mut self,
+        method: Method,
+        params: serde_json::Value,
+    ) -> Result<String> {
         let request_id = next_request_id();
         let request = RequestEnvelope {
             version: PROTOCOL_VERSION,
             request_id: request_id.clone(),
             method: method.as_str().to_string(),
-            params: serde_json::to_value(params)?,
+            params,
         };
         write_frame(&mut self.writer, &request).await?;
+        Ok(request_id)
+    }
 
+    /// Read the response to the request `request_id`.
+    pub(crate) async fn read_response(&mut self, request_id: &str) -> Result<serde_json::Value> {
         let response: ResponseEnvelope = read_frame(&mut self.reader)
             .await
             .context("daemon closed the control connection")?;
@@ -205,7 +256,11 @@ impl ControlClient {
                 code: mcpmux_control::codes::INTERNAL.to_string(),
                 message: "unknown daemon error".to_string(),
             });
-            bail!("{}: {}", error.code, error.message);
+            return Err(DaemonError {
+                code: error.code,
+                message: error.message,
+            }
+            .into());
         }
 
         Ok(response.data.unwrap_or(serde_json::Value::Null))

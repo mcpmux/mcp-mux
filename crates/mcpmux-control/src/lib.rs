@@ -219,6 +219,10 @@ pub enum Method {
     OutboundOauthGet,
     OutboundOauthSave,
     OutboundOauthDelete,
+    FeatureSetsSave,
+    LegacyClientsList,
+    LegacyClientsSave,
+    LegacyClientsDelete,
 }
 
 /// Every method the protocol knows about.
@@ -310,6 +314,10 @@ pub const ALL_METHODS: &[Method] = &[
     Method::OutboundOauthGet,
     Method::OutboundOauthSave,
     Method::OutboundOauthDelete,
+    Method::FeatureSetsSave,
+    Method::LegacyClientsList,
+    Method::LegacyClientsSave,
+    Method::LegacyClientsDelete,
 ];
 
 impl Method {
@@ -399,6 +407,10 @@ impl Method {
             Self::OutboundOauthGet => "outbound-oauth.get",
             Self::OutboundOauthSave => "outbound-oauth.save",
             Self::OutboundOauthDelete => "outbound-oauth.delete",
+            Self::FeatureSetsSave => "feature-sets.save",
+            Self::LegacyClientsList => "legacy-clients.list",
+            Self::LegacyClientsSave => "legacy-clients.save",
+            Self::LegacyClientsDelete => "legacy-clients.delete",
         }
     }
 
@@ -489,6 +501,10 @@ impl Method {
             "outbound-oauth.get" => Self::OutboundOauthGet,
             "outbound-oauth.save" => Self::OutboundOauthSave,
             "outbound-oauth.delete" => Self::OutboundOauthDelete,
+            "feature-sets.save" => Self::FeatureSetsSave,
+            "legacy-clients.list" => Self::LegacyClientsList,
+            "legacy-clients.save" => Self::LegacyClientsSave,
+            "legacy-clients.delete" => Self::LegacyClientsDelete,
             _ => return None,
         };
         Some(method)
@@ -522,6 +538,11 @@ pub struct SpacesCreateParams {
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Id for the new Space. The desktop app attached to the daemon builds
+    /// the Space locally and hands back its id, so the daemon must store
+    /// that id instead of minting its own. Omitted: the daemon picks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -535,12 +556,21 @@ pub struct SpacesUpdateParams {
     /// New display name. `None` leaves the name unchanged.
     #[serde(default)]
     pub name: Option<String>,
-    /// New icon. `None` leaves the icon unchanged; `Some(None)` clears it.
-    #[serde(default)]
+    /// New icon. `None` (field absent) leaves the icon unchanged;
+    /// `Some(None)` (field present and `null`) clears it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub icon: Option<Option<String>>,
-    /// New description. `None` leaves the description unchanged;
-    /// `Some(None)` clears it.
-    #[serde(default)]
+    /// New description. `None` (field absent) leaves the description
+    /// unchanged; `Some(None)` (field present and `null`) clears it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub description: Option<Option<String>>,
 }
 
@@ -621,6 +651,33 @@ pub struct FeatureSetsAddMemberParams {
     /// `include` (default) or `exclude`.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Add exactly this feature, by its row id. When set, `server_id`,
+    /// `feature_type` and `name` are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<String>,
+}
+
+/// `feature-sets.save` creates or replaces one FeatureSet row as a whole,
+/// members and `auto_include` included. It is the repository write the
+/// desktop app needs when attached to the daemon; `feature-sets.create` and
+/// `feature-sets.update` stay the operator-facing partial edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureSetsSaveParams {
+    pub feature_set: mcpmux_core::domain::FeatureSet,
+}
+
+/// `legacy-clients.save` creates or replaces one row of the desktop's client
+/// list (`mcpmux_core::Client`, the table behind `InboundMcpClientRepository`).
+/// These are not the OAuth / API-key clients that `clients.*` manage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyClientsSaveParams {
+    pub client: mcpmux_core::domain::Client,
+}
+
+/// `legacy-clients.delete` removes one row of the desktop's client list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyClientsDeleteParams {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -714,8 +771,9 @@ pub struct CredentialWire {
     pub last_used: Option<chrono::DateTime<chrono::Utc>>,
 }
 
-/// `credentials.list` and `credentials.get` answer with the wire type too, so
-/// the secret travels on an explicitly named field instead of a bare string.
+/// `credentials.list` and `credentials.get` answer with the wire type too.
+/// Reads never carry the token: `value` is empty. OAuth tokens stay in the
+/// daemon, which runs every flow and every connection.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CredentialWireList {
     pub credentials: Vec<CredentialWire>,
@@ -880,8 +938,15 @@ pub struct OutboundOauthWire {
     pub server_id: String,
     pub server_url: String,
     pub client_id: String,
+    /// Sent on `outbound-oauth.save`. Reads always carry `null`: the secret
+    /// stays in the daemon, which is the only process that talks to the
+    /// authorization server. Saving `null` keeps the stored secret of the
+    /// same client.
     #[serde(default)]
     pub client_secret: Option<String>,
+    /// On reads: whether a client secret is stored.
+    #[serde(default)]
+    pub has_client_secret: bool,
     #[serde(default)]
     pub client_secret_expires_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
@@ -986,6 +1051,9 @@ pub struct ServersFeaturesParams {
     /// Restrict to one feature type (`tool`, `prompt`, `resource`).
     #[serde(default)]
     pub feature_type: Option<String>,
+    /// Return the complete `ServerFeature` rows instead of the summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1128,6 +1196,11 @@ pub struct WorkspacesBindParams {
     /// `path` (default) or `id`.
     #[serde(default)]
     pub binding_type: Option<String>,
+    /// Binding id. When a binding with this id exists it is updated in place
+    /// (its root may change); otherwise the new binding gets this id. Omitted:
+    /// the binding with the same root is updated, or a new id is minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1236,6 +1309,33 @@ pub struct DaemonStatus {
     pub auth_disabled: bool,
     pub connected_servers: usize,
     pub enabled_servers: usize,
+    /// Directory the daemon writes server logs to (`--log-dir`). Absent from
+    /// daemons that predate it.
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    /// Level of the management surface the desktop app needs to attach (see
+    /// [`ATTACH_API_VERSION`]). `0` for daemons that predate it.
+    #[serde(default)]
+    pub attach_api: u32,
+}
+
+/// Level of the management surface a desktop app needs to attach to a daemon.
+///
+/// `PROTOCOL_VERSION` gates the envelope, and the daemon rejects any other
+/// value, so it cannot move without breaking every older CLI. This is the
+/// method-set level instead: a desktop refuses to attach to a daemon that
+/// reports a lower value, rather than failing later with `unknown_method`.
+pub const ATTACH_API_VERSION: u32 = 1;
+
+/// Deserialize a field where "absent" and "null" mean different things:
+/// absent → `None` (via `#[serde(default)]`), `null` → `Some(None)`,
+/// a value → `Some(Some(value))`. Serde's default maps `null` to `None`.
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `servers.add` / `servers.configure` identify the installed row by its
@@ -1426,6 +1526,32 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `spaces.update` must tell "leave the icon alone" (absent) from "clear
+    /// it" (`null`); plain `Option` deserialization reads both as absent, so
+    /// a cleared icon was silently kept.
+    #[test]
+    fn spaces_update_tells_clear_from_unchanged() {
+        let parse =
+            |v: serde_json::Value| -> SpacesUpdateParams { serde_json::from_value(v).unwrap() };
+        let unchanged = parse(serde_json::json!({"space_id": "s"}));
+        assert_eq!(unchanged.icon, None);
+        assert_eq!(unchanged.description, None);
+
+        let cleared =
+            parse(serde_json::json!({"space_id": "s", "icon": null, "description": null}));
+        assert_eq!(cleared.icon, Some(None));
+        assert_eq!(cleared.description, Some(None));
+
+        let set = parse(serde_json::json!({"space_id": "s", "icon": "rocket"}));
+        assert_eq!(set.icon, Some(Some("rocket".to_string())));
+
+        // And the client side sends the same three shapes.
+        let wire = serde_json::to_value(&cleared).unwrap();
+        assert!(wire["icon"].is_null() && wire.get("icon").is_some());
+        let wire = serde_json::to_value(&unchanged).unwrap();
+        assert!(wire.get("icon").is_none());
+    }
 
     #[test]
     fn method_round_trips_through_wire_name() {

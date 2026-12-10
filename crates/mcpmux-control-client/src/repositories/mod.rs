@@ -81,6 +81,21 @@ impl Remote {
         self.client.call_typed(method, params).await
     }
 
+    /// Call a single-row read: `Ok(None)` when the daemon reports the row
+    /// missing (`not_found`) or answers `null`, as the repository traits
+    /// expect from `get`.
+    pub async fn call_optional<T: DeserializeOwned>(
+        &self,
+        method: Method,
+        params: impl Serialize,
+    ) -> Result<Option<T>> {
+        match self.client.call(method, params).await {
+            Ok(value) => decode_option(value),
+            Err(err) if crate::DaemonError::is_not_found(&err) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
     /// Call one method and decode the payload into `Vec<T>`.
     ///
     /// The protocol wraps collections in a named field for some methods and

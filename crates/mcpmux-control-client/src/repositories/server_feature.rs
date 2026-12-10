@@ -1,12 +1,15 @@
 //! Socket-backed [`ServerFeatureRepository`].
 
 use async_trait::async_trait;
-use mcpmux_control::{Method, ServerFeaturesDeleteParams, ServerFeaturesUpsertParams};
-use mcpmux_core::domain::ServerFeature;
+use mcpmux_control::{
+    Method, ServerFeaturesDeleteParams, ServerFeaturesUpsertParams, ServersFeaturesParams,
+    ServersGetFeatureParams, ServersListFullParams,
+};
+use mcpmux_core::domain::{InstalledServer, ServerFeature};
 use mcpmux_core::repository::{RepoResult, ServerFeatureRepository};
 use uuid::Uuid;
 
-use super::{decode_option, uuid_str, Remote};
+use super::{uuid_str, Remote};
 
 /// A [`ServerFeatureRepository`] backed by the daemon's control protocol.
 #[derive(Clone)]
@@ -24,29 +27,20 @@ impl RemoteServerFeatureRepository {
 #[async_trait]
 impl ServerFeatureRepository for RemoteServerFeatureRepository {
     async fn list_for_space(&self, space_id: &str) -> RepoResult<Vec<ServerFeature>> {
-        let value = self
+        // The protocol addresses features per server; the Space-wide view is
+        // the union of every server installed in the Space.
+        let servers: Vec<InstalledServer> = self
             .remote
-            .client()
-            .call(
-                Method::ServersFeatures,
-                mcpmux_control::ServersFeaturesParams {
-                    server_id: String::new(),
+            .call_list(
+                Method::ServersListFull,
+                ServersListFullParams {
                     space_id: Some(space_id.to_string()),
-                    feature_type: None,
                 },
             )
             .await?;
-        // `servers.features` answers with the reduced projection (id, type,
-        // name, availability); the full row is fetched per feature id.
-        let summary: Vec<serde_json::Value> = super::decode_list(value)?;
-        let mut out = Vec::with_capacity(summary.len());
-        for item in summary {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            if let Ok(uuid) = Uuid::parse_str(id) {
-                if let Some(feature) = self.get(&uuid).await? {
-                    out.push(feature);
-                }
-            }
+        let mut out = Vec::new();
+        for server in servers {
+            out.extend(self.list_for_server(space_id, &server.server_id).await?);
         }
         Ok(out)
     }
@@ -56,37 +50,26 @@ impl ServerFeatureRepository for RemoteServerFeatureRepository {
         space_id: &str,
         server_id: &str,
     ) -> RepoResult<Vec<ServerFeature>> {
-        let value = self
-            .remote
-            .client()
-            .call(
+        self.remote
+            .call_list(
                 Method::ServersFeatures,
-                mcpmux_control::ServersFeaturesParams {
+                ServersFeaturesParams {
                     server_id: server_id.to_string(),
                     space_id: Some(space_id.to_string()),
                     feature_type: None,
+                    full: true,
                 },
             )
-            .await?;
-        let summary: Vec<serde_json::Value> = super::decode_list(value)?;
-        let mut out = Vec::with_capacity(summary.len());
-        for item in summary {
-            let id = item.get("id").and_then(|v| v.as_str()).unwrap_or_default();
-            if let Ok(uuid) = Uuid::parse_str(id) {
-                if let Some(feature) = self.get(&uuid).await? {
-                    out.push(feature);
-                }
-            }
-        }
-        Ok(out)
+            .await
     }
 
     async fn get(&self, id: &Uuid) -> RepoResult<Option<ServerFeature>> {
-        // The protocol exposes no per-feature read; list the Space and match.
-        // The feature cache is small, so this stays cheap.
-        let space_id = String::new();
-        let all = self.list_for_space(&space_id).await?;
-        Ok(all.into_iter().find(|f| f.id == *id))
+        self.remote
+            .call_optional(
+                Method::ServersGetFeature,
+                ServersGetFeatureParams { id: uuid_str(id) },
+            )
+            .await
     }
 
     async fn upsert(&self, feature: &ServerFeature) -> RepoResult<()> {
@@ -138,11 +121,4 @@ impl ServerFeatureRepository for RemoteServerFeatureRepository {
         }
         Ok(())
     }
-}
-
-/// Silence the unused-import warning for `decode_option`, which the
-/// repository does not currently need.
-#[allow(dead_code)]
-fn _unused(value: serde_json::Value) -> RepoResult<Option<ServerFeature>> {
-    decode_option(value)
 }

@@ -22,12 +22,12 @@ use mcpmux_control::{
     CredentialsGetParams, CredentialsListParams, CredentialsSaveParams, DaemonStatus,
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
-    FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
-    LogsListParams, Method, OutboundOauthDeleteParams, OutboundOauthGetParams,
-    OutboundOauthListParams, OutboundOauthSaveParams, OutboundOauthWire, PortResponse,
-    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope,
-    ServerFeaturesDeleteParams, ServerFeaturesUpsertParams, ServersAddParams,
-    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams,
+    FeatureSetsSaveParams, FeatureSetsUpdateParams, InstalledServerRef, LegacyClientsDeleteParams,
+    LegacyClientsSaveParams, LibraryDeleteParams, LibrarySaveParams, LogsListParams, Method,
+    OutboundOauthDeleteParams, OutboundOauthGetParams, OutboundOauthListParams,
+    OutboundOauthSaveParams, OutboundOauthWire, PortResponse, PortSetParams, RegistryListParams,
+    RegistrySearchParams, RequestEnvelope, ServerFeaturesDeleteParams, ServerFeaturesUpsertParams,
+    ServersAddParams, ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams,
     ServersDisconnectParams, ServersFeaturesParams, ServersGetFeatureParams, ServersGetParams,
     ServersInspectParams, ServersListFullParams, ServersListParams, ServersRemoveParams,
     ServersSaveParams, ServersStatusParams, ServersTargetParams, SettingsDeleteParams,
@@ -42,7 +42,8 @@ use mcpmux_core::{
     ServerAppService, ServerDefinition, TransportConfig, WorkspaceBinding,
 };
 use mcpmux_gateway::pool::transport::resolution::{
-    combine_profile_inputs, resolve_linked_profile, resolve_transport_config,
+    combine_profile_inputs, missing_required_inputs, resolve_linked_profile,
+    resolve_transport_config,
 };
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, FeatureService, GatewayState,
@@ -334,6 +335,10 @@ pub async fn dispatch(
         Method::OutboundOauthGet => outbound_oauth_get(state, params(request)?).await,
         Method::OutboundOauthSave => outbound_oauth_save(state, params(request)?).await,
         Method::OutboundOauthDelete => outbound_oauth_delete(state, params(request)?).await,
+        Method::FeatureSetsSave => feature_sets_save(state, params(request)?).await,
+        Method::LegacyClientsList => legacy_clients_list(state).await,
+        Method::LegacyClientsSave => legacy_clients_save(state, params(request)?).await,
+        Method::LegacyClientsDelete => legacy_clients_delete(state, params(request)?).await,
         Method::EventsSubscribe => Err(ApiError::internal(
             "events.subscribe must be handled by the connection loop",
         )),
@@ -360,6 +365,8 @@ async fn status(state: &ControlState) -> Result<serde_json::Value, ApiError> {
         auth_disabled,
         connected_servers: connected,
         enabled_servers: enabled,
+        log_dir: Some(state.runtime.logs_dir.to_string_lossy().to_string()),
+        attach_api: mcpmux_control::ATTACH_API_VERSION,
     };
     Ok(serde_json::to_value(status).expect("DaemonStatus is serializable"))
 }
@@ -765,7 +772,16 @@ async fn spaces_create(
     state: &ControlState,
     p: SpacesCreateParams,
 ) -> Result<serde_json::Value, ApiError> {
-    let space = state.runtime.space_service.create(p.name, p.icon).await?;
+    let id =
+        p.id.as_deref()
+            .map(|raw| parse_uuid_param(raw, "space id"))
+            .transpose()?;
+    let space = state
+        .runtime
+        .space_service
+        .create_with_id(id, p.name, p.icon)
+        .await
+        .map_err(|e| ApiError::conflict(e.to_string()))?;
     state.emit(DomainEvent::SpaceCreated {
         space_id: space.id,
         name: space.name.clone(),
@@ -989,13 +1005,6 @@ async fn feature_sets_add_member(
         })?;
     let space = feature_set_space(state, &feature_set, p.space_id.as_deref()).await?;
 
-    let feature_type = match p.feature_type.as_deref() {
-        Some(raw) => Some(
-            FeatureType::parse(raw)
-                .ok_or_else(|| ApiError::invalid(format!("unknown feature type '{raw}'")))?,
-        ),
-        None => None,
-    };
     let mode = match p.mode.as_deref() {
         None | Some("include") => MemberMode::Include,
         Some("exclude") => MemberMode::Exclude,
@@ -1004,6 +1013,49 @@ async fn feature_sets_add_member(
                 "mode must be 'include' or 'exclude', got '{other}'"
             )))
         }
+    };
+
+    // Exactly one feature, by row id: what the desktop's repository adds.
+    if let Some(raw) = p.feature_id.as_deref() {
+        let feature_id = parse_uuid_param(raw, "feature id")?;
+        let feature = state
+            .runtime
+            .repositories
+            .server_feature_core
+            .get(&feature_id)
+            .await?
+            .ok_or_else(|| ApiError::not_found(format!("feature {raw} not found")))?;
+        if feature.space_id != space.to_string() {
+            return Err(ApiError::invalid(format!(
+                "feature {raw} belongs to another space than feature set {}",
+                feature_set.id
+            )));
+        }
+        state
+            .runtime
+            .repositories
+            .feature_set
+            .add_feature_member(&feature_set.id, raw, mode)
+            .await?;
+        state.emit(DomainEvent::FeatureSetMembersChanged {
+            space_id: space,
+            feature_set_id: feature_set.id.clone(),
+            added_count: 1,
+            removed_count: 0,
+        });
+        return Ok(json!({
+            "feature_set_id": feature_set.id,
+            "server_id": feature.server_id,
+            "added": 1,
+        }));
+    }
+
+    let feature_type = match p.feature_type.as_deref() {
+        Some(raw) => Some(
+            FeatureType::parse(raw)
+                .ok_or_else(|| ApiError::invalid(format!("unknown feature type '{raw}'")))?,
+        ),
+        None => None,
     };
 
     let features = state
@@ -1272,9 +1324,14 @@ async fn servers_features(
         .list_for_server(&space.to_string(), &p.server_id)
         .await?;
 
-    let out: Vec<_> = features
+    let features = features
         .into_iter()
-        .filter(|f| feature_type.as_ref().is_none_or(|t| &f.feature_type == t))
+        .filter(|f| feature_type.as_ref().is_none_or(|t| &f.feature_type == t));
+    if p.full {
+        let rows: Vec<_> = features.collect();
+        return Ok(serde_json::to_value(rows).expect("ServerFeature is serializable"));
+    }
+    let out: Vec<_> = features
         .map(|f| {
             json!({
                 "id": f.id,
@@ -2200,6 +2257,26 @@ async fn servers_authenticate(
     })?;
 
     let key = ServerKey::new(space, p.server_id.clone());
+
+    // A flow is already pending (the user clicked Connect again): hand back
+    // its URL instead of starting a second flow, which the OAuth manager
+    // refuses and which would flip the server to `error`.
+    if state
+        .server_manager
+        .is_status(&key, ConnectionStatus::Authenticating)
+        .await
+    {
+        if let Some(auth_url) = state.server_manager.get_auth_url(&key).await {
+            state.server_manager.update_browser_opened(&key).await;
+            return Ok(serde_json::to_value(AuthUrlResponse {
+                server_id: p.server_id,
+                space_id: space.to_string(),
+                authorization_url: auth_url,
+            })
+            .expect("AuthUrlResponse is serializable"));
+        }
+    }
+
     state.server_manager.set_connecting(&key).await;
     let transport = resolve_transport_config(
         &definition.transport,
@@ -2303,17 +2380,40 @@ async fn workspaces_bind(
     };
 
     let now = chrono::Utc::now();
-    let existing = state
-        .runtime
-        .repositories
-        .workspace_binding
+    let repo = &state.runtime.repositories.workspace_binding;
+    let same_root = repo
         .list()
         .await?
         .into_iter()
         .find(|b| b.binding_type == binding_type && b.workspace_root == workspace_root);
 
+    // With an id, the row with that id is the one to write: it is updated in
+    // place even when its root changes, so an edit never goes through an
+    // unbind that could lose the binding. Without one, the binding with the
+    // same root is updated (the operator CLI's upsert).
+    let (existing, new_id) = match p.id.as_deref() {
+        Some(raw) => {
+            let id = parse_uuid_param(raw, "binding id")?;
+            let by_id = repo.get(&id).await?;
+            if let Some(other) = same_root.as_ref().filter(|b| b.id != id) {
+                return Err(ApiError::conflict(format!(
+                    "{} is already bound by binding {}",
+                    workspace_root, other.id
+                )));
+            }
+            (by_id, id)
+        }
+        None => {
+            let id = same_root
+                .as_ref()
+                .map(|b| b.id)
+                .unwrap_or_else(Uuid::new_v4);
+            (same_root, id)
+        }
+    };
+
     let binding = WorkspaceBinding {
-        id: existing.as_ref().map(|b| b.id).unwrap_or_else(Uuid::new_v4),
+        id: new_id,
         workspace_root: workspace_root.clone(),
         binding_type,
         space_id: space,
@@ -2338,6 +2438,16 @@ async fn workspaces_bind(
             .await?;
     }
 
+    // A binding that moved to another root (or Space) changes the routing of
+    // the old one too.
+    if let Some(old) = existing.as_ref().filter(|old| {
+        old.workspace_root != binding.workspace_root || old.space_id != binding.space_id
+    }) {
+        state.emit(DomainEvent::WorkspaceBindingChanged {
+            space_id: old.space_id,
+            workspace_root: old.workspace_root.clone(),
+        });
+    }
     state.emit(DomainEvent::WorkspaceBindingChanged {
         space_id: space,
         workspace_root,
@@ -3203,13 +3313,18 @@ fn parse_uuid_param(raw: &str, what: &str) -> Result<Uuid, ApiError> {
     Uuid::parse_str(raw).map_err(|e| ApiError::invalid(format!("invalid {what} '{raw}': {e}")))
 }
 
-/// Convert a domain credential into its wire form.
+/// Convert a domain credential into its wire form for a read.
+///
+/// OAuth tokens never leave the daemon: the daemon runs every OAuth flow and
+/// every connection, so no client needs a token value, and a refresh token
+/// handed to any same-user process would outlive the session. Reads carry the
+/// metadata (type, expiry, scope) with an empty `value`.
 fn credential_to_wire(credential: &Credential) -> CredentialWire {
     CredentialWire {
         space_id: credential.space_id.to_string(),
         server_id: credential.server_id.clone(),
         credential_type: credential.credential_type.as_str().to_string(),
-        value: credential.value.clone(),
+        value: String::new(),
         expires_at: credential.expires_at,
         token_type: credential.token_type.clone(),
         scope: credential.scope.clone(),
@@ -3267,6 +3382,13 @@ async fn credentials_save(
 ) -> Result<serde_json::Value, ApiError> {
     let space_id = parse_uuid_param(&p.credential.space_id, "space id")?;
     let credential_type = parse_credential_type(&p.credential.credential_type)?;
+    // Reads redact the value, so an empty one is a read echoed back: storing
+    // it would wipe the real token.
+    if p.credential.value.is_empty() {
+        return Err(ApiError::invalid(
+            "credential value is empty; reads are redacted and cannot be saved back",
+        ));
+    }
     let now = chrono::Utc::now();
     let credential = Credential {
         space_id,
@@ -3377,7 +3499,11 @@ async fn credential_profiles_get(
     Ok(json!({"profile": profile}))
 }
 
-/// Write one credential profile.
+/// Write one credential profile, then apply it to the servers linked to it.
+///
+/// A rotated or revoked secret must take effect now, not at the next daemon
+/// restart: every enabled linked server is reconnected with the new values,
+/// or taken down when a required key is gone.
 async fn credential_profiles_save(
     state: &ControlState,
     p: CredentialProfilesSaveParams,
@@ -3389,7 +3515,89 @@ async fn credential_profiles_save(
         .save(&p.profile)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    for installed in servers_linked_to_profile(state, &p.profile.id).await? {
+        apply_profile_change(state, &installed).await;
+    }
     Ok(json!({"saved": true}))
+}
+
+/// The installed servers that link to a credential profile.
+async fn servers_linked_to_profile(
+    state: &ControlState,
+    profile_id: &Uuid,
+) -> Result<Vec<mcpmux_core::InstalledServer>, ApiError> {
+    Ok(state
+        .runtime
+        .repositories
+        .installed_server
+        .list()
+        .await?
+        .into_iter()
+        .filter(|s| s.credential_profile_id.as_ref() == Some(profile_id))
+        .collect())
+}
+
+/// Re-apply a server's credentials after its linked profile changed, as the
+/// desktop's `reconnect_linked_server` does locally: drop the running
+/// instance, then reconnect it with the current values, or take it down when
+/// a required input no longer resolves.
+async fn apply_profile_change(state: &ControlState, installed: &mcpmux_core::InstalledServer) {
+    let Ok(space) = Uuid::parse_str(&installed.space_id) else {
+        return;
+    };
+    state.emit(DomainEvent::ServerConfigUpdated {
+        space_id: space,
+        server_id: installed.server_id.clone(),
+    });
+    if !installed.enabled {
+        return;
+    }
+    let key = ServerKey::new(space, installed.server_id.clone());
+    state
+        .pool_service
+        .remove_instance(space, &installed.server_id);
+    state
+        .pool_service
+        .oauth_manager()
+        .cancel_flow_for_space(space, &installed.server_id);
+
+    let Some(definition) = installed.get_definition() else {
+        state.server_manager.set_disconnected(&key).await;
+        mark_unavailable(state, space, &installed.server_id).await;
+        return;
+    };
+    let profile = match resolve_linked_profile(
+        installed,
+        Some(state.runtime.repositories.credential_profile.as_ref()),
+    )
+    .await
+    {
+        Ok(profile) => profile,
+        Err(e) => {
+            state.server_manager.set_error(&key, e.to_string()).await;
+            mark_unavailable(state, space, &installed.server_id).await;
+            return;
+        }
+    };
+    if missing_required_inputs(&definition.transport, installed, profile.as_ref()) {
+        // Don't launch it with unresolved `${input:...}` placeholders, and
+        // don't let it error-loop on the next start either.
+        state.server_manager.set_disconnected(&key).await;
+        mark_unavailable(state, space, &installed.server_id).await;
+        if let Err(e) = state
+            .runtime
+            .repositories
+            .installed_server
+            .set_enabled(&installed.id, false)
+            .await
+        {
+            warn!(error = %e, server_id = %installed.server_id, "[control] failed to disable server after its credential profile lost a required key");
+        }
+        return;
+    }
+    if let Err(e) = enable_and_connect_server(state, space, installed).await {
+        warn!(error = %e.message, server_id = %installed.server_id, "[control] reconnect after a credential profile change failed");
+    }
 }
 
 /// Rename a credential profile without touching its values.
@@ -3408,12 +3616,14 @@ async fn credential_profiles_rename(
     Ok(json!({"renamed": renamed}))
 }
 
-/// Remove a credential profile.
+/// Remove a credential profile and revoke its secrets from the servers that
+/// were linked to it.
 async fn credential_profiles_delete(
     state: &ControlState,
     p: CredentialProfilesDeleteParams,
 ) -> Result<serde_json::Value, ApiError> {
     let id = parse_uuid_param(&p.id, "credential profile id")?;
+    let linked = servers_linked_to_profile(state, &id).await?;
     state
         .runtime
         .repositories
@@ -3421,6 +3631,11 @@ async fn credential_profiles_delete(
         .delete(&id)
         .await
         .map_err(|e| ApiError::internal(e.to_string()))?;
+    for mut installed in linked {
+        // The delete unlinked the rows (ON DELETE SET NULL); reflect it.
+        installed.credential_profile_id = None;
+        apply_profile_change(state, &installed).await;
+    }
     Ok(json!({"deleted": true}))
 }
 
@@ -3588,7 +3803,9 @@ async fn servers_status(
 ///
 /// Mirrors the desktop's `disconnect_server_v2`: the server stays enabled and
 /// will reconnect on the next gateway start, but its live connection and any
-/// pending OAuth flow are dropped now.
+/// pending OAuth flow are dropped now, and its features stop being offered.
+/// An OAuth server goes to `auth_required` (it can reconnect with its stored
+/// tokens); any other server goes to `disconnected`.
 async fn servers_disconnect(
     state: &ControlState,
     p: ServersDisconnectParams,
@@ -3599,8 +3816,25 @@ async fn servers_disconnect(
         .pool_service
         .oauth_manager()
         .cancel_flow_for_space(space, &p.server_id);
+
+    let is_oauth = state
+        .runtime
+        .repositories
+        .installed_server
+        .get_by_server_id(&space.to_string(), &p.server_id)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|installed| installed.get_definition())
+        .is_some_and(|def| matches!(def.auth, Some(mcpmux_core::AuthConfig::Oauth)));
+
     let key = ServerKey::new(space, p.server_id.clone());
-    state.server_manager.set_disconnected(&key).await;
+    if is_oauth {
+        state.server_manager.set_auth_required(&key, None).await;
+    } else {
+        state.server_manager.set_disconnected(&key).await;
+    }
+    mark_unavailable(state, space, &p.server_id).await;
     Ok(json!({"disconnected": true, "server_id": p.server_id}))
 }
 
@@ -3681,10 +3915,112 @@ async fn servers_logout(
 }
 
 // =============================================================================
+// FeatureSet rows and the desktop's client list
+// =============================================================================
+
+/// Create or replace one FeatureSet row as a whole, members and
+/// `auto_include` included: the repository write of the desktop app attached
+/// to the daemon, which keeps the id the desktop generated.
+async fn feature_sets_save(
+    state: &ControlState,
+    p: FeatureSetsSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let feature_set = p.feature_set;
+    let space_raw = feature_set
+        .space_id
+        .as_deref()
+        .ok_or_else(|| ApiError::invalid("a FeatureSet must belong to a Space"))?;
+    let space = resolve_space(state, Some(space_raw)).await?;
+    let repo = &state.runtime.repositories.feature_set;
+    let existing = repo.get_with_members(&feature_set.id).await?;
+    match &existing {
+        Some(_) => repo
+            .update(&feature_set)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?,
+        None => repo
+            .create(&feature_set)
+            .await
+            .map_err(|e| ApiError::conflict(e.to_string()))?,
+    }
+    match existing {
+        None => state.emit(DomainEvent::FeatureSetCreated {
+            space_id: space,
+            feature_set_id: feature_set.id.clone(),
+            name: feature_set.name.clone(),
+            feature_set_type: Some(feature_set.feature_set_type.as_str().to_string()),
+        }),
+        Some(before) => {
+            state.emit(DomainEvent::FeatureSetUpdated {
+                space_id: space,
+                feature_set_id: feature_set.id.clone(),
+                name: feature_set.name.clone(),
+            });
+            let added = feature_set
+                .members
+                .iter()
+                .filter(|m| !before.members.iter().any(|b| b.member_id == m.member_id))
+                .count();
+            let removed = before
+                .members
+                .iter()
+                .filter(|b| {
+                    !feature_set
+                        .members
+                        .iter()
+                        .any(|m| m.member_id == b.member_id)
+                })
+                .count();
+            if added > 0 || removed > 0 || before.auto_include != feature_set.auto_include {
+                state.emit(DomainEvent::FeatureSetMembersChanged {
+                    space_id: space,
+                    feature_set_id: feature_set.id.clone(),
+                    added_count: added,
+                    removed_count: removed,
+                });
+            }
+        }
+    }
+    Ok(serde_json::to_value(&feature_set).expect("FeatureSet is serializable"))
+}
+
+/// List the desktop's client list (`mcpmux_core::Client` rows).
+async fn legacy_clients_list(state: &ControlState) -> Result<serde_json::Value, ApiError> {
+    let clients = state.runtime.repositories.client.list().await?;
+    Ok(serde_json::to_value(clients).expect("Client is serializable"))
+}
+
+/// Create or replace one row of the desktop's client list.
+async fn legacy_clients_save(
+    state: &ControlState,
+    p: LegacyClientsSaveParams,
+) -> Result<serde_json::Value, ApiError> {
+    let repo = &state.runtime.repositories.client;
+    match repo.get(&p.client.id).await? {
+        Some(_) => repo.update(&p.client).await?,
+        None => repo.create(&p.client).await?,
+    }
+    Ok(json!({"id": p.client.id}))
+}
+
+/// Remove one row of the desktop's client list.
+async fn legacy_clients_delete(
+    state: &ControlState,
+    p: LegacyClientsDeleteParams,
+) -> Result<serde_json::Value, ApiError> {
+    let id = parse_uuid_param(&p.id, "client id")?;
+    state.runtime.repositories.client.delete(&id).await?;
+    Ok(json!({"deleted": p.id}))
+}
+
+// =============================================================================
 // Outbound OAuth registrations
 // =============================================================================
 
-/// Convert a registration into its wire form.
+/// Convert a registration into its wire form for a read.
+///
+/// The client secret stays in the daemon, which is the only process that talks
+/// to the authorization server; reads carry `client_secret: null`.
 fn outbound_oauth_to_wire(
     registration: &mcpmux_core::domain::OutboundOAuthRegistration,
 ) -> OutboundOauthWire {
@@ -3694,7 +4030,8 @@ fn outbound_oauth_to_wire(
         server_id: registration.server_id.clone(),
         server_url: registration.server_url.clone(),
         client_id: registration.client_id.clone(),
-        client_secret: registration.client_secret.clone(),
+        client_secret: None,
+        has_client_secret: registration.client_secret.is_some(),
         client_secret_expires_at: registration.client_secret_expires_at,
         token_endpoint_auth_method: registration.token_endpoint_auth_method.clone(),
         redirect_uri: registration.redirect_uri.clone(),
@@ -3759,13 +4096,28 @@ async fn outbound_oauth_save(
                 .map_err(|e| ApiError::invalid(format!("invalid OAuth metadata: {e}")))?,
         ),
     };
+    // Reads redact the secret, so a registration read and saved back arrives
+    // without one. Keep the stored secret for the same client instead of
+    // erasing it.
+    let client_secret = match p.registration.client_secret.clone() {
+        Some(secret) => Some(secret),
+        None => state
+            .runtime
+            .repositories
+            .backend_oauth
+            .get(&space_id, &p.registration.server_id)
+            .await
+            .map_err(|e| ApiError::internal(e.to_string()))?
+            .filter(|stored| stored.client_id == p.registration.client_id)
+            .and_then(|stored| stored.client_secret),
+    };
     let registration = OutboundOAuthRegistration {
         id,
         space_id,
         server_id: p.registration.server_id.clone(),
         server_url: p.registration.server_url.clone(),
         client_id: p.registration.client_id.clone(),
-        client_secret: p.registration.client_secret.clone(),
+        client_secret,
         client_secret_expires_at: p.registration.client_secret_expires_at,
         token_endpoint_auth_method: p.registration.token_endpoint_auth_method.clone(),
         redirect_uri: p.registration.redirect_uri.clone(),

@@ -17,7 +17,7 @@ use mcpmux_core::domain::InstalledServer;
 use mcpmux_core::repository::{InstalledServerRepository, RepoResult};
 use uuid::Uuid;
 
-use super::{decode_option, parse_uuid, uuid_str, Remote};
+use super::{parse_uuid, uuid_str, Remote};
 
 /// An [`InstalledServerRepository`] backed by the daemon's control protocol.
 #[derive(Clone)]
@@ -80,15 +80,12 @@ impl InstalledServerRepository for RemoteInstalledServerRepository {
     }
 
     async fn get(&self, id: &Uuid) -> RepoResult<Option<InstalledServer>> {
-        let value = self
-            .remote
-            .client()
-            .call(
+        self.remote
+            .call_optional(
                 Method::ServersGet,
                 mcpmux_control::ServersGetParams { id: uuid_str(id) },
             )
-            .await?;
-        decode_option(value)
+            .await
     }
 
     async fn get_by_server_id(

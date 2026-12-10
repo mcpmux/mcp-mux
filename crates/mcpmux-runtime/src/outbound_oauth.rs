@@ -23,7 +23,7 @@ use mcpmux_core::{
     InstalledServer, OutboundOAuthClientSummary, OutboundOAuthRegistration, TransportConfig,
 };
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config;
-use mcpmux_gateway::pool::{checked_oauth_url, RegistrationGuards};
+use mcpmux_gateway::pool::{checked_oauth_url, extract_origin, RegistrationGuards};
 use mcpmux_gateway::{FeatureService, OutboundOAuthManager, PoolService, ServerKey, ServerManager};
 use thiserror::Error;
 use tracing::{info, warn};
@@ -414,10 +414,14 @@ pub async fn set_preregistered_oauth_client(
     let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
 
     // Whether the tokens stored now were issued to the client being saved: same
-    // client_id, secret, auth method and scopes as the saved custom client.
+    // server origin, client_id, secret, auth method and scopes as the saved
+    // custom client. (After the server moved to another origin, its tokens must
+    // never be sent there.)
     let existing_user_client = existing_summary.as_ref().filter(|s| s.user_configured);
     let mut credentials_unchanged = existing_user_client.is_some_and(|s| {
-        s.client_id == client_id
+        extract_origin(&s.server_url).is_some()
+            && extract_origin(&s.server_url) == extract_origin(&server_url)
+            && s.client_id == client_id
             && s.token_endpoint_auth_method == auth_method
             && s.scopes == scopes
             && s.has_client_secret == effective_secret.is_some()
@@ -428,8 +432,6 @@ pub async fn set_preregistered_oauth_client(
         let saved_secret = saved.as_ref().and_then(|r| r.client_secret.as_deref());
         credentials_unchanged = saved_secret == effective_secret.as_deref().map(String::as_str);
     }
-    let redirect_changed = existing_user_client
-        .is_none_or(|s| s.redirect_uri.as_deref() != Some(redirect_uri.as_str()));
 
     let now = chrono::Utc::now();
     let registration = OutboundOAuthRegistration {
@@ -454,17 +456,9 @@ pub async fn set_preregistered_oauth_client(
     })?;
 
     if credentials_unchanged {
-        // The tokens were issued to this same client: the connection and sign-in
-        // stay. A sign-in in progress still redirects to the old URL, so it is
-        // cancelled when that changed.
-        if redirect_changed {
-            match handles.pool_service {
-                Some(pool) => pool
-                    .oauth_manager()
-                    .cancel_flow_for_space(space_id, server_id),
-                None => RegistrationGuards::shared().bump(space_id, server_id),
-            }
-        }
+        // The tokens were issued to this same client: the connection, and a
+        // sign-in in progress, stay. (One that finishes with the old redirect
+        // host doesn't overwrite the new one: see `record_accepted_redirect_uri`.)
         drop(lock);
     } else {
         // Then tear down the live instance, pending OAuth flows and the old
@@ -618,15 +612,8 @@ mod tests {
         (dir, runtime, space)
     }
 
-    async fn install_http_server(
-        runtime: &Runtime,
-        space: &Space,
-        id: &str,
-        url: &str,
-        enabled: bool,
-        credential_profile_id: Option<Uuid>,
-    ) -> InstalledServer {
-        let def = ServerDefinition {
+    fn http_definition(id: &str, url: &str) -> ServerDefinition {
+        ServerDefinition {
             id: id.to_string(),
             name: id.to_string(),
             description: None,
@@ -650,7 +637,18 @@ mod tests {
             sponsored: None,
             media: None,
             changelog_url: None,
-        };
+        }
+    }
+
+    async fn install_http_server(
+        runtime: &Runtime,
+        space: &Space,
+        id: &str,
+        url: &str,
+        enabled: bool,
+        credential_profile_id: Option<Uuid>,
+    ) -> InstalledServer {
+        let def = http_definition(id, url);
         let mut installed =
             InstalledServer::new(space.id.to_string(), id.to_string()).with_definition(&def);
         installed.enabled = enabled;
@@ -1102,6 +1100,28 @@ mod tests {
         set(None, Some("127.0.0.1"), None).await.unwrap();
         assert!(signed_in().await);
         assert!(connection.is_current());
+
+        // The same client after the server moved to another origin: its tokens
+        // must not be sent there
+        let mut installed = runtime
+            .repositories
+            .installed_server
+            .get_by_server_id(&space.id.to_string(), "srv")
+            .await
+            .unwrap()
+            .unwrap();
+        installed =
+            installed.with_definition(&http_definition("srv", "https://moved.example.net/"));
+        runtime
+            .repositories
+            .installed_server
+            .update(&installed)
+            .await
+            .unwrap();
+        set(None, None, None).await.unwrap();
+        assert!(!signed_in().await, "signed out after the origin changed");
+        assert!(!connection.is_current());
+        let connection = sign_in().await;
 
         // Another secret or other scopes: a new sign-in
         set(Some("other"), None, None).await.unwrap();

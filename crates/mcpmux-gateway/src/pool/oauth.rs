@@ -684,6 +684,19 @@ impl OutboundOAuthManager {
         }
     }
 
+    /// Whether the sign-in behind `auth_url` is still the server's pending one:
+    /// not cancelled (disconnect, disable, a client change, cancel) or replaced
+    /// since. Check it under the server's registration lock before recording
+    /// the sign-in as in progress.
+    pub fn is_flow_active(&self, space_id: Uuid, server_id: &str, auth_url: &str) -> bool {
+        let Some(state) = Self::extract_state_from_url(auth_url) else {
+            return false;
+        };
+        self.active_by_server
+            .get(&(space_id, server_id.to_string()))
+            .is_some_and(|active| *active == state)
+    }
+
     /// Cancel any pending OAuth flow for a space/server pair
     pub fn cancel_flow_for_space(&self, space_id: Uuid, server_id: &str) {
         self.cancel_flow(space_id, server_id);
@@ -2696,7 +2709,9 @@ impl OutboundOAuthManager {
     }
 
     /// Record the redirect URI a pre-registered app just accepted, so the next
-    /// sign-in warns only if the callback port changes again.
+    /// sign-in warns only if the callback port changes again. Only a port
+    /// change is recorded: when the saved redirect host differs, the user chose
+    /// another one while this sign-in ran, and it stays.
     async fn record_accepted_redirect_uri(
         backend_oauth_repo: &dyn OutboundOAuthRepository,
         space_id: Uuid,
@@ -2705,7 +2720,18 @@ impl OutboundOAuthManager {
         redirect_uri: &str,
     ) {
         match backend_oauth_repo.get(&space_id, server_id).await {
-            Ok(Some(mut reg)) if reg.user_configured && reg.client_id == client_id => {
+            Ok(Some(mut reg))
+                if reg.user_configured
+                    && reg.client_id == client_id
+                    && reg.redirect_uri.as_deref().is_none_or(|saved| {
+                        url::Url::parse(saved)
+                            .ok()
+                            .map(|u| u.host_str().map(str::to_owned))
+                            == url::Url::parse(redirect_uri)
+                                .ok()
+                                .map(|u| u.host_str().map(str::to_owned))
+                    }) =>
+            {
                 reg.redirect_uri = Some(redirect_uri.to_string());
                 reg.updated_at = chrono::Utc::now();
                 if let Err(e) = backend_oauth_repo.save(&reg).await {
@@ -2928,6 +2954,85 @@ mod tests {
                 .is_err(),
             "a callback for localhost could reach the other listener"
         );
+    }
+
+    #[tokio::test]
+    async fn an_accepted_redirect_records_a_port_change_but_keeps_a_newer_host() {
+        use crate::pool::credential_store::tests::MockOAuthRepo;
+        use mcpmux_core::OutboundOAuthRegistration;
+        let repo = MockOAuthRepo::new();
+        let space_id = Uuid::new_v4();
+        let saved = |redirect: &str| {
+            OutboundOAuthRegistration::new(
+                space_id,
+                "srv",
+                "https://mcp.example.com/",
+                "cid",
+                redirect,
+            )
+            .with_user_configured(true)
+        };
+        let stored = || async {
+            repo.get(&space_id, "srv")
+                .await
+                .unwrap()
+                .unwrap()
+                .redirect_uri
+                .clone()
+                .unwrap()
+        };
+
+        // The callback port moved: the URI the app accepted is recorded
+        repo.save(&saved("http://localhost:45819/oauth2redirect"))
+            .await
+            .unwrap();
+        OutboundOAuthManager::record_accepted_redirect_uri(
+            &repo,
+            space_id,
+            "srv",
+            "cid",
+            "http://localhost:50123/oauth2redirect",
+        )
+        .await;
+        assert_eq!(stored().await, "http://localhost:50123/oauth2redirect");
+
+        // The user switched to 127.0.0.1 while a localhost sign-in ran: kept
+        repo.save(&saved("http://127.0.0.1:50123/oauth2redirect"))
+            .await
+            .unwrap();
+        OutboundOAuthManager::record_accepted_redirect_uri(
+            &repo,
+            space_id,
+            "srv",
+            "cid",
+            "http://localhost:50123/oauth2redirect",
+        )
+        .await;
+        assert_eq!(stored().await, "http://127.0.0.1:50123/oauth2redirect");
+    }
+
+    #[tokio::test]
+    async fn a_flow_is_active_until_it_is_cancelled() {
+        let manager = OutboundOAuthManager::new();
+        let space_id = Uuid::new_v4();
+        let _callback = manager.register_pending_flow(
+            "state-1".to_string(),
+            space_id,
+            "srv".to_string(),
+            "https://mcp.example.com/".to_string(),
+        );
+        let url = "https://auth.example.com/authorize?client_id=c&state=state-1";
+
+        assert!(manager.is_flow_active(space_id, "srv", url));
+        assert!(!manager.is_flow_active(
+            space_id,
+            "srv",
+            "https://auth.example.com/authorize?state=other"
+        ));
+        assert!(!manager.is_flow_active(space_id, "other", url));
+
+        manager.cancel_flow_for_space(space_id, "srv");
+        assert!(!manager.is_flow_active(space_id, "srv", url));
     }
 
     #[tokio::test]

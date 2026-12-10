@@ -183,8 +183,18 @@ pub async fn enable_server_v2(
         ConnectionResult::OAuthRequired { .. } => {
             // OAuth is needed - set state to AuthRequired
             // auto_reconnect=true prevented OAuth flow from starting, so no cancel needed
-            // User will click "Connect" to start the actual OAuth flow
-            manager.set_auth_required(&key, None).await;
+            // User will click "Connect" to start the actual OAuth flow.
+            // Only over this enable's own Connecting, under the lock: a disable
+            // or client change that ran meanwhile has set the state.
+            {
+                let _lock = RegistrationGuards::shared()
+                    .lock(space_uuid, &server_id)
+                    .await;
+                if !manager.is_status(&key, ConnectionStatus::Connecting).await {
+                    return Ok(());
+                }
+                manager.set_auth_required(&key, None).await;
+            }
 
             // Mark features unavailable - not connected
             if let Some(ref feature_service) = gateway_state.read().await.feature_service {
@@ -366,7 +376,24 @@ pub async fn start_auth_v2(
             Ok(())
         }
         ConnectionResult::OAuthRequired { auth_url } => {
-            manager.set_authenticating(&key, auth_url.clone()).await;
+            // Recorded only while this sign-in is still pending, under the lock
+            // its cancellers hold: one cancelled meanwhile has set the state.
+            {
+                let _lock = RegistrationGuards::shared()
+                    .lock(space_uuid, &server_id)
+                    .await;
+                if !pool_service
+                    .oauth_manager()
+                    .is_flow_active(space_uuid, &server_id, &auth_url)
+                {
+                    info!(
+                        "[ServerManager] Sign-in for {} was cancelled before it opened",
+                        server_id
+                    );
+                    return Ok(());
+                }
+                manager.set_authenticating(&key, auth_url.clone()).await;
+            }
             if !manager.open_browser(&auth_url) {
                 manager
                     .set_error(&key, mcpmux_gateway::pool::REFUSED_AUTH_URL.to_string())

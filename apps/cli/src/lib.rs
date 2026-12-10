@@ -726,7 +726,7 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
 
 #[cfg(windows)]
 fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
-    use std::io::{BufRead, Read, Write};
+    use std::io::Write;
     use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
 
     type Handle = *mut std::ffi::c_void;
@@ -742,6 +742,13 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
         fn SetConsoleCtrlHandler(
             handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
             add: i32,
+        ) -> i32;
+        fn ReadConsoleW(
+            h_console_input: Handle,
+            lp_buffer: *mut std::ffi::c_void,
+            n_number_of_chars_to_read: u32,
+            lp_number_of_chars_read: *mut u32,
+            p_input_control: *mut std::ffi::c_void,
         ) -> i32;
     }
 
@@ -822,27 +829,68 @@ fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
     eprint!("OAuth client secret: ");
     std::io::stderr().flush()?;
 
-    // Sized for the capped input, so reading never reallocates.
-    let mut input = zeroize::Zeroizing::new(String::with_capacity(MAX_SECRET_INPUT_BYTES + 1));
-    // StdinLock is already buffered: no second, unwiped buffer on top.
-    let mut limited = std::io::stdin()
-        .lock()
-        .take((MAX_SECRET_INPUT_BYTES + 1) as u64);
-    limited.read_line(&mut input)?;
+    // Read UTF-16 straight from the console into a buffer that is wiped:
+    // std's stdin keeps a process-wide buffer of its own, which never is.
+    const NEWLINE: u16 = b'\n' as u16;
+    const CARRIAGE_RETURN: u16 = b'\r' as u16;
+    let mut units = zeroize::Zeroizing::new(vec![0u16; MAX_SECRET_INPUT_BYTES + 2]);
+    let mut len = 0;
+    while len < units.len() && !units[..len].contains(&NEWLINE) {
+        let rest = &mut units[len..];
+        let mut read: u32 = 0;
+        // SAFETY: `rest` is a writable buffer of `rest.len()` UTF-16 units, and
+        // `handle` is the validated console input handle.
+        let ok = unsafe {
+            ReadConsoleW(
+                handle,
+                rest.as_mut_ptr().cast(),
+                u32::try_from(rest.len()).unwrap_or(u32::MAX),
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            bail!(
+                "failed to read the console: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if read == 0 {
+            break;
+        }
+        len += read as usize;
+    }
     eprintln!();
 
-    if input.len() > MAX_SECRET_INPUT_BYTES {
+    let line = &units[..len];
+    let Some(end) = line
+        .iter()
+        .position(|&unit| unit == NEWLINE || unit == CARRIAGE_RETURN)
+        .or((len < units.len()).then_some(len))
+    else {
+        bail!(
+            "client secret input exceeds maximum allowed length ({} bytes)",
+            mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
+        );
+    };
+    // Up to 3 UTF-8 bytes per UTF-16 unit: decoding never reallocates.
+    let mut secret = zeroize::Zeroizing::new(String::with_capacity(end * 3));
+    for decoded in char::decode_utf16(line[..end].iter().copied()) {
+        match decoded {
+            Ok(ch) => secret.push(ch),
+            Err(_) => bail!("client secret input was not valid text"),
+        }
+    }
+    if secret.len() > MAX_SECRET_INPUT_BYTES {
         bail!(
             "client secret input exceeds maximum allowed length ({} bytes)",
             mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
         );
     }
-
-    let trimmed = input.trim_end_matches(['\r', '\n']);
-    if trimmed.trim().is_empty() {
+    if secret.trim().is_empty() {
         bail!("client secret cannot be empty");
     }
-    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+    Ok(secret)
 }
 
 #[cfg(not(any(unix, windows)))]

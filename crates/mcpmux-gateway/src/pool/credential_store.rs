@@ -423,7 +423,7 @@ fn build_token_response(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::Arc;
 
@@ -528,12 +528,12 @@ mod tests {
     }
 
     #[derive(Clone)]
-    struct MockOAuthRepo {
+    pub(crate) struct MockOAuthRepo {
         registration: Arc<tokio::sync::RwLock<Option<OutboundOAuthRegistration>>>,
     }
 
     impl MockOAuthRepo {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 registration: Arc::new(tokio::sync::RwLock::new(None)),
             }

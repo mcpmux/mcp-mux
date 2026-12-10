@@ -2102,10 +2102,27 @@ async fn servers_authenticate(
 
     match state.pool_service.connect_server(&ctx).await {
         ConnectionResult::OAuthRequired { auth_url } => {
-            state
-                .server_manager
-                .set_authenticating(&key, auth_url.clone())
-                .await;
+            // Recorded only while this sign-in is still pending, under the lock
+            // its cancellers hold: one cancelled meanwhile has set the state.
+            {
+                let _lock = mcpmux_gateway::pool::RegistrationGuards::shared()
+                    .lock(space, &p.server_id)
+                    .await;
+                if !state.pool_service.oauth_manager().is_flow_active(
+                    space,
+                    &p.server_id,
+                    &auth_url,
+                ) {
+                    return Err(ApiError::conflict(format!(
+                        "the sign-in for {} was cancelled before it started",
+                        p.server_id
+                    )));
+                }
+                state
+                    .server_manager
+                    .set_authenticating(&key, auth_url.clone())
+                    .await;
+            }
             Ok(serde_json::to_value(AuthUrlResponse {
                 server_id: p.server_id,
                 space_id: space.to_string(),

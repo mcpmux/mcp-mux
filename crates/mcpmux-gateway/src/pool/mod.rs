@@ -41,7 +41,7 @@ pub use oauth::{
     is_superseded, OAuthCallback, OAuthCompleteEvent, OAuthInitResult, OAuthTokenInfo,
     OutboundOAuthManager,
 };
-pub use oauth_utils::{checked_oauth_url, is_acceptable_oauth_endpoint};
+pub use oauth_utils::{checked_oauth_url, extract_origin, is_acceptable_oauth_endpoint};
 pub use registration_guard::{FlowSuperseded, FlowTicket, RegistrationGuards, RegistrationLock};
 
 // SOLID Services

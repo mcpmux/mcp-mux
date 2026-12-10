@@ -1778,6 +1778,13 @@ async fn servers_create(
 ) -> Result<serde_json::Value, ApiError> {
     let _space_guard = space_file_lock().lock().await;
     let normalized_id = validate_custom_server_params(&p)?;
+    refuse_placeholders(
+        p.args
+            .iter()
+            .chain(p.env.values())
+            .chain(p.headers.values()),
+        "the new server's definition",
+    )?;
     let space = resolve_space(state, p.space_id.as_deref()).await?;
 
     if state
@@ -2041,18 +2048,28 @@ async fn servers_configure(
     // (e.g. a stored API key) it does not mention.
     let mut input_changes = p.inputs;
     if let Some(changes) = input_changes.as_mut() {
-        restore_redacted_changes(changes, &installed.input_values)?;
+        restore_redacted_changes(changes, &installed.input_values, "input")?;
+    }
+    let mut env_changes = p.env;
+    if let Some(changes) = env_changes.as_mut() {
+        restore_redacted_changes(changes, &installed.env_overrides, "environment override")?;
+    }
+    let mut header_changes = p.headers;
+    if let Some(changes) = header_changes.as_mut() {
+        restore_redacted_changes(changes, &installed.extra_headers, "header override")?;
+    }
+    let mut args = p.args;
+    if let Some(args) = args.as_mut() {
+        restore_redacted_args(args, &installed.args_append)?;
     }
     let inputs = merge_settings(installed.input_values.clone(), input_changes);
-    let env = p
-        .env
-        .map(|changes| merge_settings(installed.env_overrides.clone(), Some(changes)));
-    let headers = p
-        .headers
+    let env =
+        env_changes.map(|changes| merge_settings(installed.env_overrides.clone(), Some(changes)));
+    let headers = header_changes
         .map(|changes| merge_settings(installed.extra_headers.clone(), Some(changes)));
     let updated = state
         .server_app_service()
-        .update_config(space, &p.server_id, inputs, env, p.args, headers, None)
+        .update_config(space, &p.server_id, inputs, env, args, headers, None)
         .await?;
 
     Ok(serde_json::to_value(InstalledServerRef {
@@ -2098,7 +2115,68 @@ fn redact_server_secrets(mut server: mcpmux_core::InstalledServer) -> mcpmux_cor
             *value = REDACTED_SECRET.to_string();
         }
     }
+    // Overrides are free text the user typed (`Authorization: Bearer ...`,
+    // `API_KEY=...`), with no definition to say which are secret: like
+    // `config.export` without `include_secrets`, hide them all.
+    for value in server
+        .env_overrides
+        .values_mut()
+        .chain(server.extra_headers.values_mut())
+    {
+        if !value.is_empty() {
+            *value = REDACTED_SECRET.to_string();
+        }
+    }
+    for (index, arg) in server.args_append.iter_mut().enumerate() {
+        if !arg.is_empty() {
+            *arg = format!("{REDACTED_SECRET}#{index}");
+        }
+    }
     server
+}
+
+/// [`restore_redacted`] for argument overrides, whose placeholders carry the
+/// index of the stored argument they stand for.
+fn restore_redacted_args(incoming: &mut [String], stored: &[String]) -> Result<(), ApiError> {
+    for arg in incoming.iter_mut() {
+        let Some(rest) = arg.strip_prefix(REDACTED_SECRET) else {
+            if arg.contains(REDACTED_SECRET) {
+                return Err(ApiError::invalid(
+                    "an argument override contains the redaction placeholder; clear it and \
+                     enter the whole value",
+                ));
+            }
+            continue;
+        };
+        let kept = rest
+            .strip_prefix('#')
+            .and_then(|index| index.parse::<usize>().ok())
+            .and_then(|index| stored.get(index));
+        match kept {
+            Some(kept) => *arg = kept.clone(),
+            None => {
+                return Err(ApiError::invalid(
+                    "an argument override holds a redaction placeholder that stands for no \
+                     stored argument; enter the value",
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Refuse redaction placeholders where nothing is stored to restore them
+/// from, such as a new server's definition.
+fn refuse_placeholders<'a>(
+    values: impl IntoIterator<Item = &'a String>,
+    what: &str,
+) -> Result<(), ApiError> {
+    if values.into_iter().any(|v| v.contains(REDACTED_SECRET)) {
+        return Err(ApiError::invalid(format!(
+            "{what} holds the redaction placeholder; enter the value"
+        )));
+    }
+    Ok(())
 }
 
 /// Put the stored value back wherever `incoming` carries the redaction
@@ -2136,12 +2214,13 @@ fn restore_redacted(
 fn restore_redacted_changes(
     changes: &mut HashMap<String, Option<String>>,
     stored: &HashMap<String, String>,
+    what: &str,
 ) -> Result<(), ApiError> {
     let mut values: HashMap<String, String> = changes
         .iter()
         .filter_map(|(k, v)| v.clone().map(|v| (k.clone(), v)))
         .collect();
-    restore_redacted(&mut values, Some(stored), "input")?;
+    restore_redacted(&mut values, Some(stored), what)?;
     for (key, value) in values {
         changes.insert(key, Some(value));
     }
@@ -2231,6 +2310,19 @@ async fn servers_enable(
     }))
 }
 
+/// Stop a server's running instance and any OAuth flow for it, and mark its
+/// features unavailable. The row is left as it is.
+async fn take_down_server(state: &ControlState, space: Uuid, server_id: &str) {
+    state.pool_service.remove_instance(space, server_id);
+    state
+        .pool_service
+        .oauth_manager()
+        .cancel_flow_for_space(space, server_id);
+    let key = ServerKey::new(space, server_id.to_string());
+    state.server_manager.set_disconnected(&key).await;
+    mark_unavailable(state, space, server_id).await;
+}
+
 async fn servers_disable(
     state: &ControlState,
     p: ServersTargetParams,
@@ -2238,22 +2330,13 @@ async fn servers_disable(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
 
-    state.pool_service.remove_instance(space, &p.server_id);
-    state
-        .pool_service
-        .oauth_manager()
-        .cancel_flow_for_space(space, &p.server_id);
-
-    let key = ServerKey::new(space, p.server_id.clone());
-    state.server_manager.set_disconnected(&key).await;
-
+    take_down_server(state, space, &p.server_id).await;
     state
         .runtime
         .repositories
         .installed_server
         .set_enabled(&installed.id, false)
         .await?;
-    mark_unavailable(state, space, &p.server_id).await;
 
     Ok(json!({
         "id": installed.id,
@@ -2376,6 +2459,22 @@ async fn servers_save(
         existing.as_ref().map(|e| &e.input_values),
         "input",
     )?;
+    restore_redacted(
+        &mut p.server.env_overrides,
+        existing.as_ref().map(|e| &e.env_overrides),
+        "environment override",
+    )?;
+    restore_redacted(
+        &mut p.server.extra_headers,
+        existing.as_ref().map(|e| &e.extra_headers),
+        "header override",
+    )?;
+    restore_redacted_args(
+        &mut p.server.args_append,
+        existing
+            .as_ref()
+            .map_or(&[][..], |e| e.args_append.as_slice()),
+    )?;
 
     if !p.fields.is_empty() {
         // A partial write: only the named columns, each with its own
@@ -2414,6 +2513,12 @@ async fn servers_save(
                     let space_id = Uuid::parse_str(&p.server.space_id)
                         .map_err(|e| ApiError::invalid(format!("invalid space id: {e}")))?;
                     let server_id = p.server.server_id.clone();
+                    if !p.server.enabled {
+                        // A disabled server must not keep serving: the
+                        // desktop's own teardown is a no-op when attached.
+                        // Enabling stays a flag; the caller connects.
+                        take_down_server(state, space_id, &server_id).await;
+                    }
                     state.emit(if p.server.enabled {
                         DomainEvent::ServerEnabled {
                             space_id,
@@ -3812,9 +3917,8 @@ async fn apply_profile_change(state: &ControlState, queued: &mcpmux_core::Instal
         space_id: space,
         server_id: installed.server_id.clone(),
     });
-    if !installed.enabled {
-        return;
-    }
+    // Drop the instance first, whatever the row says now: it still holds the
+    // old values, and a server disabled meanwhile must not keep them either.
     let key = ServerKey::new(space, installed.server_id.clone());
     state
         .pool_service
@@ -3823,6 +3927,11 @@ async fn apply_profile_change(state: &ControlState, queued: &mcpmux_core::Instal
         .pool_service
         .oauth_manager()
         .cancel_flow_for_space(space, &installed.server_id);
+    if !installed.enabled {
+        state.server_manager.set_disconnected(&key).await;
+        mark_unavailable(state, space, &installed.server_id).await;
+        return;
+    }
 
     let Some(definition) = installed.get_definition() else {
         state.server_manager.set_disconnected(&key).await;
@@ -4717,13 +4826,49 @@ mod redaction_tests {
     }
 
     #[test]
+    fn overrides_are_hidden_and_come_back_by_key_and_position() {
+        let mut stored = server_with_inputs();
+        stored.env_overrides =
+            HashMap::from([("OPENAI_API_KEY".to_string(), "sk-env".to_string())]);
+        stored.extra_headers =
+            HashMap::from([("Authorization".to_string(), "Bearer tok".to_string())]);
+        stored.args_append = vec!["--token".to_string(), "t0k3n".to_string()];
+        let redacted = redact_server_secrets(stored.clone());
+        let shown = serde_json::to_string(&redacted).unwrap();
+        for secret in ["sk-env", "Bearer tok", "t0k3n", "sk-live"] {
+            assert!(!shown.contains(secret), "{secret} leaked");
+        }
+        assert_eq!(redacted.env_overrides["OPENAI_API_KEY"], REDACTED_SECRET);
+        assert_eq!(redacted.args_append[1], format!("{REDACTED_SECRET}#1"));
+
+        // The caller moved the arguments and added one: each placeholder
+        // still finds its own stored value.
+        let mut args = vec![
+            "--verbose".to_string(),
+            redacted.args_append[1].clone(),
+            redacted.args_append[0].clone(),
+        ];
+        restore_redacted_args(&mut args, &stored.args_append).unwrap();
+        assert_eq!(args, ["--verbose", "t0k3n", "--token"]);
+
+        let mut unknown = vec![format!("{REDACTED_SECRET}#7")];
+        assert!(restore_redacted_args(&mut unknown, &stored.args_append).is_err());
+        let mut bare = vec![REDACTED_SECRET.to_string()];
+        assert!(restore_redacted_args(&mut bare, &stored.args_append).is_err());
+        let mut typed = vec![format!("x{REDACTED_SECRET}#0")];
+        assert!(restore_redacted_args(&mut typed, &stored.args_append).is_err());
+        assert!(refuse_placeholders([&redacted.args_append[0]], "definition").is_err());
+        assert!(refuse_placeholders([&"plain".to_string()], "definition").is_ok());
+    }
+
+    #[test]
     fn configure_changes_restore_and_keep_removals() {
         let stored = HashMap::from([("api_key".to_string(), "sk-live".to_string())]);
         let mut changes = HashMap::from([
             ("api_key".to_string(), Some(REDACTED_SECRET.to_string())),
             ("gone".to_string(), None),
         ]);
-        restore_redacted_changes(&mut changes, &stored).unwrap();
+        restore_redacted_changes(&mut changes, &stored, "input").unwrap();
         assert_eq!(changes["api_key"].as_deref(), Some("sk-live"));
         assert_eq!(changes["gone"], None);
     }

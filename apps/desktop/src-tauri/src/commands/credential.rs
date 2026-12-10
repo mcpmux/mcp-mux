@@ -372,8 +372,12 @@ pub async fn update_credential_profile(
         .await
         .map_err(|e| format!("Failed to update credential profile: {e}"))?;
 
-    for server in &result.affected_servers {
-        reconnect_linked_server(server, &state, &server_manager_state, &gateway_state).await;
+    // Attached, the daemon applies the change to the linked servers itself;
+    // this app runs none of them.
+    if !state.is_attached() {
+        for server in &result.affected_servers {
+            reconnect_linked_server(server, &state, &server_manager_state, &gateway_state).await;
+        }
     }
 
     Ok(result.summary)
@@ -393,9 +397,19 @@ pub async fn delete_credential_profile(
         .await
         .map_err(|e| format!("Failed to delete credential profile: {e}"))?;
 
-    for server in &affected {
-        revoke_deleted_profile_for_server(server, &state, &server_manager_state, &gateway_state)
+    // Attached, the daemon revokes the deleted values itself (and disables
+    // a server left without a required key); a second, local pass would
+    // only race it.
+    if !state.is_attached() {
+        for server in &affected {
+            revoke_deleted_profile_for_server(
+                server,
+                &state,
+                &server_manager_state,
+                &gateway_state,
+            )
             .await;
+        }
     }
 
     Ok(())

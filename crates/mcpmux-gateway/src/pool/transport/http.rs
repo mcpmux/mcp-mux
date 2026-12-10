@@ -539,16 +539,6 @@ impl HttpTransport {
         )
         .await;
 
-        debug!(
-            server_id = %self.server_id,
-            has_auth = header_map.contains_key(reqwest::header::AUTHORIZATION),
-            auth_value_len = header_map
-                .get(reqwest::header::AUTHORIZATION)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.len()),
-            "connect_without_auth header check"
-        );
-
         let client = match self.build_http_client(header_map) {
             Ok(c) => c,
             Err(err) => return TransportConnectResult::Failed(err),

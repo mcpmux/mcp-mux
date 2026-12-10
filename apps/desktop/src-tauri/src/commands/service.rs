@@ -288,6 +288,36 @@ mod imp {
         job(label).is_some_and(|out| super::job_is_running(&out))
     }
 
+    /// Whether the launchd job is the daemon this app sees: its process runs
+    /// and, when the answering daemon's pid is confirmed, is that process.
+    /// A loaded job that exited while a hand-started daemon holds the data
+    /// directory is not.
+    fn serves(label: &str, process: DaemonProcess) -> bool {
+        let Some(out) = job(label) else {
+            return false;
+        };
+        if !super::job_is_running(&out) {
+            return false;
+        }
+        match (process, super::job_pid(&out)) {
+            (DaemonProcess::Verified(pid), Some(job_pid)) => pid == job_pid,
+            _ => true,
+        }
+    }
+
+    fn bootout(label: &str) -> Result<(), String> {
+        let out = launchctl(&["bootout".into(), format!("gui/{}/{label}", uid())])?;
+        if out.status.success() {
+            return Ok(());
+        }
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        if err.contains("No such process") || err.contains("not find service") {
+            Ok(())
+        } else {
+            Err(err)
+        }
+    }
+
     fn kickstart(label: &str, kill: bool) -> Result<(), String> {
         let mut args = vec!["kickstart".to_string()];
         if kill {
@@ -366,27 +396,23 @@ mod imp {
     }
 
     pub fn stop(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
-        let plist = match plist_path() {
-            Some(plist) => plist,
-            None => {
-                return not_launchd(process).map_or(Ok(()), Err);
-            }
+        let Some(plist) = plist_path() else {
+            return not_launchd(process).map_or(Ok(()), Err);
         };
         let label = label_of(&plist);
-        if !is_loaded(&label) {
-            return not_launchd(process).map_or(Ok(()), Err);
+        if serves(&label, process) {
+            return bootout(&label);
         }
-        let out = launchctl(&["bootout".into(), format!("gui/{}/{label}", uid())])?;
-        if out.status.success() {
-            Ok(())
-        } else {
-            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            if err.contains("No such process") || err.contains("not find service") {
-                Ok(())
-            } else {
-                Err(err)
-            }
+        // Another daemon answers: launchd cannot stop it.
+        if let Some(err) = not_launchd(process) {
+            return Err(err);
         }
+        // Nothing answers. Unload a loaded job anyway, so launchd does not
+        // bring it back after the user stopped it.
+        if is_loaded(&label) {
+            bootout(&label)?;
+        }
+        Ok(())
     }
 
     pub fn restart(
@@ -397,7 +423,9 @@ mod imp {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
-        if !is_loaded(&label) {
+        if !serves(&label, process) {
+            // Another daemon answers: restarting the job would start a copy
+            // that exits on the held lock, and leave that daemon running.
             if let Some(err) = not_launchd(process) {
                 return Err(err);
             }
@@ -407,10 +435,19 @@ mod imp {
             if kickstart(&label, true).is_ok() {
                 return Ok(());
             }
-            let _ = stop(None, DaemonProcess::NotRunning);
+            let _ = bootout(&label);
         }
         start(None, Ok(()))
     }
+}
+
+/// The pid in `launchctl print` output, when the job's process runs.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn job_pid(print_output: &str) -> Option<u32> {
+    print_output.lines().find_map(|line| {
+        let (key, value) = line.split_once('=')?;
+        (key.trim() == "pid").then(|| value.trim().parse().ok())?
+    })
 }
 
 /// Whether `launchctl print` output describes a job whose process is
@@ -916,7 +953,7 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 
 #[cfg(test)]
 mod tests {
-    use super::{arguments_of, job_is_running};
+    use super::{arguments_of, job_is_running, job_pid};
 
     #[test]
     fn a_loaded_job_is_running_only_with_a_running_state() {
@@ -926,6 +963,8 @@ mod tests {
         assert!(job_is_running(running));
         assert!(!job_is_running(exited));
         assert!(!job_is_running(""));
+        assert_eq!(job_pid(running), Some(4242));
+        assert_eq!(job_pid(exited), None);
     }
 
     #[test]

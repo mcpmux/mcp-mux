@@ -2073,6 +2073,14 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
     installed
         .input_values
         .insert("api_key".to_string(), "sk-e2e-secret".to_string());
+    installed
+        .env_overrides
+        .insert("EXTRA_KEY".to_string(), "env-e2e-secret".to_string());
+    installed.extra_headers.insert(
+        "Authorization".to_string(),
+        "Bearer header-e2e-secret".to_string(),
+    );
+    installed.args_append = vec!["--token".to_string(), "arg-e2e-secret".to_string()];
     servers.install(&installed).await.unwrap();
     let stale = servers.get(&installed.id).await.unwrap().unwrap();
     // Someone else changes the inputs after `stale` was read...
@@ -2131,7 +2139,15 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
         ),
     )
     .await;
-    assert!(!full.data.unwrap().to_string().contains("sk-e2e-secret"));
+    let full = full.data.unwrap().to_string();
+    for secret in [
+        "sk-e2e-secret",
+        "env-e2e-secret",
+        "header-e2e-secret",
+        "arg-e2e-secret",
+    ] {
+        assert!(!full.contains(secret), "servers.list-full leaked {secret}");
+    }
     // Writing the redacted row back keeps the secret, and placeholders
     // cannot seed a new row. A whole-row write is a read-modify-write, so
     // it also keeps the flags the daemon set after the read (here a
@@ -2150,6 +2166,35 @@ async fn attach_mode_writes_keep_ids_members_and_bindings() {
         .set_oauth_connected(&installed.id, false)
         .await
         .unwrap();
+    // The overrides came back from their placeholders too: an export that
+    // asks for secrets still finds the stored values. (Export wants an
+    // enabled server; the flag alone connects nothing.)
+    servers.set_enabled(&installed.id, true).await.unwrap();
+    let export = call(
+        &socket,
+        &request_with(
+            "r2",
+            "config.export",
+            serde_json::json!({
+                "format": "cursor",
+                "server_id": "partial-server",
+                "space_id": space_id,
+                "include_secrets": true,
+            }),
+        ),
+    )
+    .await;
+    assert!(export.ok, "config.export failed: {:?}", export.error);
+    let export = export.data.unwrap().to_string();
+    assert!(
+        export.contains("env-e2e-secret"),
+        "env override lost: {export}"
+    );
+    assert!(
+        export.contains("arg-e2e-secret"),
+        "argument override lost: {export}"
+    );
+    servers.set_enabled(&installed.id, false).await.unwrap();
     let mut copy = read.clone();
     copy.id = uuid::Uuid::new_v4();
     copy.server_id = "copied-server".to_string();

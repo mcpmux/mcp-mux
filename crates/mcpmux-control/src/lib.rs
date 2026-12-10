@@ -1352,13 +1352,16 @@ pub struct DaemonStatus {
 pub const ATTACH_API_VERSION: u32 = 1;
 
 /// What reads put in place of a stored secret: an installed server's secret
-/// input values (`servers.get`, `servers.list-full`) and every credential
-/// profile value (`credential-profiles.get`).
+/// input values and its env, header and argument override values
+/// (`servers.get`, `servers.list-full`), and every credential profile value
+/// (`credential-profiles.get`).
 ///
 /// Secrets stay in the daemon, as OAuth tokens do. A write that sends this
 /// value back for a key keeps what is stored for it; a write that sends it
 /// with nothing stored behind it, or text that merely contains it (someone
-/// typed into a masked field), is refused.
+/// typed into a masked field), is refused. Argument overrides are a list, so
+/// each carries its position: `<placeholder>#<index>` stands for the stored
+/// argument at that index, wherever the caller moved it.
 pub const REDACTED_SECRET: &str =
     "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
 

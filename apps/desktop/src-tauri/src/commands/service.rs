@@ -115,9 +115,9 @@ pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
     if daemon_process(app_state).await != DaemonProcess::NotRunning {
         return Ok(());
     }
-    ensure_reachable_after_start(app_state)?;
+    let spawn_check = ensure_reachable_after_start(app_state);
     let data_dir = app_state.data_dir().to_path_buf();
-    blocking(move || imp::start(Some(&data_dir))).await
+    blocking(move || imp::start(Some(&data_dir), spawn_check)).await
 }
 
 /// Whether two control endpoints are the same. Windows pipe names are case
@@ -131,11 +131,14 @@ pub(crate) fn same_endpoint(a: &std::path::Path, b: &std::path::Path) -> bool {
     }
 }
 
-/// Refuse to start a daemon this app would not reach.
+/// Whether a daemon this app spawns itself would be reachable.
 ///
 /// A daemon listens on the socket derived from its data directory (and
-/// `XDG_RUNTIME_DIR`). When the app was attached to another socket, a daemon
-/// it starts would run, hold the lock, and never answer it.
+/// `XDG_RUNTIME_DIR`), and a spawned one inherits this app's environment.
+/// When the app was attached to another socket, such a daemon would run,
+/// hold the lock, and never answer it. A daemon brought back by systemd or
+/// launchd has its own environment, so this applies only where the app
+/// spawns `mcpmuxd` itself.
 fn ensure_reachable_after_start(app_state: &AppState) -> Result<(), String> {
     let Some(client) = app_state.control_client() else {
         return Ok(());
@@ -164,10 +167,10 @@ pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
 
 /// Restart the daemon so it picks up settings such as the port.
 pub(crate) async fn restart(app_state: &AppState) -> Result<(), String> {
-    ensure_reachable_after_start(app_state)?;
+    let spawn_check = ensure_reachable_after_start(app_state);
     let data_dir = app_state.data_dir().to_path_buf();
     let process = daemon_process(app_state).await;
-    blocking(move || imp::restart(Some(&data_dir), process)).await
+    blocking(move || imp::restart(Some(&data_dir), process, spawn_check)).await
 }
 
 /// Run blocking service work off the async workers.
@@ -309,7 +312,7 @@ mod imp {
         }
     }
 
-    pub fn start(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn start(_data_dir: Option<&Path>, _spawn_check: Result<(), String>) -> Result<(), String> {
         let plist = plist_path().ok_or_else(|| {
             "no McpMux service was found (expected a launchd agent under ~/Library/LaunchAgents)"
                 .to_string()
@@ -356,7 +359,11 @@ mod imp {
         }
     }
 
-    pub fn restart(_data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
+    pub fn restart(
+        _data_dir: Option<&Path>,
+        process: DaemonProcess,
+        _spawn_check: Result<(), String>,
+    ) -> Result<(), String> {
         let plist =
             plist_path().ok_or_else(|| "no McpMux service was found to restart".to_string())?;
         let label = label_of(&plist);
@@ -376,7 +383,7 @@ mod imp {
             }
             let _ = stop(None, DaemonProcess::NotRunning);
         }
-        start(None)
+        start(None, Ok(()))
     }
 }
 
@@ -561,10 +568,11 @@ mod imp {
         }
     }
 
-    pub fn start(data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn start(data_dir: Option<&Path>, spawn_check: Result<(), String>) -> Result<(), String> {
         if unit_available() {
             return unit_command("start");
         }
+        spawn_check?;
         spawn_daemon(data_dir)
     }
 
@@ -580,10 +588,17 @@ mod imp {
         }
     }
 
-    pub fn restart(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
+    pub fn restart(
+        data_dir: Option<&Path>,
+        process: DaemonProcess,
+        spawn_check: Result<(), String>,
+    ) -> Result<(), String> {
         if use_unit(process) {
             return unit_command("restart");
         }
+        // This app relaunches the daemon itself: refuse before stopping it if
+        // the new one would not be reachable.
+        spawn_check?;
         // Relaunch the daemon the way it was started. The old one must have
         // exited and released the data-dir lock first, or the new one exits
         // at once.
@@ -591,7 +606,7 @@ mod imp {
         stop(None, process)?;
         match original {
             Some((exe, args)) => spawn(&exe, &args),
-            None => start(data_dir),
+            None => spawn_daemon(data_dir),
         }
     }
 
@@ -697,7 +712,8 @@ mod imp {
         }
     }
 
-    pub fn start(data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn start(data_dir: Option<&Path>, spawn_check: Result<(), String>) -> Result<(), String> {
+        spawn_check?;
         let bin = daemon_bin().ok_or_else(|| {
             "cannot find mcpmuxd.exe (set MCPMUX_DAEMON_BIN or install it next to the app)"
                 .to_string()
@@ -722,10 +738,17 @@ mod imp {
         }
     }
 
-    pub fn restart(data_dir: Option<&Path>, process: DaemonProcess) -> Result<(), String> {
-        // The old daemon must be gone before the new one takes the lock.
+    pub fn restart(
+        data_dir: Option<&Path>,
+        process: DaemonProcess,
+        spawn_check: Result<(), String>,
+    ) -> Result<(), String> {
+        // Refuse before stopping the daemon if its replacement would not be
+        // reachable. The old one must be gone before the new one takes the
+        // lock.
+        spawn_check.clone()?;
         stop(None, process)?;
-        start(data_dir)
+        start(data_dir, spawn_check)
     }
 }
 
@@ -752,7 +775,7 @@ mod imp {
         }
     }
 
-    pub fn start(_data_dir: Option<&Path>) -> Result<(), String> {
+    pub fn start(_data_dir: Option<&Path>, _spawn_check: Result<(), String>) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 
@@ -760,7 +783,11 @@ mod imp {
         Err("service control is not supported on this platform".to_string())
     }
 
-    pub fn restart(_data_dir: Option<&Path>, _process: DaemonProcess) -> Result<(), String> {
+    pub fn restart(
+        _data_dir: Option<&Path>,
+        _process: DaemonProcess,
+        _spawn_check: Result<(), String>,
+    ) -> Result<(), String> {
         Err("service control is not supported on this platform".to_string())
     }
 }

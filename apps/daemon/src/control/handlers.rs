@@ -3179,6 +3179,19 @@ async fn port_set(state: &ControlState, p: PortSetParams) -> Result<serde_json::
     if p.port == 0 {
         return Err(ApiError::invalid("port must be between 1 and 65535"));
     }
+    // The OAuth callback server needs its port: the redirect URL users
+    // register would stop matching if the gateway took it.
+    let callback_port = resolve_oauth_callback_port(
+        state.runtime.repositories.app_settings.as_ref(),
+        Some(state.pool_service.as_ref()),
+    )
+    .await;
+    if p.port == callback_port || p.port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+        return Err(ApiError::invalid(format!(
+            "port {} is reserved for OAuth callbacks; choose a different gateway port",
+            p.port
+        )));
+    }
     state
         .runtime
         .gateway_port_service

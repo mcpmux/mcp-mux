@@ -1836,7 +1836,17 @@ impl OutboundOAuthManager {
                         Ok(write) => write,
                         Err(e) => return Err(self.superseded(&space_id_str, server_id, e).await),
                     };
-                    let mut updated = reg.clone();
+                    // Re-read under the lock: a save of the same client that kept
+                    // this sign-in (e.g. another redirect host) must not be undone
+                    // by the copy read before discovery.
+                    let mut updated = match backend_oauth_repo.get(&space_id, server_id).await {
+                        Ok(Some(current))
+                            if current.user_configured && current.client_id == reg.client_id =>
+                        {
+                            current
+                        }
+                        _ => reg.clone(),
+                    };
                     updated.server_url = server_url.to_string();
                     updated.metadata = Some(discovered_metadata.clone());
                     updated.updated_at = chrono::Utc::now();

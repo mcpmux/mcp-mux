@@ -1264,6 +1264,17 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
         ));
     }
 
+    // The OAuth callback server needs its port: the redirect URL users register
+    // would stop matching if the gateway took it.
+    let callback_port =
+        mcpmux_runtime::resolve_oauth_callback_port(app_state.settings_repository.as_ref(), None)
+            .await;
+    if port == callback_port || port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+        return Err(format!(
+            "Port {port} is reserved for OAuth callbacks. Choose a different gateway port."
+        ));
+    }
+
     app_state
         .gateway_port_service
         .save_port(port)

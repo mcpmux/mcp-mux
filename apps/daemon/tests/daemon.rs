@@ -1213,6 +1213,14 @@ async fn control_socket_keeps_stored_secrets_out_of_exports() {
     .await;
     assert!(!port.ok, "port 0 must be refused");
 
+    let reserved = call(
+        &socket,
+        &request_with("p2", "port.set", serde_json::json!({"port": 45819})),
+    )
+    .await;
+    assert!(!reserved.ok, "the OAuth callback port must be refused");
+    assert_eq!(reserved.error.unwrap().code, codes::INVALID_PARAMS);
+
     unsafe {
         libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
     }

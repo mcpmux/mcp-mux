@@ -59,6 +59,11 @@ pub async fn uninstall_server(
 
     let space_uuid = uuid::Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
 
+    // Held through the uninstall, which deletes the server's credentials, so a
+    // refresh or sign-in still in flight can't store them back afterwards.
+    let _registration_lock = mcpmux_gateway::pool::RegistrationGuards::shared()
+        .lock_registration(space_uuid, &id)
+        .await;
     service
         .uninstall(space_uuid, &id)
         .await

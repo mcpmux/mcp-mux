@@ -512,7 +512,11 @@ impl ServerManager {
 
         // Clean up connection resources if was connected
         if was_connected {
-            // Clear tokens and mark features unavailable
+            // Clear tokens and mark features unavailable, under the registration
+            // lock so a refresh still in flight can't store tokens back
+            let _registration_lock = super::RegistrationGuards::shared()
+                .lock_registration(space_id, &server_id)
+                .await;
             if let Err(e) = self
                 .connection_service
                 .disconnect(space_id, &server_id, &self.feature_service)

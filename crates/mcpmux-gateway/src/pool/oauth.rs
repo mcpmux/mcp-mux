@@ -200,6 +200,34 @@ fn is_ipv6_loopback_unavailable(err: &std::io::Error) -> bool {
     false
 }
 
+/// Whether a failed `[::1]` bind means this host doesn't let McpMux listen on
+/// IPv6 loopback at all (listen on 127.0.0.1 only), rather than that the port
+/// is taken there (refuse the port).
+///
+/// Windows reports a port another process holds exclusively, a port in an
+/// excluded range and a policy denying every IPv6 bind all as WSAEACCES. Only
+/// the policy also refuses the port the OS picks, which `probe_any_port`
+/// tries. Without this, such a host never gets a fixed port, and the redirect
+/// URI would change on every start.
+async fn ipv6_loopback_refused<F, Fut>(err: &std::io::Error, probe_any_port: F) -> bool
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<()>>,
+{
+    if is_ipv6_loopback_unavailable(err) {
+        return true;
+    }
+    if err.kind() == std::io::ErrorKind::AddrInUse {
+        return false;
+    }
+    probe_any_port().await.is_err()
+}
+
+/// Bind and release `[::1]` on a port the OS picks.
+async fn probe_ipv6_loopback() -> std::io::Result<()> {
+    tokio::net::TcpListener::bind(("::1", 0)).await.map(drop)
+}
+
 /// Backend OAuth manager - handles OAuth flows for server connections
 ///
 /// OAuth callbacks are received via a persistent loopback HTTP server (per RFC 8252 Section 7.3)
@@ -733,10 +761,12 @@ impl OutboundOAuthManager {
     /// Bind `127.0.0.1:{port}` and, whenever IPv6 loopback is supported on this
     /// host, also bind `[::1]:{port}` on the same port.
     ///
-    /// If `[::1]:{port}` fails with `AddrInUse` (another local listener holds
-    /// the IPv6 loopback port), this returns `Err` rather than silently ignoring
-    /// it — otherwise browsers resolving `localhost` to `::1` would deliver the
-    /// OAuth `code` and `state` to the other process.
+    /// If `[::1]:{port}` fails while IPv6 loopback works on other ports
+    /// (another local listener holds the IPv6 loopback port), this returns
+    /// `Err` rather than silently ignoring it — otherwise browsers resolving
+    /// `localhost` to `::1` would deliver the OAuth `code` and `state` to the
+    /// other process. When the host refuses IPv6 loopback on every port, the
+    /// server listens on 127.0.0.1 only (see [`ipv6_loopback_refused`]).
     async fn bind_loopback_pair(
         port: u16,
     ) -> std::io::Result<(tokio::net::TcpListener, Option<tokio::net::TcpListener>)> {
@@ -747,7 +777,7 @@ impl OutboundOAuthManager {
 
         match TcpListener::bind(("::1", bound_port)).await {
             Ok(v6) => Ok((v4, Some(v6))),
-            Err(e) if is_ipv6_loopback_unavailable(&e) => {
+            Err(e) if ipv6_loopback_refused(&e, probe_ipv6_loopback).await => {
                 debug!(
                     "[OAuth] IPv6 loopback unavailable ({}); listening on 127.0.0.1:{} only",
                     e, bound_port
@@ -787,7 +817,9 @@ impl OutboundOAuthManager {
             let port = v4.local_addr()?.port();
             match TcpListener::bind(("::1", port)).await {
                 Ok(v6) => return Ok((v4, Some(v6))),
-                Err(e) if is_ipv6_loopback_unavailable(&e) => return Ok((v4, None)),
+                Err(e) if ipv6_loopback_refused(&e, probe_ipv6_loopback).await => {
+                    return Ok((v4, None))
+                }
                 Err(e) => last_v6_err = Some(e),
             }
         }
@@ -2416,18 +2448,30 @@ impl OutboundOAuthManager {
                         // exchange the same way. Drop the registration, and the tokens
                         // issued to it, so the next attempt registers a fresh client.
                         // Any other failure says nothing about the registration.
+                        // Cancelled (or its client changed) during the exchange: the
+                        // canceller has set the server's state, so report a cancel,
+                        // not a failure that would overwrite it. Read before dropping
+                        // a rejected client below supersedes this sign-in itself.
+                        let superseded = !flow_ticket.is_current();
                         if Self::is_invalid_client(&e) {
                             // A superseded sign-in leaves whatever is stored now alone.
                             let dropped = match flow_ticket.lock_for_write().await {
                                 Ok(_write) => {
-                                    Self::drop_rejected_client(
+                                    let outcome = Self::drop_rejected_client(
                                         backend_oauth_repo_clone.as_ref(),
                                         credential_repo_clone.as_ref(),
                                         space_id,
                                         &server_id_clone,
                                         &flow_client_id_clone,
                                     )
-                                    .await
+                                    .await;
+                                    // Deleted credentials: a connection still using the
+                                    // rejected client can't store its tokens back.
+                                    if matches!(outcome, Ok(RejectedClientOutcome::Dropped)) {
+                                        RegistrationGuards::shared()
+                                            .bump_credentials(space_id, &server_id_clone);
+                                    }
+                                    outcome
                                 }
                                 Err(_) => Ok(RejectedClientOutcome::KeptDifferentClient),
                             };
@@ -2482,10 +2526,6 @@ impl OutboundOAuthManager {
                             }
                         }
 
-                        // Cancelled (or its client changed) during the exchange: the
-                        // canceller has set the server's state, so report a cancel,
-                        // not a failure that would overwrite it.
-                        let superseded = !flow_ticket.is_current();
                         let _ = completion_tx.send(OAuthCompleteEvent {
                             space_id,
                             server_id: server_id_clone.clone(),
@@ -2841,6 +2881,42 @@ mod tests {
         assert!(!is_ipv6_loopback_unavailable(
             &std::io::Error::from_raw_os_error(libc::EADDRINUSE)
         ));
+    }
+
+    #[tokio::test]
+    async fn an_ipv6_refusal_on_every_port_falls_back_to_ipv4_but_a_taken_port_does_not() {
+        // Windows reports a port held exclusively by another process and a
+        // policy refusing all IPv6 binds the same way (WSAEACCES).
+        let denied = || std::io::Error::from(std::io::ErrorKind::PermissionDenied);
+        assert!(
+            ipv6_loopback_refused(&denied(), || async { Err(denied()) }).await,
+            "IPv6 refused on every port: listen on 127.0.0.1 only"
+        );
+        assert!(
+            !ipv6_loopback_refused(&denied(), || async { Ok(()) }).await,
+            "only this port is refused on [::1]: another process may hold it"
+        );
+        assert!(
+            !ipv6_loopback_refused(
+                &std::io::Error::from(std::io::ErrorKind::AddrInUse),
+                || async { panic!("AddrInUse never needs a probe") }
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn a_port_held_on_ipv6_loopback_only_is_refused() {
+        let Ok(v6) = tokio::net::TcpListener::bind(("::1", 0)).await else {
+            return; // no IPv6 loopback on this host
+        };
+        let port = v6.local_addr().unwrap().port();
+        assert!(
+            OutboundOAuthManager::bind_loopback_pair(port)
+                .await
+                .is_err(),
+            "a callback for localhost could reach the other listener"
+        );
     }
 
     #[tokio::test]

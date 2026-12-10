@@ -1774,8 +1774,14 @@ pub async fn disconnect_server(
     }
 
     // If logout requested, ensure OAuth tokens are cleared
-    // (PoolService.disconnect_server already does this, but be explicit for logout)
+    // (PoolService.disconnect_server already does this, but be explicit for logout,
+    // and it's the only clear while the gateway is stopped). Under the
+    // registration lock, so a refresh or sign-in still in flight can't store
+    // tokens back.
     if logout.unwrap_or(false) {
+        let _registration_lock = RegistrationGuards::shared()
+            .lock_registration(space_uuid, &server_id)
+            .await;
         match app_state
             .credential_repository
             .clear_tokens(&space_uuid, &server_id)

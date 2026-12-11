@@ -424,15 +424,24 @@ impl AppState {
         let mut current = lock.write().unwrap_or_else(|e| e.into_inner());
         if current.0 != dir {
             tracing::info!(log_dir = %dir.display(), "[State] following the daemon's log directory");
-            *current = (
-                dir.clone(),
-                Arc::new(mcpmux_core::service::ServerLogManager::new(
-                    mcpmux_core::domain::LogConfig {
-                        base_dir: dir,
-                        ..Default::default()
-                    },
-                )),
-            );
+            let manager = Arc::new(mcpmux_core::service::ServerLogManager::new(
+                mcpmux_core::domain::LogConfig {
+                    base_dir: dir.clone(),
+                    ..Default::default()
+                },
+            ));
+            *current = (dir, manager.clone());
+            // The daemon applies no retention itself: clean the directory now
+            // rather than at the next daily run.
+            let settings = mcpmux_core::AppSettingsService::new(self.settings_repository.clone());
+            tauri::async_runtime::spawn(async move {
+                let days = settings.get_log_retention_days().await;
+                if days > 0 {
+                    if let Err(e) = manager.cleanup_logs_older_than(days).await {
+                        tracing::warn!(error = %e, "[LogCleanup] cleanup of the daemon's logs failed");
+                    }
+                }
+            });
         }
     }
 

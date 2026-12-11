@@ -754,7 +754,9 @@ pub fn run() {
 
             // Start periodic log cleanup task
             {
-                let log_manager = app_state.server_log_manager().clone();
+                // The manager is read again on every run: attached, it follows
+                // the daemon's log directory, which may change after startup.
+                let app_handle_for_cleanup = app.handle().clone();
                 let settings_repo_for_cleanup = app_state.settings_repository.clone();
 
                 tauri::async_runtime::spawn(async move {
@@ -769,6 +771,8 @@ pub fn run() {
                             "[LogCleanup] Running startup cleanup (retention: {} days)",
                             retention_days
                         );
+                        let log_manager =
+                            app_handle_for_cleanup.state::<AppState>().server_log_manager();
                         match log_manager.cleanup_logs_older_than(retention_days).await {
                             Ok(n) if n > 0 => {
                                 info!("[LogCleanup] Startup cleanup removed {} file(s)", n)
@@ -787,6 +791,8 @@ pub fn run() {
                         interval.tick().await;
                         let days = settings.get_log_retention_days().await;
                         if days > 0 {
+                            let log_manager =
+                                app_handle_for_cleanup.state::<AppState>().server_log_manager();
                             match log_manager.cleanup_logs_older_than(days).await {
                                 Ok(n) if n > 0 => {
                                     info!("[LogCleanup] Periodic cleanup removed {} file(s)", n)

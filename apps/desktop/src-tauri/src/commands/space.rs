@@ -74,6 +74,11 @@ pub async fn create_space(
     // Create default config file for the space (spaces_dir already exists via AppState::new)
     let config_path = state.space_config_path(&space.id.to_string())?;
 
+    // Under the lock every Space-file edit holds: the daemon this app may be
+    // attached to could be writing the file this moment.
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
     // Create default config file if it doesn't exist
     if !config_path.exists() {
         std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
@@ -211,6 +216,11 @@ pub async fn read_space_config(
 ) -> Result<String, String> {
     let config_path = state.space_config_path(&space_id)?;
 
+    // Under the lock every Space-file edit holds: the daemon this app may be
+    // attached to could be writing the file this moment.
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
     // Create default config if it doesn't exist (for spaces created before this feature)
     if !config_path.exists() {
         std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
@@ -274,6 +284,12 @@ pub async fn remove_server_from_config(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let config_path = state.space_config_path(&space_id)?;
+
+    // Read, change and write under the lock every Space-file edit holds (a
+    // daemon this app is attached to edits the same files).
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
 
     // If config file doesn't exist, nothing to remove
     if !config_path.exists() {

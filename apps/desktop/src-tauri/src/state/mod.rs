@@ -153,11 +153,15 @@ impl AppState {
         // The daemon's own spelling wins: it stored rows (UserConfig sources)
         // under it, and they are matched by exact path. A relative or
         // differently spelled MCPMUX_ATTACH value would miss them.
+        // Not answering: spell it as the daemon will (`resolve_data_dir`, a
+        // relative path made absolute, nothing else). The socket is named
+        // after that spelling too, so a daemon later answering on it uses
+        // the same one.
         let resolved_data_dir = match (data_dir, status) {
             (_, Some(status)) => PathBuf::from(&status.data_dir),
-            (Some(dir), None) => dir.to_path_buf(),
+            (Some(dir), None) => mcpmux_runtime::resolve_data_dir(Some(dir))?,
             (None, None) => match std::env::var_os("MCPMUX_DATA_DIR") {
-                Some(dir) => PathBuf::from(dir),
+                Some(dir) => mcpmux_runtime::resolve_data_dir(Some(Path::new(&dir)))?,
                 // Only a socket was named and the daemon is not answering. The
                 // default data directory is right when its daemon would listen
                 // on exactly that socket; otherwise it cannot be guessed.

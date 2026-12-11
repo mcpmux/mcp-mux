@@ -24,11 +24,12 @@ use mcpmux_control::{
     FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
     FeatureSetsSaveParams, FeatureSetsUpdateParams, InstalledServerRef, LegacyClientsDeleteParams,
-    LegacyClientsSaveParams, LibraryDeleteParams, LibrarySaveParams, LogsListParams, Method,
-    OutboundOauthDeleteParams, OutboundOauthGetParams, OutboundOauthListParams,
-    OutboundOauthSaveParams, OutboundOauthWire, PortResponse, PortSetParams, RegistryListParams,
-    RegistrySearchParams, RequestEnvelope, ServerFeaturesDeleteParams, ServerFeaturesUpsertParams,
-    ServersAddParams, ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams,
+    LegacyClientsSaveParams, LibraryDeleteParams, LibrarySaveParams, LogsClearParams,
+    LogsListParams, Method, OutboundOauthDeleteParams, OutboundOauthGetParams,
+    OutboundOauthListParams, OutboundOauthSaveParams, OutboundOauthWire, PortResponse,
+    PortSetParams, RegistryListParams, RegistrySearchParams, RequestEnvelope,
+    ServerFeaturesDeleteParams, ServerFeaturesUpsertParams, ServersAddParams,
+    ServersAuthenticateParams, ServersConfigureParams, ServersCreateParams,
     ServersDisconnectParams, ServersFeaturesParams, ServersGetFeatureParams, ServersGetParams,
     ServersInspectParams, ServersListFullParams, ServersListParams, ServersRemoveParams,
     ServersSaveParams, ServersStatusParams, ServersTargetParams, SettingsDeleteParams,
@@ -352,6 +353,7 @@ pub async fn dispatch(
         Method::ClientsCreate => clients_create(state, params(request)?).await,
         Method::ClientsDelete => clients_delete(state, params(request)?).await,
         Method::LogsList => logs_list(state, params(request)?).await,
+        Method::LogsClear => logs_clear(state, params(request)?).await,
         Method::ConfigExport => config_export(state, params(request)?).await,
         Method::ConfigExportSpace => config_export_space(state, params(request)?).await,
         Method::ConfigImport => config_import(state, params(request)?).await,
@@ -3072,15 +3074,21 @@ async fn auto_map_client(state: &ControlState, client_id: &str) -> anyhow::Resul
 // Logs
 // =============================================================================
 
-async fn logs_list(state: &ControlState, p: LogsListParams) -> Result<serde_json::Value, ApiError> {
-    if p.server_id.trim().is_empty()
-        || p.server_id.contains('/')
-        || p.server_id.contains('\\')
-        || p.server_id.contains("..")
-        || p.server_id.contains('\0')
+/// Refuse a server id that could name a path outside its log directory.
+fn check_log_server_id(server_id: &str) -> Result<(), ApiError> {
+    if server_id.trim().is_empty()
+        || server_id.contains('/')
+        || server_id.contains('\\')
+        || server_id.contains("..")
+        || server_id.contains('\0')
     {
         return Err(ApiError::invalid("invalid server_id for log lookup"));
     }
+    Ok(())
+}
+
+async fn logs_list(state: &ControlState, p: LogsListParams) -> Result<serde_json::Value, ApiError> {
+    check_log_server_id(&p.server_id)?;
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let level = match p.level.as_deref() {
         Some(raw) => Some(
@@ -3100,6 +3108,22 @@ async fn logs_list(state: &ControlState, p: LogsListParams) -> Result<serde_json
         )
         .await?;
     Ok(serde_json::to_value(logs).expect("ServerLog is serializable"))
+}
+
+/// Delete a server's logs through this daemon's log manager, which closes
+/// the writer it holds first. A running server's next line starts a new file.
+async fn logs_clear(
+    state: &ControlState,
+    p: LogsClearParams,
+) -> Result<serde_json::Value, ApiError> {
+    check_log_server_id(&p.server_id)?;
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
+    state
+        .runtime
+        .server_log_manager
+        .clear_logs(&space.to_string(), &p.server_id)
+        .await?;
+    Ok(json!({"cleared": true, "server_id": p.server_id}))
 }
 
 // =============================================================================

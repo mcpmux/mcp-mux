@@ -180,6 +180,7 @@ pub enum Method {
     ClientsCreate,
     ClientsDelete,
     LogsList,
+    LogsClear,
     ConfigExport,
     ConfigExportSpace,
     ConfigImport,
@@ -275,6 +276,7 @@ pub const ALL_METHODS: &[Method] = &[
     Method::ClientsCreate,
     Method::ClientsDelete,
     Method::LogsList,
+    Method::LogsClear,
     Method::ConfigExport,
     Method::ConfigExportSpace,
     Method::ConfigImport,
@@ -368,6 +370,7 @@ impl Method {
             Self::ClientsCreate => "clients.create",
             Self::ClientsDelete => "clients.delete",
             Self::LogsList => "logs.list",
+            Self::LogsClear => "logs.clear",
             Self::ConfigExport => "config.export",
             Self::ConfigExportSpace => "config.export-space",
             Self::ConfigImport => "config.import",
@@ -462,6 +465,7 @@ impl Method {
             "clients.create" => Self::ClientsCreate,
             "clients.delete" => Self::ClientsDelete,
             "logs.list" => Self::LogsList,
+            "logs.clear" => Self::LogsClear,
             "config.export" => Self::ConfigExport,
             "config.export-space" => Self::ConfigExportSpace,
             "config.import" => Self::ConfigImport,
@@ -1261,6 +1265,16 @@ pub struct LogsListParams {
     pub limit: Option<usize>,
     #[serde(default)]
     pub level: Option<String>,
+}
+
+/// Delete a server's log files. The daemon closes its own writer first: a
+/// client deleting them itself would leave the daemon appending to an
+/// unlinked file (or, on Windows, fail on the open file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsClearParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

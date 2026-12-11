@@ -1042,6 +1042,49 @@ async fn control_socket_streams_events_after_subscribe_ack() {
 }
 
 #[tokio::test]
+async fn logs_clear_deletes_a_servers_logs_through_the_daemon() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon(data_dir.path(), runtime_dir.path()).await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    let status = call(&socket, &request("st", "status")).await;
+    let log_dir = std::path::PathBuf::from(status.data.unwrap()["log_dir"].as_str().unwrap());
+    let server_logs = log_dir
+        .join("00000000-0000-0000-0000-000000000001")
+        .join("srv");
+    std::fs::create_dir_all(&server_logs).unwrap();
+    std::fs::write(server_logs.join("current.log"), "line\n").unwrap();
+
+    let cleared = call(
+        &socket,
+        &request_with("lc1", "logs.clear", serde_json::json!({"server_id": "srv"})),
+    )
+    .await;
+    assert!(cleared.ok, "logs.clear failed: {:?}", cleared.error);
+    assert!(!server_logs.exists(), "the server's logs were not deleted");
+
+    let refused = call(
+        &socket,
+        &request_with(
+            "lc2",
+            "logs.clear",
+            serde_json::json!({"server_id": "../srv"}),
+        ),
+    )
+    .await;
+    assert!(
+        !refused.ok,
+        "a server id naming another directory was accepted"
+    );
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+#[tokio::test]
 async fn space_file_edits_wait_for_another_process_holding_the_lock() {
     let data_dir = tempfile::tempdir().unwrap();
     let runtime_dir = tempfile::tempdir().unwrap();

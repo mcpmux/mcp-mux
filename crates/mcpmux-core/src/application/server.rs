@@ -150,9 +150,16 @@ impl ServerAppService {
         // Source-aware cleanup: remove from config file if UserConfig
         if let InstallationSource::UserConfig { file_path } = &server.source {
             // The Space files live in one directory; another process may be
-            // editing this one (see `lock_space_files`).
+            // editing this one (see `lock_space_files`). Without the lock,
+            // nothing is removed yet: editing the file unlocked could drop
+            // the other holder's change.
             let _files = match file_path.parent() {
-                Some(dir) => crate::lock_space_files(dir).await.ok(),
+                Some(dir) => Some(crate::lock_space_files(dir).await.map_err(|e| {
+                    anyhow!(
+                        "cannot lock {} to remove the server: {e}",
+                        file_path.display()
+                    )
+                })?),
                 None => None,
             };
             if let Err(e) = Self::remove_from_config_file(file_path, server_id) {

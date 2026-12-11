@@ -56,6 +56,17 @@ pub fn start_daemon_event_bridge(app_handle: &AppHandle, client: Arc<SharedContr
                 // attached may log elsewhere (`--log-dir`).
                 if let Some(app_state) = app_handle.try_state::<crate::AppState>() {
                     app_state.follow_daemon_log_dir(s.log_dir.as_deref());
+                    // Only an explicitly named socket can lead to a daemon
+                    // whose data directory is spelled otherwise; Space-file
+                    // rows are matched by that exact path.
+                    if std::path::Path::new(&s.data_dir) != app_state.data_dir() {
+                        tracing::warn!(
+                            daemon = %s.data_dir,
+                            app = %app_state.data_dir().display(),
+                            "[DaemonEvents] the daemon's data directory differs from this app's; \
+                             restart the app so Space-file sync uses the daemon's"
+                        );
+                    }
                 }
             }
             let now = status.as_ref().ok().map(|s| s.gateway_url.clone());

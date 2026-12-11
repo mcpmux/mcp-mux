@@ -51,7 +51,27 @@ impl SpaceService {
 
     /// Create a new space
     pub async fn create(&self, name: String, icon: Option<String>) -> anyhow::Result<Space> {
+        self.create_with_id(None, name, icon).await
+    }
+
+    /// Create a new space with a caller-chosen id (`None` mints one).
+    ///
+    /// The daemon uses this for a desktop app attached to it: the desktop
+    /// builds the Space, hands its id back to the UI, and the daemon must
+    /// store that same id.
+    pub async fn create_with_id(
+        &self,
+        id: Option<Uuid>,
+        name: String,
+        icon: Option<String>,
+    ) -> anyhow::Result<Space> {
         let mut space = Space::new(&name);
+        if let Some(id) = id {
+            if self.repository.get(&id).await?.is_some() {
+                anyhow::bail!("space {id} already exists");
+            }
+            space.id = id;
+        }
         if let Some(icon) = icon {
             space = space.with_icon(icon);
         }

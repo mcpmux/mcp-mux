@@ -326,12 +326,16 @@ where
         }
 
         if Method::parse(&request.method) == Some(Method::EventsSubscribe) {
+            // Subscribe before acknowledging: the ack promises every event
+            // after it, and a client may mutate the moment it reads the ack.
+            // A receiver created afterwards would miss those events.
+            let receiver = state.runtime.subscribe_events();
             let ack = ResponseEnvelope::ok(
                 &request.request_id,
                 &serde_json::json!({"subscribed": true}),
             );
             write_frame(&mut write_half, &ack).await?;
-            stream_events(&state, &mut write_half).await;
+            stream_events(receiver, &mut write_half).await;
             return Ok(());
         }
 
@@ -346,11 +350,10 @@ where
     }
 }
 
-async fn stream_events<W>(state: &ControlState, writer: &mut W)
+async fn stream_events<W>(mut receiver: mcpmux_core::EventReceiver, writer: &mut W)
 where
     W: tokio::io::AsyncWrite + Unpin,
 {
-    let mut receiver = state.runtime.subscribe_events();
     while let Some(event) = receiver.recv().await {
         let envelope = EventEnvelope::new(event);
         if write_frame(writer, &envelope).await.is_err() {

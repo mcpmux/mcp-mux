@@ -149,7 +149,23 @@ impl ServerAppService {
 
         // Source-aware cleanup: remove from config file if UserConfig
         if let InstallationSource::UserConfig { file_path } = &server.source {
-            if let Err(e) = Self::remove_from_config_file(file_path, server_id) {
+            // The Space files live in one directory; another process may be
+            // editing this one (see `lock_space_files`), so the edit holds
+            // the lock. Busy past the wait: fail before anything is removed,
+            // and let the user retry. A missing file needs no lock (and no
+            // directory is created for one).
+            let locked = match file_path.parent().filter(|_| file_path.exists()) {
+                Some(dir) => Some(crate::lock_space_files(dir).await.map_err(|e| {
+                    anyhow!(
+                        "cannot remove {server_id} from {} now: {e}",
+                        file_path.display()
+                    )
+                })?),
+                None => None,
+            };
+            let edit = Self::remove_from_config_file(file_path, server_id);
+            drop(locked);
+            if let Err(e) = edit {
                 warn!(
                     server_id = server_id,
                     file = %file_path.display(),
@@ -518,6 +534,8 @@ impl ServerAppService {
         let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
             .map_err(|e| anyhow!("Invalid space id: {e}"))?;
 
+        // Read, change and write under the lock other processes edit it with.
+        let _files = crate::lock_space_files(spaces_dir).await?;
         let mut doc = read_space_config_doc(&space_config_path)?;
         let servers_map = ensure_mcp_servers_object_mut(&mut doc)?;
 
@@ -615,6 +633,12 @@ impl ServerAppService {
         let space_id_str = space_id.to_string();
         let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
             .map_err(|e| anyhow!("Invalid space id: {e}"))?;
+
+        // The row update and the file edit both happen under the lock other
+        // processes edit and sync the file with: a sync between them would
+        // find the entry with no UserConfig row and try to install it again,
+        // and a lock that times out must fail before the row changes.
+        let _files = crate::lock_space_files(spaces_dir).await?;
 
         // 1. Update SQLite FIRST so that if the file watcher triggers as soon as
         //    we edit `<space_id>.json`, the row is already `PrivateLibrary` and

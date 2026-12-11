@@ -9,13 +9,13 @@ pub async fn discover_servers(state: State<'_, AppState>) -> Result<Vec<ServerDe
 
     // Refresh from API if needed (5 min cache)
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Get all merged servers
-    let servers = state.server_discovery.list().await;
+    let servers = state.server_discovery().list().await;
 
     tracing::info!(
         "[discover_servers] Returning {} server definitions",
@@ -31,14 +31,14 @@ pub async fn refresh_registry(state: State<'_, AppState>) -> Result<u32, String>
     tracing::info!("[refresh_registry] Force refreshing from all sources");
 
     state
-        .server_discovery
+        .server_discovery()
         .refresh()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Auto-install user-configured servers from Space JSON files
     let user_servers = state
-        .server_discovery
+        .server_discovery()
         .list_user_space_definitions()
         .await
         .map_err(|e| format!("Failed to read user space configs: {}", e))?;
@@ -103,13 +103,13 @@ pub async fn search_servers(
 
     // Refresh if needed first
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Search in local cache
-    let results = state.server_discovery.search(&query).await;
+    let results = state.server_discovery().search(&query).await;
 
     tracing::debug!("[search_servers] Found {} results", results.len());
     Ok(results)
@@ -125,13 +125,13 @@ pub async fn get_server_definition(
 
     // Refresh if needed first
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Get from cache
-    let server = state.server_discovery.get(&server_id).await;
+    let server = state.server_discovery().get(&server_id).await;
 
     Ok(server)
 }
@@ -143,13 +143,13 @@ pub async fn get_registry_ui_config(state: State<'_, AppState>) -> Result<UiConf
 
     // Refresh if needed first
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Get from cache
-    let config = state.server_discovery.ui_config().await;
+    let config = state.server_discovery().ui_config().await;
 
     tracing::debug!(
         "[get_registry_ui_config] Returning {} filters, {} sort options",
@@ -168,13 +168,13 @@ pub async fn get_registry_home_config(
 
     // Refresh if needed first
     state
-        .server_discovery
+        .server_discovery()
         .refresh_if_needed()
         .await
         .map_err(|e| format!("Failed to refresh: {}", e))?;
 
     // Get from cache
-    let config = state.server_discovery.home_config().await;
+    let config = state.server_discovery().home_config().await;
 
     Ok(config)
 }
@@ -182,5 +182,5 @@ pub async fn get_registry_home_config(
 /// Check if registry is running in offline mode (using disk cache)
 #[tauri::command]
 pub async fn is_registry_offline(state: State<'_, AppState>) -> Result<bool, String> {
-    Ok(state.server_discovery.is_offline().await)
+    Ok(state.server_discovery().is_offline().await)
 }

@@ -28,6 +28,9 @@ pub struct GatewayStatus {
     pub active_sessions: usize,
     /// Number of connected backend servers
     pub connected_backends: usize,
+    /// True when the gateway lives inside the McpMux daemon (attached mode),
+    /// so this process cannot start or stop it.
+    pub managed_by_daemon: bool,
 }
 
 /// Backend server status (from pool)
@@ -82,6 +85,25 @@ pub struct GatewayAppState {
     /// Surfaced to the desktop Workspaces tab so users can see + act on
     /// every folder connected clients are currently operating in.
     pub session_roots: Option<Arc<mcpmux_gateway::services::SessionRootsRegistry>>,
+    /// The app is attached to a daemon, which runs the gateway: this process
+    /// never starts one, so the gateway-backed screens are unavailable here.
+    pub managed_by_daemon: bool,
+}
+
+/// Why a gateway-backed command cannot run while attached to the daemon.
+pub(crate) const ATTACHED_GATEWAY_UNAVAILABLE: &str =
+    "Not available while McpMux is attached to the mcpmuxd daemon: the daemon runs the \
+     gateway. Use `mcpmux-cli clients` to manage clients and API keys.";
+
+impl GatewayAppState {
+    /// The error for a command that needs the in-process gateway.
+    pub(crate) fn unavailable_reason(&self) -> String {
+        if self.managed_by_daemon {
+            ATTACHED_GATEWAY_UNAVAILABLE.to_string()
+        } else {
+            "Gateway not running".to_string()
+        }
+    }
 }
 
 const GATEWAY_PUBLIC_BASE_URL_KEY: &str = "gateway.public_base_url";
@@ -261,7 +283,7 @@ pub(crate) fn focus_main_window<R: tauri::Runtime>(app: &tauri::AppHandle<R>) {
 
 /// Whether "Ask to map new folders" is on. Without app state (teardown)
 /// this reports the default, on.
-async fn workspace_prompt_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
+pub(crate) async fn workspace_prompt_enabled<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> bool {
     use tauri::Manager;
     let Some(settings_repository) = app
         .try_state::<AppState>()
@@ -491,7 +513,10 @@ pub fn start_domain_event_bridge(
 }
 
 /// Map a DomainEvent to UI channel and payload
-fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Value) {
+///
+/// Shared by the local gateway bridge and the daemon event bridge, so the
+/// UI reacts the same way no matter which side produced the event.
+pub(crate) fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Value) {
     match event {
         // Space events
         DomainEvent::SpaceCreated {
@@ -882,14 +907,74 @@ fn map_domain_event_to_ui(event: &DomainEvent) -> (&'static str, serde_json::Val
 /// [`mcpmux_runtime::Runtime::build_gateway_dependencies`]. Kept as a
 /// free function so the existing `start_gateway` command can pass it
 /// through unchanged.
+///
+/// Returns an error in the attached mode: the daemon owns the gateway, so
+/// the desktop has no database to build one from — and it must not build
+/// one, or two gateways would serve the same port.
 fn create_gateway_dependencies(
     app_state: &AppState,
     _app_handle: tauri::AppHandle,
 ) -> Result<mcpmux_gateway::GatewayDependencies, String> {
-    app_state
-        .runtime()
+    let runtime = app_state.runtime().ok_or_else(|| {
+        "the gateway is managed by the McpMux daemon; start or stop it with the daemon".to_string()
+    })?;
+    runtime
         .build_gateway_dependencies()
         .map_err(|e| e.to_string())
+}
+
+/// Read the daemon's gateway status.
+///
+/// In the attached mode the daemon owns the gateway, so its port, URL and
+/// auth setting are the source of truth. The desktop reads them over the
+/// control protocol instead of starting a second gateway.
+pub(crate) async fn daemon_gateway_status(
+    app_state: &AppState,
+) -> Result<mcpmux_control::DaemonStatus, String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    client
+        .call_typed::<mcpmux_control::DaemonStatus>(
+            mcpmux_control::Method::Status,
+            serde_json::json!({}),
+        )
+        .await
+        .map_err(|e| {
+            warn!("[Gateway] daemon status call failed: {e}");
+            e.to_string()
+        })
+}
+
+/// Poll the daemon until it answers, up to `timeout`. Used after starting or
+/// restarting the daemon service from the UI.
+///
+/// `not_pid` is the pid of the daemon being replaced: its answer, while it
+/// is still shutting down, does not count.
+async fn wait_for_daemon(
+    app_state: &AppState,
+    timeout: std::time::Duration,
+    not_pid: Option<u32>,
+) -> Result<mcpmux_control::DaemonStatus, String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match client
+            .call_typed::<mcpmux_control::DaemonStatus>(
+                mcpmux_control::Method::Status,
+                serde_json::json!({}),
+            )
+            .await
+        {
+            Ok(status) if Some(status.pid) != not_pid => return Ok(status),
+            Ok(_) | Err(_) if std::time::Instant::now() >= deadline => {
+                return Err("the McpMux daemon did not answer in time".to_string());
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(300)).await,
+        }
+    }
 }
 
 /// Get gateway status, optionally scoped to a specific space
@@ -898,7 +983,25 @@ pub async fn get_gateway_status(
     space_id: Option<String>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     server_manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
+    app_state: State<'_, AppState>,
 ) -> Result<GatewayStatus, String> {
+    // In the attached mode the daemon runs the gateway, so its status is the
+    // source of truth. The desktop has no local gateway state to report.
+    if app_state.is_attached() {
+        let status = daemon_gateway_status(&app_state).await?;
+        info!(
+            "[Gateway] attach status from daemon: {} (port {})",
+            status.gateway_url, status.port
+        );
+        return Ok(GatewayStatus {
+            running: true,
+            url: Some(status.gateway_url),
+            active_sessions: 0,
+            connected_backends: status.connected_servers as usize,
+            managed_by_daemon: true,
+        });
+    }
+
     let state = gateway_state.read().await;
 
     let active_sessions = if let Some(ref gw_state) = state.gateway_state {
@@ -936,6 +1039,7 @@ pub async fn get_gateway_status(
         url: state.url.clone(),
         active_sessions,
         connected_backends,
+        managed_by_daemon: false,
     })
 }
 
@@ -961,6 +1065,15 @@ pub async fn start_gateway(
     app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
+    // In the attached mode the daemon owns the gateway. Start the daemon
+    // service and wait for it to answer — without holding the gateway state
+    // lock, which every event-emitting command reads.
+    if app_state.is_attached() {
+        crate::commands::service::start(&app_state).await?;
+        let status = wait_for_daemon(&app_state, std::time::Duration::from_secs(25), None).await?;
+        return Ok(status.gateway_url);
+    }
+
     let mut state = gateway_state.write().await;
 
     if state.running {
@@ -974,13 +1087,13 @@ pub async fn start_gateway(
         // Persist first-run default so the Settings UI shows it explicitly.
         if matches!(source, PortSource::Default)
             && app_state
-                .gateway_port_service
+                .gateway_port_service()
                 .load_persisted_port()
                 .await
                 .is_none()
         {
             if let Err(e) = app_state
-                .gateway_port_service
+                .gateway_port_service()
                 .save_port(preferred_port)
                 .await
             {
@@ -1129,8 +1242,15 @@ pub async fn start_gateway(
 #[tauri::command]
 pub async fn stop_gateway(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
+    // Attached: the gateway is a task inside the daemon, so stopping the
+    // gateway means stopping the daemon service.
+    if app_state.is_attached() {
+        return crate::commands::service::stop(&app_state).await;
+    }
+
     // Take the handle out under the lock, then drop the guard BEFORE
     // awaiting the shutdown — otherwise the lock is held for up to 2s
     // and every concurrent status query blocks.
@@ -1184,7 +1304,18 @@ pub async fn get_gateway_port_settings(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     app_state: State<'_, AppState>,
 ) -> Result<GatewayPortSettings, String> {
-    let configured_port = app_state.gateway_port_service.load_persisted_port().await;
+    let configured_port = app_state.gateway_port_service().load_persisted_port().await;
+
+    // In the attached mode the daemon owns the listener, so the active port is
+    // whatever the daemon reports, not the local (never-started) gateway.
+    if app_state.is_attached() {
+        let active_port = daemon_gateway_status(&app_state).await.ok().map(|s| s.port);
+        return Ok(GatewayPortSettings {
+            configured_port,
+            default_port: mcpmux_core::DEFAULT_GATEWAY_PORT,
+            active_port,
+        });
+    }
 
     let active_port = {
         let state = gateway_state.read().await;
@@ -1214,9 +1345,10 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
             port
         ));
     }
+    refuse_pinned_daemon_port(&app_state).await?;
 
     app_state
-        .gateway_port_service
+        .gateway_port_service()
         .save_port(port)
         .await
         .map_err(|e| e.to_string())?;
@@ -1230,8 +1362,9 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
 /// is in use).
 #[tauri::command]
 pub async fn reset_gateway_port(app_state: State<'_, AppState>) -> Result<(), String> {
+    refuse_pinned_daemon_port(&app_state).await?;
     app_state
-        .gateway_port_service
+        .gateway_port_service()
         .clear_persisted_port()
         .await
         .map_err(|e| e.to_string())?;
@@ -1251,7 +1384,37 @@ pub const GATEWAY_AUTH_DISABLED_KEY: &str = "gateway.auth_disabled";
 /// the default (off while only this machine can reach the gateway).
 #[tauri::command]
 pub async fn get_gateway_auth_disabled(app_state: State<'_, AppState>) -> Result<bool, String> {
+    if app_state.is_attached() {
+        // What the daemon's gateway enforces, not a settings row it ignores.
+        return daemon_gateway_status(&app_state)
+            .await
+            .map(|status| status.auth_disabled);
+    }
     Ok(load_gateway_auth_disabled(&app_state).await)
+}
+
+/// Attached to a daemon started with `--port`, the saved port would never
+/// apply: every restart keeps the flag. Refuse instead of saving it.
+async fn refuse_pinned_daemon_port(app_state: &AppState) -> Result<(), String> {
+    if !app_state.is_attached() {
+        return Ok(());
+    }
+    // A daemon that does not answer cannot say; the setting is then saved
+    // and applies if it starts without --port.
+    match daemon_gateway_status(app_state).await {
+        Ok(status) if status.port_pinned => Err(attached_flag_only("its port", "--port")),
+        _ => Ok(()),
+    }
+}
+
+/// The daemon takes its exposure settings from its command line, not from
+/// the settings this page writes: refuse instead of saving a value it would
+/// never apply.
+fn attached_flag_only(what: &str, flag: &str) -> String {
+    format!(
+        "McpMux is attached to the mcpmuxd daemon, which takes {what} from its {flag} flag. \
+         Set it there and restart the service."
+    )
 }
 
 /// Enable/disable system-wide inbound auth. Persists the setting AND mirrors it
@@ -1264,6 +1427,12 @@ pub async fn set_gateway_auth_disabled(
     app_state: State<'_, AppState>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<bool, String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only(
+            "inbound authentication",
+            "--auth-disabled",
+        ));
+    }
     if disabled {
         let configured = gateway_exposure_configured(&app_state.settings_repository).await;
         let running = {
@@ -1309,6 +1478,14 @@ pub async fn get_gateway_public_url_settings(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
     app_state: State<'_, AppState>,
 ) -> Result<GatewayPublicUrlSettings, String> {
+    if app_state.is_attached() {
+        let status = daemon_gateway_status(&app_state).await?;
+        return Ok(GatewayPublicUrlSettings {
+            configured_public_base_url: status.public_base_url.clone(),
+            active_public_base_url: status.public_base_url.or(Some(status.gateway_url)),
+            local_base_url: Some(format!("http://localhost:{}", status.port)),
+        });
+    }
     let configured_public_base_url = load_public_base_url(&app_state).await;
     let (active_public_base_url, local_base_url) = {
         let state = gateway_state.read().await;
@@ -1340,6 +1517,9 @@ pub async fn set_gateway_public_base_url(
     public_base_url: Option<String>,
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only("its public URL", "--public-base-url"));
+    }
     let normalized = match public_base_url.as_deref() {
         Some(raw) => normalize_public_base_url(raw)?,
         None => None,
@@ -1369,6 +1549,9 @@ pub async fn set_gateway_public_base_url(
 
 #[tauri::command]
 pub async fn reset_gateway_public_base_url(app_state: State<'_, AppState>) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(attached_flag_only("its public URL", "--public-base-url"));
+    }
     app_state
         .settings_repository
         .delete(GATEWAY_PUBLIC_BASE_URL_KEY)
@@ -1382,6 +1565,10 @@ pub async fn reset_gateway_public_base_url(app_state: State<'_, AppState>) -> Re
 /// Whether the gateway is configured to bind all network interfaces (`0.0.0.0`).
 #[tauri::command]
 pub async fn get_gateway_network_access(app_state: State<'_, AppState>) -> Result<bool, String> {
+    // The daemon's gateway listens on 127.0.0.1 only.
+    if app_state.is_attached() {
+        return Ok(false);
+    }
     Ok(load_network_access(&app_state).await)
 }
 
@@ -1393,6 +1580,13 @@ pub async fn set_gateway_network_access(
     enabled: bool,
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
+    if app_state.is_attached() {
+        return Err(
+            "McpMux is attached to the mcpmuxd daemon, whose gateway listens on \
+                    127.0.0.1 only: network access is not available while attached."
+                .to_string(),
+        );
+    }
     app_state
         .settings_repository
         .set(
@@ -1452,7 +1646,7 @@ async fn resolve_preferred_port(
     if let Some(p) = explicit_port {
         return (p, PortSource::Override);
     }
-    if let Some(p) = app_state.gateway_port_service.load_persisted_port().await {
+    if let Some(p) = app_state.gateway_port_service().load_persisted_port().await {
         return (p, PortSource::Configured);
     }
     (mcpmux_core::DEFAULT_GATEWAY_PORT, PortSource::Default)
@@ -1502,6 +1696,14 @@ pub async fn restart_gateway(
     app_state: State<'_, AppState>,
     app_handle: tauri::AppHandle,
 ) -> Result<String, String> {
+    if app_state.is_attached() {
+        let previous = daemon_gateway_status(&app_state).await.ok().map(|s| s.pid);
+        crate::commands::service::restart(&app_state).await?;
+        let status =
+            wait_for_daemon(&app_state, std::time::Duration::from_secs(25), previous).await?;
+        return Ok(status.gateway_url);
+    }
+
     info!("[Gateway] Restart requested — tearing down current state");
     // Take handle out under lock; drop lock before awaiting shutdown so
     // start_gateway below can re-acquire it.
@@ -1579,7 +1781,7 @@ pub async fn generate_gateway_config(
 /// Resolve the system's default space id (the `is_default` Space).
 async fn get_default_space_id(app_state: &AppState) -> Result<String, String> {
     let space = app_state
-        .space_service
+        .space_service()
         .get_default()
         .await
         .map_err(|e: anyhow::Error| e.to_string())?
@@ -1602,6 +1804,24 @@ pub async fn connect_server(
         Some(sid) => sid,
         None => get_default_space_id(&app_state).await?,
     };
+
+    // In the attached mode the daemon owns the pool, so it does the connect.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersEnable,
+                mcpmux_control::ServersTargetParams {
+                    server_id: server_id.clone(),
+                    space_id: Some(space_id_str.clone()),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     let space_uuid = Uuid::parse_str(&space_id_str).map_err(|e| e.to_string())?;
 
@@ -1703,6 +1923,40 @@ pub async fn disconnect_server(
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| e.to_string())?;
 
+    // In the attached mode the daemon owns the pool and the tokens. A
+    // disconnect drops the OAuth tokens there too, and only those, as the
+    // local path does on every disconnect (`ConnectionService::disconnect`),
+    // logout or not: other credentials and the client registration stay.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        // Disconnect first, as the local path does: a running instance could
+        // otherwise refresh and store new tokens after they were cleared.
+        // An OAuth server goes to auth_required, any other to disconnected.
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersDisconnect,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::CredentialsClearTokens,
+                mcpmux_control::CredentialsClearTokensParams {
+                    space_id: space_id.clone(),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     // Get pool service
     let state = gateway_state.read().await;
     let pool_service = state.pool_service.clone();
@@ -1776,7 +2030,7 @@ pub async fn list_connected_servers(
 }
 
 /// Result of bulk connection operation
-#[derive(Debug, Serialize)]
+#[derive(Debug, Default, Serialize)]
 pub struct BulkConnectResult {
     /// Successfully connected (new instances)
     pub connected: usize,
@@ -1799,6 +2053,12 @@ pub async fn connect_all_enabled_servers(
 ) -> Result<BulkConnectResult, String> {
     info!("[Gateway] Connecting all enabled servers from all spaces");
 
+    // Attached: the daemon connects every enabled server itself when it
+    // starts, so there is nothing to do here.
+    if app_state.is_attached() {
+        return Ok(BulkConnectResult::default());
+    }
+
     // Check if gateway is running
     let state = gateway_state.read().await;
     if !state.running {
@@ -1812,7 +2072,7 @@ pub async fn connect_all_enabled_servers(
 
     // Get all spaces
     let spaces = app_state
-        .space_service
+        .space_service()
         .list()
         .await
         .map_err(|e: anyhow::Error| e.to_string())?;

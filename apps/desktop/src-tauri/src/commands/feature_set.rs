@@ -717,7 +717,7 @@ pub async fn set_starter_auto_include_default(
         .map_err(|e| e.to_string())?;
 
     let spaces = state
-        .space_service
+        .space_service()
         .list()
         .await
         .map_err(|e| e.to_string())?;

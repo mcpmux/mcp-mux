@@ -144,6 +144,7 @@ pub enum Method {
     SpacesCreate,
     SpacesDelete,
     SpacesSetDefault,
+    SpacesUpdate,
     BaseDirsList,
     BaseDirsAdd,
     BaseDirsRemove,
@@ -155,6 +156,8 @@ pub enum Method {
     FeatureSetsAddMember,
     FeatureSetsRemoveMember,
     ServersList,
+    ServersListFull,
+    ServersGet,
     ServersInspect,
     ServersFeatures,
     RegistryList,
@@ -168,6 +171,7 @@ pub enum Method {
     ServersEnable,
     ServersDisable,
     ServersRemove,
+    ServersSave,
     ServersAuthenticate,
     WorkspacesList,
     WorkspacesBind,
@@ -176,6 +180,7 @@ pub enum Method {
     ClientsCreate,
     ClientsDelete,
     LogsList,
+    LogsClear,
     ConfigExport,
     ConfigExportSpace,
     ConfigImport,
@@ -185,7 +190,137 @@ pub enum Method {
     PortGet,
     PortSet,
     PortClear,
+    SettingsGet,
+    SettingsSet,
+    SettingsDelete,
+    SettingsList,
+    CredentialsList,
+    CredentialsGet,
+    CredentialsSave,
+    CredentialsDelete,
+    CredentialsDeleteAll,
+    CredentialsClearTokens,
+    CredentialProfilesList,
+    CredentialProfilesGet,
+    CredentialProfilesSave,
+    CredentialProfilesRename,
+    CredentialProfilesDelete,
+    CredentialProfilesUsageCount,
+    BuiltinConfigGet,
+    BuiltinConfigSetServer,
+    BuiltinConfigSetTool,
+    ServerFeaturesUpsert,
+    ServerFeaturesDelete,
+    ServersGetFeature,
+    ServersStatus,
+    ServersDisconnect,
+    ServersCancelAuth,
+    ServersLogout,
+    OutboundOauthList,
+    OutboundOauthGet,
+    OutboundOauthSave,
+    OutboundOauthDelete,
+    FeatureSetsSave,
+    LegacyClientsList,
+    LegacyClientsSave,
+    LegacyClientsDelete,
 }
+
+/// Every method the protocol knows about.
+///
+/// Keeping the list next to the enum lets the tests assert that each method
+/// round-trips through its wire name and that no two methods share one.
+pub const ALL_METHODS: &[Method] = &[
+    Method::Ping,
+    Method::Status,
+    Method::Health,
+    Method::Doctor,
+    Method::SpacesList,
+    Method::SpacesGet,
+    Method::SpacesCreate,
+    Method::SpacesDelete,
+    Method::SpacesSetDefault,
+    Method::SpacesUpdate,
+    Method::BaseDirsList,
+    Method::BaseDirsAdd,
+    Method::BaseDirsRemove,
+    Method::FeatureSetsList,
+    Method::FeatureSetsGet,
+    Method::FeatureSetsCreate,
+    Method::FeatureSetsUpdate,
+    Method::FeatureSetsDelete,
+    Method::FeatureSetsAddMember,
+    Method::FeatureSetsRemoveMember,
+    Method::ServersList,
+    Method::ServersListFull,
+    Method::ServersGet,
+    Method::ServersInspect,
+    Method::ServersFeatures,
+    Method::RegistryList,
+    Method::RegistrySearch,
+    Method::LibraryList,
+    Method::LibrarySave,
+    Method::LibraryDelete,
+    Method::ServersAdd,
+    Method::ServersCreate,
+    Method::ServersConfigure,
+    Method::ServersEnable,
+    Method::ServersDisable,
+    Method::ServersRemove,
+    Method::ServersSave,
+    Method::ServersAuthenticate,
+    Method::WorkspacesList,
+    Method::WorkspacesBind,
+    Method::WorkspacesUnbind,
+    Method::ClientsList,
+    Method::ClientsCreate,
+    Method::ClientsDelete,
+    Method::LogsList,
+    Method::LogsClear,
+    Method::ConfigExport,
+    Method::ConfigExportSpace,
+    Method::ConfigImport,
+    Method::ConfigValidate,
+    Method::WorkspaceConfig,
+    Method::EventsSubscribe,
+    Method::PortGet,
+    Method::PortSet,
+    Method::PortClear,
+    Method::SettingsGet,
+    Method::SettingsSet,
+    Method::SettingsDelete,
+    Method::SettingsList,
+    Method::CredentialsList,
+    Method::CredentialsGet,
+    Method::CredentialsSave,
+    Method::CredentialsDelete,
+    Method::CredentialsDeleteAll,
+    Method::CredentialsClearTokens,
+    Method::CredentialProfilesList,
+    Method::CredentialProfilesGet,
+    Method::CredentialProfilesSave,
+    Method::CredentialProfilesRename,
+    Method::CredentialProfilesDelete,
+    Method::CredentialProfilesUsageCount,
+    Method::BuiltinConfigGet,
+    Method::BuiltinConfigSetServer,
+    Method::BuiltinConfigSetTool,
+    Method::ServerFeaturesUpsert,
+    Method::ServerFeaturesDelete,
+    Method::ServersGetFeature,
+    Method::ServersStatus,
+    Method::ServersDisconnect,
+    Method::ServersCancelAuth,
+    Method::ServersLogout,
+    Method::OutboundOauthList,
+    Method::OutboundOauthGet,
+    Method::OutboundOauthSave,
+    Method::OutboundOauthDelete,
+    Method::FeatureSetsSave,
+    Method::LegacyClientsList,
+    Method::LegacyClientsSave,
+    Method::LegacyClientsDelete,
+];
 
 impl Method {
     pub const fn as_str(self) -> &'static str {
@@ -199,6 +334,7 @@ impl Method {
             Self::SpacesCreate => "spaces.create",
             Self::SpacesDelete => "spaces.delete",
             Self::SpacesSetDefault => "spaces.set-default",
+            Self::SpacesUpdate => "spaces.update",
             Self::BaseDirsList => "base-dirs.list",
             Self::BaseDirsAdd => "base-dirs.add",
             Self::BaseDirsRemove => "base-dirs.remove",
@@ -210,6 +346,8 @@ impl Method {
             Self::FeatureSetsAddMember => "feature-sets.add-member",
             Self::FeatureSetsRemoveMember => "feature-sets.remove-member",
             Self::ServersList => "servers.list",
+            Self::ServersListFull => "servers.list-full",
+            Self::ServersGet => "servers.get",
             Self::ServersInspect => "servers.inspect",
             Self::ServersFeatures => "servers.features",
             Self::RegistryList => "registry.list",
@@ -223,6 +361,7 @@ impl Method {
             Self::ServersEnable => "servers.enable",
             Self::ServersDisable => "servers.disable",
             Self::ServersRemove => "servers.remove",
+            Self::ServersSave => "servers.save",
             Self::ServersAuthenticate => "servers.authenticate",
             Self::WorkspacesList => "workspaces.list",
             Self::WorkspacesBind => "workspaces.bind",
@@ -231,6 +370,7 @@ impl Method {
             Self::ClientsCreate => "clients.create",
             Self::ClientsDelete => "clients.delete",
             Self::LogsList => "logs.list",
+            Self::LogsClear => "logs.clear",
             Self::ConfigExport => "config.export",
             Self::ConfigExportSpace => "config.export-space",
             Self::ConfigImport => "config.import",
@@ -240,6 +380,40 @@ impl Method {
             Self::PortGet => "port.get",
             Self::PortSet => "port.set",
             Self::PortClear => "port.clear",
+            Self::SettingsGet => "settings.get",
+            Self::SettingsSet => "settings.set",
+            Self::SettingsDelete => "settings.delete",
+            Self::SettingsList => "settings.list",
+            Self::CredentialsList => "credentials.list",
+            Self::CredentialsGet => "credentials.get",
+            Self::CredentialsSave => "credentials.save",
+            Self::CredentialsDelete => "credentials.delete",
+            Self::CredentialsDeleteAll => "credentials.delete-all",
+            Self::CredentialsClearTokens => "credentials.clear-tokens",
+            Self::CredentialProfilesList => "credential-profiles.list",
+            Self::CredentialProfilesGet => "credential-profiles.get",
+            Self::CredentialProfilesSave => "credential-profiles.save",
+            Self::CredentialProfilesRename => "credential-profiles.rename",
+            Self::CredentialProfilesDelete => "credential-profiles.delete",
+            Self::CredentialProfilesUsageCount => "credential-profiles.usage-count",
+            Self::BuiltinConfigGet => "builtin-config.get",
+            Self::BuiltinConfigSetServer => "builtin-config.set-server",
+            Self::BuiltinConfigSetTool => "builtin-config.set-tool",
+            Self::ServerFeaturesUpsert => "server-features.upsert",
+            Self::ServerFeaturesDelete => "server-features.delete",
+            Self::ServersGetFeature => "servers.get-feature",
+            Self::ServersStatus => "servers.status",
+            Self::ServersDisconnect => "servers.disconnect",
+            Self::ServersCancelAuth => "servers.cancel-auth",
+            Self::ServersLogout => "servers.logout",
+            Self::OutboundOauthList => "outbound-oauth.list",
+            Self::OutboundOauthGet => "outbound-oauth.get",
+            Self::OutboundOauthSave => "outbound-oauth.save",
+            Self::OutboundOauthDelete => "outbound-oauth.delete",
+            Self::FeatureSetsSave => "feature-sets.save",
+            Self::LegacyClientsList => "legacy-clients.list",
+            Self::LegacyClientsSave => "legacy-clients.save",
+            Self::LegacyClientsDelete => "legacy-clients.delete",
         }
     }
 
@@ -255,6 +429,7 @@ impl Method {
             "spaces.create" => Self::SpacesCreate,
             "spaces.delete" => Self::SpacesDelete,
             "spaces.set-default" => Self::SpacesSetDefault,
+            "spaces.update" => Self::SpacesUpdate,
             "base-dirs.list" => Self::BaseDirsList,
             "base-dirs.add" => Self::BaseDirsAdd,
             "base-dirs.remove" => Self::BaseDirsRemove,
@@ -266,6 +441,8 @@ impl Method {
             "feature-sets.add-member" => Self::FeatureSetsAddMember,
             "feature-sets.remove-member" => Self::FeatureSetsRemoveMember,
             "servers.list" => Self::ServersList,
+            "servers.list-full" => Self::ServersListFull,
+            "servers.get" => Self::ServersGet,
             "servers.inspect" => Self::ServersInspect,
             "servers.features" => Self::ServersFeatures,
             "registry.list" => Self::RegistryList,
@@ -279,6 +456,7 @@ impl Method {
             "servers.enable" => Self::ServersEnable,
             "servers.disable" => Self::ServersDisable,
             "servers.remove" => Self::ServersRemove,
+            "servers.save" => Self::ServersSave,
             "servers.authenticate" => Self::ServersAuthenticate,
             "workspaces.list" => Self::WorkspacesList,
             "workspaces.bind" => Self::WorkspacesBind,
@@ -287,6 +465,7 @@ impl Method {
             "clients.create" => Self::ClientsCreate,
             "clients.delete" => Self::ClientsDelete,
             "logs.list" => Self::LogsList,
+            "logs.clear" => Self::LogsClear,
             "config.export" => Self::ConfigExport,
             "config.export-space" => Self::ConfigExportSpace,
             "config.import" => Self::ConfigImport,
@@ -296,6 +475,40 @@ impl Method {
             "port.get" => Self::PortGet,
             "port.set" => Self::PortSet,
             "port.clear" => Self::PortClear,
+            "settings.get" => Self::SettingsGet,
+            "settings.set" => Self::SettingsSet,
+            "settings.delete" => Self::SettingsDelete,
+            "settings.list" => Self::SettingsList,
+            "credentials.list" => Self::CredentialsList,
+            "credentials.get" => Self::CredentialsGet,
+            "credentials.save" => Self::CredentialsSave,
+            "credentials.delete" => Self::CredentialsDelete,
+            "credentials.delete-all" => Self::CredentialsDeleteAll,
+            "credentials.clear-tokens" => Self::CredentialsClearTokens,
+            "credential-profiles.list" => Self::CredentialProfilesList,
+            "credential-profiles.get" => Self::CredentialProfilesGet,
+            "credential-profiles.save" => Self::CredentialProfilesSave,
+            "credential-profiles.rename" => Self::CredentialProfilesRename,
+            "credential-profiles.delete" => Self::CredentialProfilesDelete,
+            "credential-profiles.usage-count" => Self::CredentialProfilesUsageCount,
+            "builtin-config.get" => Self::BuiltinConfigGet,
+            "builtin-config.set-server" => Self::BuiltinConfigSetServer,
+            "builtin-config.set-tool" => Self::BuiltinConfigSetTool,
+            "server-features.upsert" => Self::ServerFeaturesUpsert,
+            "server-features.delete" => Self::ServerFeaturesDelete,
+            "servers.get-feature" => Self::ServersGetFeature,
+            "servers.status" => Self::ServersStatus,
+            "servers.disconnect" => Self::ServersDisconnect,
+            "servers.cancel-auth" => Self::ServersCancelAuth,
+            "servers.logout" => Self::ServersLogout,
+            "outbound-oauth.list" => Self::OutboundOauthList,
+            "outbound-oauth.get" => Self::OutboundOauthGet,
+            "outbound-oauth.save" => Self::OutboundOauthSave,
+            "outbound-oauth.delete" => Self::OutboundOauthDelete,
+            "feature-sets.save" => Self::FeatureSetsSave,
+            "legacy-clients.list" => Self::LegacyClientsList,
+            "legacy-clients.save" => Self::LegacyClientsSave,
+            "legacy-clients.delete" => Self::LegacyClientsDelete,
             _ => return None,
         };
         Some(method)
@@ -329,11 +542,40 @@ pub struct SpacesCreateParams {
     pub name: String,
     #[serde(default)]
     pub icon: Option<String>,
+    /// Id for the new Space. The desktop app attached to the daemon builds
+    /// the Space locally and hands back its id, so the daemon must store
+    /// that id instead of minting its own. Omitted: the daemon picks one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpacesDeleteParams {
     pub space_id: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SpacesUpdateParams {
+    pub space_id: String,
+    /// New display name. `None` leaves the name unchanged.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// New icon. `None` (field absent) leaves the icon unchanged;
+    /// `Some(None)` (field present and `null`) clears it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub icon: Option<Option<String>>,
+    /// New description. `None` (field absent) leaves the description
+    /// unchanged; `Some(None)` (field present and `null`) clears it.
+    #[serde(
+        default,
+        deserialize_with = "double_option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub description: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -413,6 +655,39 @@ pub struct FeatureSetsAddMemberParams {
     /// `include` (default) or `exclude`.
     #[serde(default)]
     pub mode: Option<String>,
+    /// Add exactly this feature, by its row id. When set, `server_id`,
+    /// `feature_type` and `name` are ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feature_id: Option<String>,
+}
+
+/// `feature-sets.save` creates or replaces one FeatureSet row as a whole,
+/// members and `auto_include` included. It is the repository write the
+/// desktop app needs when attached to the daemon; `feature-sets.create` and
+/// `feature-sets.update` stay the operator-facing partial edits.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FeatureSetsSaveParams {
+    pub feature_set: mcpmux_core::domain::FeatureSet,
+    /// The write only turns auto-include on or off. The repository's toggle
+    /// then applies: off keeps what the set granted as members, on drops
+    /// them. Without it the row is stored as sent, so an empty member list
+    /// with auto-include off grants nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_include_toggle: bool,
+}
+
+/// `legacy-clients.save` creates or replaces one row of the desktop's client
+/// list (`mcpmux_core::Client`, the table behind `InboundMcpClientRepository`).
+/// These are not the OAuth / API-key clients that `clients.*` manage.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyClientsSaveParams {
+    pub client: mcpmux_core::domain::Client,
+}
+
+/// `legacy-clients.delete` removes one row of the desktop's client list.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyClientsDeleteParams {
+    pub id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -434,6 +709,350 @@ pub struct FeatureSetsRemoveMemberParams {
 pub struct ServersListParams {
     #[serde(default)]
     pub space_id: Option<String>,
+}
+
+/// `settings.get` reads one application setting by key.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsGetParams {
+    pub key: String,
+}
+
+/// `settings.set` writes one application setting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsSetParams {
+    pub key: String,
+    pub value: String,
+}
+
+/// `settings.delete` removes one application setting.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SettingsDeleteParams {
+    pub key: String,
+}
+
+/// `settings.list` lists the application settings, optionally filtered by a
+/// key prefix.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SettingsListParams {
+    #[serde(default)]
+    pub prefix: Option<String>,
+}
+
+/// `credentials.list` lists the credentials of a Space, or of one
+/// (Space, server) pair when `server_id` is given.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CredentialsListParams {
+    pub space_id: String,
+    #[serde(default)]
+    pub server_id: Option<String>,
+}
+
+/// `credentials.get` reads one credential by (Space, server, type).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsGetParams {
+    pub space_id: String,
+    pub server_id: String,
+    pub credential_type: String,
+}
+
+/// `credentials.save` writes one credential.
+///
+/// [`mcpmux_core::domain::Credential`] deliberately has no serde derives: it
+/// holds a secret and the core crate keeps it out of any accidental
+/// serialization. The wire type below mirrors it field for field so the
+/// control protocol can carry it explicitly.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct CredentialWire {
+    pub space_id: String,
+    pub server_id: String,
+    pub credential_type: String,
+    pub value: String,
+    #[serde(default)]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub token_type: Option<String>,
+    #[serde(default)]
+    pub scope: Option<String>,
+    #[serde(default)]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for CredentialWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        redacted_debug(f, "CredentialWire", self, &["value"])
+    }
+}
+
+/// `Debug` for a wire type carrying secrets: its JSON form with the named
+/// fields masked when set, so a logged request never shows a token.
+fn redacted_debug<T: Serialize>(
+    f: &mut std::fmt::Formatter<'_>,
+    name: &str,
+    value: &T,
+    secrets: &[&str],
+) -> std::fmt::Result {
+    let mut json = serde_json::to_value(value).map_err(|_| std::fmt::Error)?;
+    if let Some(map) = json.as_object_mut() {
+        for key in secrets {
+            if let Some(field) = map.get_mut(*key) {
+                if !field.is_null() && field.as_str() != Some("") {
+                    *field = serde_json::Value::String(REDACTED_SECRET.to_string());
+                }
+            }
+        }
+    }
+    write!(f, "{name} {json}")
+}
+
+/// `credentials.list` and `credentials.get` answer with the wire type too.
+/// Reads never carry the token: `value` is empty. OAuth tokens stay in the
+/// daemon, which runs every flow and every connection.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialWireList {
+    pub credentials: Vec<CredentialWire>,
+}
+
+/// `credentials.save` writes one credential.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsSaveParams {
+    pub credential: CredentialWire,
+}
+
+/// `credentials.delete` removes one credential by type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsDeleteParams {
+    pub space_id: String,
+    pub server_id: String,
+    pub credential_type: String,
+}
+
+/// `credentials.delete-all` removes every credential of a (Space, server) pair.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsDeleteAllParams {
+    pub space_id: String,
+    pub server_id: String,
+}
+
+/// `credentials.clear-tokens` drops the OAuth tokens but keeps the client
+/// registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialsClearTokensParams {
+    pub space_id: String,
+    pub server_id: String,
+}
+
+/// `credential-profiles.list` lists the credential profiles, optionally
+/// filtered by server id.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CredentialProfilesListParams {
+    #[serde(default)]
+    pub server_id: Option<String>,
+}
+
+/// `credential-profiles.get` reads one credential profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialProfilesGetParams {
+    pub id: String,
+}
+
+/// `credential-profiles.save` writes one credential profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialProfilesSaveParams {
+    pub profile: mcpmux_core::domain::CredentialProfile,
+}
+
+/// `credential-profiles.rename` renames a profile without touching its values.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialProfilesRenameParams {
+    pub id: String,
+    pub name: String,
+}
+
+/// `credential-profiles.delete` removes a credential profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialProfilesDeleteParams {
+    pub id: String,
+}
+
+/// `credential-profiles.usage-count` counts the installed servers that link to
+/// a profile.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CredentialProfilesUsageCountParams {
+    pub id: String,
+}
+
+/// `builtin-config.get` reads the built-in server configuration of a Space:
+/// the enable override of the server and the list of disabled tools.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinConfigGetParams {
+    pub space_id: String,
+    pub server_id: String,
+}
+
+/// `builtin-config.set-server` enables or disables a built-in server in a Space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinConfigSetServerParams {
+    pub space_id: String,
+    pub server_id: String,
+    pub enabled: bool,
+}
+
+/// `builtin-config.set-tool` enables or disables one tool of a built-in server.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BuiltinConfigSetToolParams {
+    pub space_id: String,
+    pub server_id: String,
+    pub tool_name: String,
+    pub enabled: bool,
+}
+
+/// `server-features.upsert` stores one discovered feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerFeaturesUpsertParams {
+    pub feature: mcpmux_core::domain::ServerFeature,
+}
+
+/// `server-features.delete` removes one stored feature.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServerFeaturesDeleteParams {
+    pub id: String,
+}
+
+/// `servers.get-feature` reads one stored feature by id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersGetFeatureParams {
+    pub id: String,
+}
+
+/// `servers.status` reports the runtime connection status of every server in a
+/// Space, as the daemon's server manager sees it.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ServersStatusParams {
+    /// Space to report. `None` selects the default Space.
+    #[serde(default)]
+    pub space_id: Option<String>,
+}
+
+/// `servers.disconnect` closes a server's connection without disabling it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersDisconnectParams {
+    #[serde(default)]
+    pub space_id: Option<String>,
+    pub server_id: String,
+}
+
+/// `outbound-oauth.list` lists the outbound OAuth registrations of a Space.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundOauthListParams {
+    pub space_id: String,
+}
+
+/// `outbound-oauth.get` reads one outbound OAuth registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundOauthGetParams {
+    pub space_id: String,
+    pub server_id: String,
+}
+
+/// `outbound-oauth.save` writes one outbound OAuth registration.
+///
+/// The domain type skips the client secret when serializing, so the wire
+/// type carries it explicitly.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundOauthSaveParams {
+    pub registration: OutboundOauthWire,
+}
+
+/// The wire form of an outbound OAuth registration.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct OutboundOauthWire {
+    pub id: String,
+    pub space_id: String,
+    pub server_id: String,
+    pub server_url: String,
+    pub client_id: String,
+    /// Sent on `outbound-oauth.save`. Reads always carry `null`: the secret
+    /// stays in the daemon, which is the only process that talks to the
+    /// authorization server. Saving `null` keeps the stored secret of the
+    /// same client.
+    #[serde(default)]
+    pub client_secret: Option<String>,
+    /// On reads: whether a client secret is stored.
+    #[serde(default)]
+    pub has_client_secret: bool,
+    #[serde(default)]
+    pub client_secret_expires_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub token_endpoint_auth_method: Option<String>,
+    #[serde(default)]
+    pub redirect_uri: Option<String>,
+    #[serde(default)]
+    pub metadata: Option<serde_json::Value>,
+    #[serde(default)]
+    pub created_at: Option<chrono::DateTime<chrono::Utc>>,
+    #[serde(default)]
+    pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for OutboundOauthWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        redacted_debug(f, "OutboundOauthWire", self, &["client_secret"])
+    }
+}
+
+/// `outbound-oauth.delete` removes one outbound OAuth registration.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct OutboundOauthDeleteParams {
+    pub space_id: String,
+    pub server_id: String,
+}
+
+/// `servers.list-full` returns the complete `InstalledServer` rows, including
+/// the configured input values.
+///
+/// Unlike `servers.list`, which returns a redacted summary (keys only, never
+/// secret values), this method is meant for the desktop app attached to the
+/// daemon: it renders the configured inputs, so it needs the values. The
+/// endpoint is local (peer-UID authenticated) and the caller already holds
+/// the same privileges as the process that owns the data directory.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ServersListFullParams {
+    #[serde(default)]
+    pub space_id: Option<String>,
+}
+
+/// `servers.get` returns one complete `InstalledServer` row by its id.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersGetParams {
+    pub id: String,
+}
+
+/// `servers.save` creates or replaces one `InstalledServer` row.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServersSaveParams {
+    pub server: mcpmux_core::domain::InstalledServer,
+    /// When set, write only these columns of the existing row (see
+    /// [`server_fields`]) and leave the rest as the daemon has them, so a
+    /// one-field change cannot undo a concurrent change to another field.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<String>,
+}
+
+/// Column names `servers.save` accepts in `fields`.
+pub mod server_fields {
+    /// `oauth_connected`.
+    pub const OAUTH_CONNECTED: &str = "oauth_connected";
+    /// `input_values`.
+    pub const INPUT_VALUES: &str = "input_values";
+    /// `server_name` and `cached_definition`, written together.
+    pub const CACHED_DEFINITION: &str = "cached_definition";
+    /// `enabled`, as a flag only: nothing is connected or disconnected
+    /// (`servers.enable` / `servers.disable` do that).
+    pub const ENABLED: &str = "enabled";
 }
 
 /// `registry.list` lists the catalog available to install. `query` and
@@ -493,6 +1112,9 @@ pub struct ServersFeaturesParams {
     /// Restrict to one feature type (`tool`, `prompt`, `resource`).
     #[serde(default)]
     pub feature_type: Option<String>,
+    /// Return the complete `ServerFeature` rows instead of the summary.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -607,6 +1229,12 @@ pub struct ServersRemoveParams {
     pub server_id: String,
     #[serde(default)]
     pub space_id: Option<String>,
+    /// Delete only the database row, as the repository's `uninstall` does,
+    /// leaving the server's config-file entry, credentials and OAuth
+    /// registration alone. The space-file sync uses this to move a row.
+    /// Succeeds when the row is already gone.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub row_only: bool,
 }
 
 /// `servers.authenticate` starts the outbound OAuth flow for an installed
@@ -635,6 +1263,11 @@ pub struct WorkspacesBindParams {
     /// `path` (default) or `id`.
     #[serde(default)]
     pub binding_type: Option<String>,
+    /// Binding id. When a binding with this id exists it is updated in place
+    /// (its root may change); otherwise the new binding gets this id. Omitted:
+    /// the binding with the same root is updated, or a new id is minted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -665,6 +1298,16 @@ pub struct LogsListParams {
     pub limit: Option<usize>,
     #[serde(default)]
     pub level: Option<String>,
+}
+
+/// Delete a server's log files. The daemon closes its own writer first: a
+/// client deleting them itself would leave the daemon appending to an
+/// unlinked file (or, on Windows, fail on the open file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LogsClearParams {
+    pub server_id: String,
+    #[serde(default)]
+    pub space_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -743,6 +1386,62 @@ pub struct DaemonStatus {
     pub auth_disabled: bool,
     pub connected_servers: usize,
     pub enabled_servers: usize,
+    /// Directory the daemon writes server logs to (`--log-dir`). Absent from
+    /// daemons that predate it.
+    #[serde(default)]
+    pub log_dir: Option<String>,
+    /// Level of the management surface the desktop app needs to attach (see
+    /// [`ATTACH_API_VERSION`]). `0` for daemons that predate it.
+    #[serde(default)]
+    pub attach_api: u32,
+    /// The external origin advertised in OAuth metadata
+    /// (`--public-base-url`), when one is set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub public_base_url: Option<String>,
+    /// The port comes from `--port`, so the `gateway.port` setting does not
+    /// apply until the daemon is started without it.
+    #[serde(default)]
+    pub port_pinned: bool,
+    /// The server registry the daemon reads (`--registry-url`,
+    /// `MCPMUX_REGISTRY_URL`, or the default), so an attached client browses
+    /// and installs from the same catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
+}
+
+/// Level of the management surface a desktop app needs to attach to a daemon.
+///
+/// `PROTOCOL_VERSION` gates the envelope, and the daemon rejects any other
+/// value, so it cannot move without breaking every older CLI. This is the
+/// method-set level instead: a desktop refuses to attach to a daemon that
+/// reports a lower value, rather than failing later with `unknown_method`.
+pub const ATTACH_API_VERSION: u32 = 1;
+
+/// What reads put in place of a stored secret: an installed server's secret
+/// input values and its env, header and argument override values
+/// (`servers.get`, `servers.list-full`), and every credential profile value
+/// (`credential-profiles.get`).
+///
+/// Secrets stay in the daemon, as OAuth tokens do. A write that sends this
+/// value back for a key keeps what is stored for it; a write that sends it
+/// with nothing stored behind it, or text that merely contains it (someone
+/// typed into a masked field), is refused. Argument overrides are a list, so
+/// each carries its position and a tag of the list it was read from:
+/// `<placeholder>#<index>@<tag>` stands for the stored argument at that
+/// index, wherever the caller moved it, as long as the stored list has not
+/// changed since the read.
+pub const REDACTED_SECRET: &str =
+    "\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}\u{2022}";
+
+/// Deserialize a field where "absent" and "null" mean different things:
+/// absent → `None` (via `#[serde(default)]`), `null` → `Some(None)`,
+/// a value → `Some(Some(value))`. Serde's default maps `null` to `None`.
+fn double_option<'de, T, D>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
+where
+    T: Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    Option::<T>::deserialize(deserializer).map(Some)
 }
 
 /// `servers.add` / `servers.configure` identify the installed row by its
@@ -935,6 +1634,53 @@ mod tests {
     use super::*;
 
     #[test]
+    fn wire_secrets_never_show_in_debug_output() {
+        let credential: CredentialWire = serde_json::from_value(serde_json::json!({
+            "space_id": "s", "server_id": "x", "credential_type": "access_token",
+            "value": "tok-123-secret",
+        }))
+        .unwrap();
+        let shown = format!("{credential:?}");
+        assert!(!shown.contains("tok-123-secret"), "{shown}");
+        assert!(shown.contains("access_token"), "{shown}");
+
+        let oauth: OutboundOauthWire = serde_json::from_value(serde_json::json!({
+            "id": "i", "space_id": "s", "server_id": "x", "server_url": "https://a",
+            "client_id": "c", "client_secret": "cs-456-secret",
+        }))
+        .unwrap();
+        let shown = format!("{oauth:?}");
+        assert!(!shown.contains("cs-456-secret"), "{shown}");
+        assert!(shown.contains("https://a"), "{shown}");
+    }
+
+    /// `spaces.update` must tell "leave the icon alone" (absent) from "clear
+    /// it" (`null`); plain `Option` deserialization reads both as absent, so
+    /// a cleared icon was silently kept.
+    #[test]
+    fn spaces_update_tells_clear_from_unchanged() {
+        let parse =
+            |v: serde_json::Value| -> SpacesUpdateParams { serde_json::from_value(v).unwrap() };
+        let unchanged = parse(serde_json::json!({"space_id": "s"}));
+        assert_eq!(unchanged.icon, None);
+        assert_eq!(unchanged.description, None);
+
+        let cleared =
+            parse(serde_json::json!({"space_id": "s", "icon": null, "description": null}));
+        assert_eq!(cleared.icon, Some(None));
+        assert_eq!(cleared.description, Some(None));
+
+        let set = parse(serde_json::json!({"space_id": "s", "icon": "rocket"}));
+        assert_eq!(set.icon, Some(Some("rocket".to_string())));
+
+        // And the client side sends the same three shapes.
+        let wire = serde_json::to_value(&cleared).unwrap();
+        assert!(wire["icon"].is_null() && wire.get("icon").is_some());
+        let wire = serde_json::to_value(&unchanged).unwrap();
+        assert!(wire.get("icon").is_none());
+    }
+
+    #[test]
     fn method_round_trips_through_wire_name() {
         for method in [
             Method::Ping,
@@ -948,6 +1694,30 @@ mod tests {
             assert_eq!(Method::parse(method.as_str()), Some(method));
         }
         assert_eq!(Method::parse("nope.nope"), None);
+    }
+
+    #[test]
+    fn every_method_round_trips_through_its_wire_name() {
+        // A method that is missing from `as_str` or `parse` would be
+        // unreachable over the wire: the daemon would answer
+        // `unknown_method` to a client that sent a perfectly valid request.
+        for method in ALL_METHODS {
+            let wire = method.as_str();
+            assert_eq!(
+                Method::parse(wire),
+                Some(*method),
+                "{wire} does not round-trip through parse()"
+            );
+        }
+    }
+
+    #[test]
+    fn wire_names_are_unique() {
+        let mut names: Vec<&str> = ALL_METHODS.iter().map(|m| m.as_str()).collect();
+        names.sort_unstable();
+        let total = names.len();
+        names.dedup();
+        assert_eq!(names.len(), total, "two methods share a wire name");
     }
 
     #[test]

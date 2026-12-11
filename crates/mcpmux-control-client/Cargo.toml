@@ -1,0 +1,29 @@
+[package]
+name = "mcpmux-control-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+description = "Async client for the McpMux daemon control protocol (Unix socket / Windows Named Pipe)"
+
+[dependencies]
+mcpmux-control.workspace = true
+mcpmux-core.workspace = true
+mcpmux-runtime.workspace = true
+mcpmux-storage.workspace = true
+
+anyhow.workspace = true
+chrono.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+uuid.workspace = true
+
+async-trait.workspace = true
+
+tokio = { workspace = true, features = ["net", "io-util", "rt", "macros", "time", "sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["full", "test-util"] }

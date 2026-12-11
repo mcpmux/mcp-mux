@@ -1,10 +1,27 @@
 import { useCallback, useEffect, useState } from 'react';
-import { ArrowRight, Bell, Check, Copy, Loader2, Lock, Power, Sliders } from 'lucide-react';
-import { Card, Button } from '@mcpmux/ui';
+import {
+  ArrowRight,
+  Bell,
+  Check,
+  Copy,
+  Loader2,
+  Lock,
+  Power,
+  RefreshCw,
+  Sliders,
+} from 'lucide-react';
+import { Card, Button, useToast, ToastContainer } from '@mcpmux/ui';
 import { useViewSpace, useNavigateTo, useSetPendingSettingsSection } from '@/stores';
 import { useGatewayControl } from '@/features/gateway/useGatewayControl';
 import { useGatewayEvents } from '@/hooks/useDomainEvents';
-import { getGatewayStatus, listOAuthClients, stopGateway } from '@/lib/api/gateway';
+import {
+  getGatewayStatus,
+  listOAuthClients,
+  restartGateway,
+  startGateway,
+  stopGateway,
+} from '@/lib/api/gateway';
+import { getServiceStatus, type ServiceStatus } from '@/lib/api/service';
 import { ConnectIDEsGrid } from './ConnectIDEs';
 import { useGatewayAuthRequired } from '@/hooks/useGatewayAuthRequired';
 
@@ -27,18 +44,25 @@ function extractPort(url: string | null): string {
  */
 export function ConnectionCard() {
   const viewSpace = useViewSpace();
+  // Service control refuses with reasons the user needs (a daemon it did not
+  // start, a command line it cannot read, ...): show them.
+  const { toasts, error: showError, dismiss } = useToast();
   const navigateTo = useNavigateTo();
   const setPendingSettingsSection = useSetPendingSettingsSection();
   const gatewayControl = useGatewayControl();
 
-  const [status, setStatus] = useState<{ running: boolean; url: string | null }>({
+  const [status, setStatus] = useState<{ running: boolean; url: string | null; managed: boolean }>({
     running: false,
     url: null,
+    managed: false,
   });
   const [pendingApprovals, setPendingApprovals] = useState(0);
   const authRequired = useGatewayAuthRequired();
   const [copied, setCopied] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [service, setService] = useState<ServiceStatus | null>(null);
+
+  const serviceDriven = Boolean(service?.configured && service?.attached);
 
   const displayUrl = status.url ?? FALLBACK_URL;
   const mcpUrl = `${displayUrl}/mcp`;
@@ -46,9 +70,27 @@ export function ConnectionCard() {
   const isPublicEndpoint = displayUrl.startsWith('https://');
 
   const reloadStatus = useCallback(async () => {
+    // In attached mode the daemon service is the source of truth for whether
+    // the gateway is up: launchctl knows even when the control socket is down.
+    const svc = await getServiceStatus().catch(() => null);
+    setService(svc);
+    if (svc?.configured && svc.attached) {
+      let url: string | null = null;
+      if (svc.running) {
+        url = await getGatewayStatus(viewSpace?.id)
+          .then((s) => s.url)
+          .catch(() => null);
+      }
+      setStatus({ running: svc.running, url, managed: true });
+      return;
+    }
     try {
       const s = await getGatewayStatus(viewSpace?.id);
-      setStatus({ running: s.running, url: s.url });
+      setStatus({
+        running: s.running,
+        url: s.url,
+        managed: s.managed_by_daemon === true,
+      });
     } catch {
       /* keep previous status */
     }
@@ -71,10 +113,10 @@ export function ConnectionCard() {
   // Live gateway state — no polling, driven by the event bus.
   useGatewayEvents((payload) => {
     if (payload.action === 'started') {
-      setStatus({ running: true, url: payload.url || null });
+      setStatus((s) => ({ ...s, running: true, url: payload.url || null }));
       reloadApprovals();
     } else if (payload.action === 'stopped') {
-      setStatus({ running: false, url: null });
+      setStatus((s) => ({ ...s, running: false, url: null }));
     }
   });
 
@@ -92,17 +134,46 @@ export function ConnectionCard() {
     if (busy) return;
     setBusy(true);
     try {
+      if (serviceDriven) {
+        // The gateway is the daemon's; stopping/starting it means stopping or
+        // starting the daemon service.
+        if (status.running) {
+          await stopGateway();
+        } else {
+          await startGateway();
+        }
+        await reloadStatus();
+        return;
+      }
       if (status.running) {
         await stopGateway();
-        setStatus({ running: false, url: null });
+        setStatus((s) => ({ ...s, running: false, url: null }));
       } else {
         const outcome = await gatewayControl.start();
         if (outcome.status !== 'cancelled') {
-          setStatus({ running: true, url: outcome.url });
+          setStatus((s) => ({ ...s, running: true, url: outcome.url }));
         }
       }
     } catch (e) {
       console.error('[ConnectionCard] toggle failed', e);
+      showError(
+        status.running ? 'Could not stop the gateway' : 'Could not start the gateway',
+        String(e)
+      );
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleRestartService = async () => {
+    if (busy) return;
+    setBusy(true);
+    try {
+      await restartGateway();
+      await reloadStatus();
+    } catch (e) {
+      console.error('[ConnectionCard] restart service failed', e);
+      showError('Could not restart the service', String(e));
     } finally {
       setBusy(false);
     }
@@ -111,6 +182,7 @@ export function ConnectionCard() {
   return (
     <>
       {gatewayControl.ConfirmDialogElement}
+      <ToastContainer toasts={toasts} onClose={dismiss} />
       <Card className="relative overflow-hidden p-0" data-testid="gateway-status-card">
         {/* Hairline gradient — present on both states, brighter when running.
           Gives the hero card a subtle sense of depth without a heavy header
@@ -138,33 +210,65 @@ export function ConnectionCard() {
                 {status.running && (
                   <span className="inline-flex items-center gap-1 rounded-md border border-[rgb(var(--border-subtle))] bg-[rgb(var(--surface))] px-1.5 py-0.5 text-[10px] font-medium uppercase tracking-wide text-[rgb(var(--muted))]">
                     <Lock className="h-2.5 w-2.5" />
-                    {isPublicEndpoint ? 'Public tunnel' : 'Local only'}
+                    {status.managed ? 'Daemon' : isPublicEndpoint ? 'Public tunnel' : 'Local only'}
                   </span>
                 )}
               </div>
               <p className="mt-0.5 truncate text-xs text-[rgb(var(--muted))]">
                 {status.running
-                  ? isPublicEndpoint
-                    ? 'Advertising the public tunnel endpoint for remote MCP clients.'
-                    : 'Accepting IDE connections on this device.'
-                  : 'Start the gateway to let IDEs connect through McpMux.'}
+                  ? serviceDriven || status.managed
+                    ? 'Served by the McpMux daemon on this Mac. Use Restart after changing the port.'
+                    : isPublicEndpoint
+                      ? 'Advertising the public tunnel endpoint for remote MCP clients.'
+                      : 'Accepting IDE connections on this device.'
+                  : serviceDriven
+                    ? 'The McpMux service is stopped. Start it to serve IDE and CLI clients.'
+                    : 'Start the gateway to let IDEs connect through McpMux.'}
               </p>
             </div>
           </div>
-          <Button
-            variant={status.running ? 'secondary' : 'primary'}
-            size="sm"
-            onClick={handleToggle}
-            disabled={busy}
-            data-testid="gateway-toggle-btn"
-          >
-            {busy ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Power className="h-3.5 w-3.5" />
+          <div className="flex items-center gap-2">
+            {serviceDriven && status.running && (
+              <Button
+                variant="secondary"
+                size="sm"
+                onClick={handleRestartService}
+                disabled={busy}
+                title="Restart the McpMux daemon so it picks up settings like the port"
+                data-testid="gateway-restart-service-btn"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Restart
+              </Button>
             )}
-            {status.running ? 'Stop' : 'Start'}
-          </Button>
+            <Button
+              variant={status.running ? 'secondary' : 'primary'}
+              size="sm"
+              onClick={handleToggle}
+              disabled={busy || (status.managed && !serviceDriven)}
+              title={
+                status.managed && !serviceDriven
+                  ? 'The MCP gateway runs inside the McpMux daemon. Stop or restart the daemon to change it.'
+                  : undefined
+              }
+              data-testid="gateway-toggle-btn"
+            >
+              {busy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Power className="h-3.5 w-3.5" />
+              )}
+              {serviceDriven
+                ? status.running
+                  ? 'Stop service'
+                  : 'Start service'
+                : status.managed
+                  ? 'Managed'
+                  : status.running
+                    ? 'Stop'
+                    : 'Start'}
+            </Button>
+          </div>
         </div>
 
         <div className="space-y-5 px-6 py-5">

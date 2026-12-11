@@ -129,6 +129,11 @@ pub async fn revoke_meta_tool_grant(
     Ok(broker.revoke_always_allow(&(client_id, tool_name, action, space_id)))
 }
 
+/// Why the approval switch cannot change while attached to mcpmuxd.
+const ATTACHED_APPROVAL: &str = "Attached to mcpmuxd: its tool-management writes always need \
+     approval, and it has no approval dialog, so they are refused. This switch applies to a \
+     desktop running its own gateway.";
+
 /// Whether write meta-tools currently require approval (default `true`).
 /// Reads the persisted setting so the UI shows the right state even before
 /// the gateway has started.
@@ -136,6 +141,10 @@ pub async fn revoke_meta_tool_grant(
 pub async fn get_meta_tools_require_approval(
     app_state: State<'_, AppState>,
 ) -> Result<bool, String> {
+    // mcpmuxd always requires approval, and has no dialog to give it.
+    if app_state.is_attached() {
+        return Ok(true);
+    }
     let stored = app_state
         .settings_repository
         .get(REQUIRE_APPROVAL_KEY)
@@ -157,6 +166,11 @@ pub async fn set_meta_tools_require_approval(
     app_state: State<'_, AppState>,
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<bool, String> {
+    // The daemon's gateway does not read this setting: storing it there
+    // would show a switch that changes nothing.
+    if app_state.is_attached() {
+        return Err(ATTACHED_APPROVAL.to_string());
+    }
     app_state
         .settings_repository
         .set(REQUIRE_APPROVAL_KEY, &required.to_string())

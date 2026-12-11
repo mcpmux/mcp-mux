@@ -10,6 +10,7 @@ use tokio::sync::RwLock;
 use tracing::{debug, error, info, warn};
 
 mod commands;
+mod daemon_events;
 #[cfg(target_os = "linux")]
 mod linux_graphics;
 mod services;
@@ -91,6 +92,137 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         console_ansi: std::io::stdout().is_terminal(),
     };
     mcpmux_runtime::init_tracing(&cfg)
+}
+
+/// Environment variable that forces the desktop to attach to a running
+/// daemon instead of owning the data directory.
+///
+/// The value is the daemon's data directory (the socket is derived from it),
+/// or the socket path itself when it ends in `.sock` / `.pipe`.
+pub const ATTACH_ENV: &str = "MCPMUX_ATTACH";
+
+/// Decide which backend the desktop uses.
+///
+/// The daemon holds an exclusive lock on its data directory, so the two
+/// modes are mutually exclusive by construction. The rules are:
+///
+/// * `MCPMUX_ATTACH` is set → attach to that daemon. If it does not answer
+///   yet, attach anyway (the UI offers to start it) but never fall back to
+///   opening the database it owns.
+/// * a daemon answers on this data directory's control socket → attach.
+/// * otherwise → own the data directory. Only when that fails because the
+///   lock is held, and a daemon then answers, attach to it; every other
+///   failure (locked keychain, failed migration, ...) is reported as is.
+///
+/// A daemon too old to serve the management methods the app needs is
+/// refused with an explanation instead of failing call by call later.
+/// Whether an `MCPMUX_ATTACH` value names the daemon's control endpoint
+/// rather than its data directory: a `.sock`/`.pipe` file, or a Windows
+/// named pipe (`\\.\pipe\mcpmux-<id>`, which has no extension).
+fn names_control_endpoint(raw: &str) -> bool {
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with(r"\\.\pipe\") || lower.starts_with("//./pipe/") {
+        return true;
+    }
+    std::path::Path::new(raw)
+        .extension()
+        .is_some_and(|e| e == "sock" || e == "pipe")
+}
+
+fn resolve_backend(data_dir: std::path::PathBuf) -> anyhow::Result<AppState> {
+    if let Some(raw) = std::env::var_os(ATTACH_ENV) {
+        let raw = raw.to_string_lossy().to_string();
+        if raw.trim().is_empty() {
+            anyhow::bail!("{ATTACH_ENV} is set but empty");
+        }
+        let path = std::path::PathBuf::from(raw.trim());
+        let (dir, socket) = if names_control_endpoint(raw.trim()) {
+            (None, Some(path))
+        } else {
+            (Some(path), None)
+        };
+        let status = match probe_daemon(dir.as_deref(), socket.as_deref()) {
+            Ok(status) => Some(require_attach_api(status)?),
+            Err(e) => {
+                warn!("[Startup] {ATTACH_ENV} daemon is not answering yet ({e}); attaching anyway");
+                None
+            }
+        };
+        return AppState::attach(dir.as_deref(), socket.as_deref(), status.as_ref())
+            .map_err(|e| anyhow::anyhow!("cannot attach to the McpMux daemon: {e}"));
+    }
+
+    if let Ok(status) = probe_daemon(Some(&data_dir), None) {
+        let status = require_attach_api(status)?;
+        return AppState::attach(Some(&data_dir), None, Some(&status));
+    }
+
+    match AppState::new(data_dir.clone()) {
+        Ok(state) => Ok(state),
+        Err(local_err) if is_lock_held(&local_err) => {
+            info!(
+                error = %local_err,
+                "[Startup] The data directory is locked — looking for a daemon to attach to"
+            );
+            match probe_daemon(Some(&data_dir), None) {
+                Ok(status) => {
+                    let status = require_attach_api(status)?;
+                    AppState::attach(Some(&data_dir), None, Some(&status))
+                }
+                Err(probe_err) => Err(anyhow::anyhow!(
+                    "{local_err}, and no McpMux daemon answers on its control socket \
+                     ({probe_err})"
+                )),
+            }
+        }
+        Err(local_err) => Err(local_err),
+    }
+}
+
+/// Whether the local backend failed only because another process holds the
+/// data-directory lock.
+fn is_lock_held(err: &anyhow::Error) -> bool {
+    err.chain().any(|cause| {
+        cause
+            .downcast_ref::<mcpmux_runtime::RuntimeError>()
+            .is_some_and(mcpmux_runtime::RuntimeError::is_lock_held)
+    })
+}
+
+/// Ask the daemon behind `data_dir` / `socket` for its status.
+fn probe_daemon(
+    data_dir: Option<&std::path::Path>,
+    socket: Option<&std::path::Path>,
+) -> anyhow::Result<mcpmux_control::DaemonStatus> {
+    tauri::async_runtime::block_on(async {
+        tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            let mut client =
+                mcpmux_control_client::ControlClient::connect(data_dir, socket).await?;
+            client
+                .call_typed::<mcpmux_control::DaemonStatus>(
+                    mcpmux_control::Method::Status,
+                    serde_json::json!({}),
+                )
+                .await
+        })
+        .await
+        .map_err(|_| anyhow::anyhow!("the daemon did not answer within 3s"))?
+    })
+}
+
+/// Refuse a daemon that predates the management methods this app calls.
+fn require_attach_api(
+    status: mcpmux_control::DaemonStatus,
+) -> anyhow::Result<mcpmux_control::DaemonStatus> {
+    if status.attach_api < mcpmux_control::ATTACH_API_VERSION {
+        anyhow::bail!(
+            "the running McpMux daemon (mcpmuxd {}, pid {}) is too old for this app to \
+             attach to. Update mcpmuxd, or stop it to let the app own the data directory.",
+            status.version,
+            status.pid
+        );
+    }
+    Ok(status)
 }
 
 /// Tell the user why McpMux can't start — a window that never appears
@@ -271,11 +403,13 @@ pub fn run() {
             // The runtime takes ownership of the path; nothing else needs it.
             let data_dir = get_app_data_dir();
 
-            // Create and manage application state.
-            // AppState::new delegates the environment-neutral bootstrap
-            // (lock + key + DB + repos) to mcpmux_runtime, so the desktop
-            // only retains Tauri-specific wiring on top.
-            let state = match AppState::new(data_dir) {
+            // Decide the backend: attach to a running daemon when one is
+            // there, otherwise own the data directory.
+            //
+            // The daemon holds an exclusive lock on its data directory, so
+            // the two modes are mutually exclusive by construction: when the
+            // daemon owns it, the app must not open the database.
+            let state = match resolve_backend(data_dir.clone()) {
                 Ok(state) => state,
                 Err(e) => {
                     error!("Failed to initialize application state: {}", e);
@@ -284,7 +418,25 @@ pub fn run() {
                 }
             };
 
+            let attached = state.is_attached();
+            if attached {
+                info!("[Startup] Attached to a running McpMux daemon");
+            } else {
+                info!("[Startup] Owning the data directory at {:?}", data_dir);
+            }
+
             app.manage(state);
+
+            // In the attached mode the daemon owns the state and is also the
+            // one that emits the domain events. Subscribe to its event
+            // stream so a change made anywhere — the GUI, the CLI, another
+            // client — reaches this window.
+            {
+                let app_state: tauri::State<'_, AppState> = app.state();
+                if let Some(client) = app_state.control_client() {
+                    daemon_events::start_daemon_event_bridge(app.handle(), client.clone());
+                }
+            }
 
             // Backfill the auto-seeded Default FeatureSet for any space that
             // predates the seeding code path. Runs once per app boot; idempotent.
@@ -292,15 +444,19 @@ pub fn run() {
             // Must run inside an async context (the repo uses tokio locks
             // internally) — the setup closure runs before the user-facing
             // tokio runtime starts, so we use Tauri's own runtime here.
-            {
+            //
+            // The repositories are trait objects, so the same code works
+            // whether the app owns the database or talks to a daemon.
+            // Attached, the daemon backfills at its own startup, and these
+            // calls would go over the socket and block the window on a busy
+            // daemon.
+            if !app.state::<AppState>().is_attached() {
                 let app_state_for_backfill: tauri::State<'_, AppState> = app.state();
                 // We can't borrow `app_state_for_backfill` across the await
                 // inside block_on, so snapshot the two repo handles we need.
                 let fs_repo = app_state_for_backfill.feature_set_repository.clone();
-                let db_for_backfill = app_state_for_backfill.database();
+                let space_repo = app_state_for_backfill.space_repository.clone();
                 tauri::async_runtime::block_on(async move {
-                    use mcpmux_core::SpaceRepository;
-                    let space_repo = mcpmux_storage::SqliteSpaceRepository::new(db_for_backfill);
                     let spaces = space_repo.list().await.unwrap_or_default();
                     for s in &spaces {
                         if let Err(e) =
@@ -323,7 +479,7 @@ pub fn run() {
 
             // Create event bus and ServerAppService
             let app_state: tauri::State<'_, AppState> = app.state();
-            let event_bus = mcpmux_core::create_shared_event_bus();
+            let event_bus = app_state.event_bus();
             let event_sender = event_bus.sender();
 
             let server_app_service = mcpmux_core::ServerAppService::new(
@@ -333,13 +489,16 @@ pub fn run() {
                 event_sender,
             )
             .with_credential_profile_repo(app_state.credential_profile_repository.clone())
-            .with_outbound_oauth_repo(app_state.runtime().repositories.backend_oauth.clone());
+            .with_outbound_oauth_repo(app_state.outbound_oauth_repository.clone());
 
             let managed_app_service = Arc::new(RwLock::new(Some(server_app_service)));
             app.manage(managed_app_service);
 
             // Create gateway state and auto-start gateway
-            let gateway_state = Arc::new(RwLock::new(GatewayAppState::default()));
+            let gateway_state = Arc::new(RwLock::new(GatewayAppState {
+                managed_by_daemon: app_state.is_attached(),
+                ..GatewayAppState::default()
+            }));
 
             // Create server manager state (will be initialized when gateway starts)
             let server_manager_state = Arc::new(RwLock::new(ServerManagerState::default()));
@@ -348,8 +507,11 @@ pub fn run() {
             // Clone the runtime out so the `'static` async block can carry
             // it without borrowing from `app`'s lifetime. Same for the
             // other Tauri-owned handles it needs.
-            let runtime = app_state.runtime().clone();
-            let port_service = app_state.gateway_port_service.clone();
+            //
+            // In the attached mode there is no runtime: the daemon owns the
+            // database, the lock and the gateway. The desktop only drives it.
+            let runtime = app_state.runtime().cloned();
+            let port_service = app_state.gateway_port_service().clone();
             let settings_repo = app_state.settings_repository.clone();
 
             // Auto-start gateway on app launch
@@ -357,6 +519,14 @@ pub fn run() {
             let sm_state_clone = server_manager_state.clone();
             let app_handle_for_sm = app.handle().clone();
             tauri::async_runtime::spawn(async move {
+                // In the attached mode the daemon runs the gateway. Starting
+                // a second one here would fight it for the port and split
+                // the server registry the clients see.
+                let Some(runtime) = runtime else {
+                    info!("[Gateway] Attached to a daemon — the daemon owns the gateway");
+                    return;
+                };
+
                 // Check if auto-start is enabled
                 if !port_service.get_auto_start().await {
                     info!("[Gateway] Auto-start disabled, skipping");
@@ -540,7 +710,7 @@ pub fn run() {
                 let app_state: tauri::State<'_, AppState> = app.state();
                 let spaces_dir = app_state.spaces_dir().to_path_buf();
                 let installed_repo = app_state.installed_server_repository.clone();
-                let space_repo = app_state.runtime().repositories.space.clone();
+                let space_repo = app_state.space_repository.clone();
                 let app_handle_for_watcher = app.handle().clone();
 
                 // Use the well-known default space UUID
@@ -584,7 +754,9 @@ pub fn run() {
 
             // Start periodic log cleanup task
             {
-                let log_manager = app_state.server_log_manager.clone();
+                // The manager is read again on every run: attached, it follows
+                // the daemon's log directory, which may change after startup.
+                let app_handle_for_cleanup = app.handle().clone();
                 let settings_repo_for_cleanup = app_state.settings_repository.clone();
 
                 tauri::async_runtime::spawn(async move {
@@ -599,6 +771,8 @@ pub fn run() {
                             "[LogCleanup] Running startup cleanup (retention: {} days)",
                             retention_days
                         );
+                        let log_manager =
+                            app_handle_for_cleanup.state::<AppState>().server_log_manager();
                         match log_manager.cleanup_logs_older_than(retention_days).await {
                             Ok(n) if n > 0 => {
                                 info!("[LogCleanup] Startup cleanup removed {} file(s)", n)
@@ -617,6 +791,8 @@ pub fn run() {
                         interval.tick().await;
                         let days = settings.get_log_retention_days().await;
                         if days > 0 {
+                            let log_manager =
+                                app_handle_for_cleanup.state::<AppState>().server_log_manager();
                             match log_manager.cleanup_logs_older_than(days).await {
                                 Ok(n) if n > 0 => {
                                     info!("[LogCleanup] Periodic cleanup removed {} file(s)", n)
@@ -964,6 +1140,11 @@ pub fn run() {
             commands::start_gateway,
             commands::stop_gateway,
             commands::restart_gateway,
+            // McpMux service (daemon) control
+            commands::service_status,
+            commands::service_start,
+            commands::service_stop,
+            commands::service_restart,
             commands::generate_gateway_config,
             commands::connect_server,
             commands::disconnect_server,
@@ -1047,4 +1228,21 @@ pub fn run() {
                 }
             }
         });
+}
+
+#[cfg(test)]
+mod attach_env_tests {
+    use super::names_control_endpoint;
+
+    #[test]
+    fn sockets_and_windows_pipes_name_the_endpoint() {
+        assert!(names_control_endpoint("/run/user/1000/mcpmux/control.sock"));
+        assert!(names_control_endpoint(r"\\.\pipe\mcpmux-0123456789abcdef"));
+        assert!(names_control_endpoint(r"\\.\PIPE\mcpmux-0123456789abcdef"));
+        assert!(names_control_endpoint("//./pipe/mcpmux-0123456789abcdef"));
+        assert!(!names_control_endpoint("/home/me/.local/share/mcpmux"));
+        assert!(!names_control_endpoint(
+            r"C:\Users\me\AppData\Roaming\mcpmux"
+        ));
+    }
 }

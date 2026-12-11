@@ -114,11 +114,14 @@ impl SpaceFileWatcher {
     {
         let debounce_duration = Duration::from_millis(500);
         let mut pending: HashMap<PathBuf, Instant> = HashMap::new();
+        // Failed syncs of each file so far, for the retry backoff.
+        let mut attempts: HashMap<PathBuf, u32> = HashMap::new();
 
         loop {
             tokio::select! {
                 // Receive new file change events
                 Some(path) = rx.recv() => {
+                    attempts.remove(&path);
                     pending.insert(path, Instant::now());
                 }
                 // Check for debounced events
@@ -126,7 +129,7 @@ impl SpaceFileWatcher {
                     let now = Instant::now();
                     let ready: Vec<PathBuf> = pending
                         .iter()
-                        .filter(|(_, time)| now.duration_since(**time) >= debounce_duration)
+                        .filter(|(_, time)| now.saturating_duration_since(**time) >= debounce_duration)
                         .map(|(path, _)| path.clone())
                         .collect();
 
@@ -140,8 +143,17 @@ impl SpaceFileWatcher {
                             Some(id) => {
                                 // A file named after a Space that doesn't exist
                                 // would install servers into no Space.
+                                // A lookup that fails (the daemon this app is
+                                // attached to restarting, say) is not "no such
+                                // Space": try again, or the edit is lost.
                                 let exists = match uuid::Uuid::parse_str(&id) {
-                                    Ok(uuid) => matches!(space_repo.get(&uuid).await, Ok(Some(_))),
+                                    Ok(uuid) => match space_repo.get(&uuid).await {
+                                        Ok(found) => found.is_some(),
+                                        Err(e) => {
+                                            retry_sync(&mut pending, &mut attempts, path, &e);
+                                            continue;
+                                        }
+                                    },
                                     Err(_) => false,
                                 };
                                 if !exists {
@@ -165,8 +177,7 @@ impl SpaceFileWatcher {
                             Some(dir) => match mcpmux_core::lock_space_files(dir).await {
                                 Ok(lock) => Some(lock),
                                 Err(e) => {
-                                    warn!("Cannot lock {:?} to sync it, retrying: {}", path, e);
-                                    pending.insert(path.clone(), Instant::now());
+                                    retry_sync(&mut pending, &mut attempts, path.clone(), &e);
                                     continue;
                                 }
                             },
@@ -177,6 +188,7 @@ impl SpaceFileWatcher {
 
                         match sync_service.sync_from_file(space_id, &path).await {
                             Ok(result) => {
+                                attempts.remove(&path);
                                 if result.has_changes() {
                                     info!(
                                         "Sync complete: {} added, {} updated, {} removed",
@@ -194,7 +206,9 @@ impl SpaceFileWatcher {
                                 }
                             }
                             Err(e) => {
-                                error!("Sync failed for {:?}: {}", path, e);
+                                // Attached, the daemon may be restarting: no
+                                // one else syncs this file, so try again.
+                                retry_sync(&mut pending, &mut attempts, path.clone(), &e);
                             }
                         }
                     }
@@ -208,6 +222,38 @@ impl SpaceFileWatcher {
     pub fn spaces_dir(&self) -> &Path {
         &self.spaces_dir
     }
+}
+
+/// How many times a failed sync of one file is retried before giving up.
+const MAX_SYNC_RETRIES: u32 = 8;
+
+/// Schedule another sync of `path` after a failure, backing off (2 s, 4 s,
+/// ... up to 30 s; about two and a half minutes in all), or give up.
+fn retry_sync(
+    pending: &mut HashMap<PathBuf, Instant>,
+    attempts: &mut HashMap<PathBuf, u32>,
+    path: PathBuf,
+    error: &dyn std::fmt::Display,
+) {
+    let n = attempts.entry(path.clone()).or_insert(0);
+    *n += 1;
+    if *n > MAX_SYNC_RETRIES {
+        error!(
+            "Sync failed for {:?}, giving up after {} attempts (edit the file again to retry): {}",
+            path, MAX_SYNC_RETRIES, error
+        );
+        attempts.remove(&path);
+        return;
+    }
+    let delay = Duration::from_secs((1u64 << *n).min(30));
+    warn!(
+        "Sync failed for {:?}, retrying in {}s: {}",
+        path,
+        delay.as_secs(),
+        error
+    );
+    // The debounce counts from this instant, so a later one delays the retry.
+    pending.insert(path, Instant::now() + delay);
 }
 
 /// Builder for SpaceFileWatcher with fluent API

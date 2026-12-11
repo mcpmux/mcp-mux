@@ -483,7 +483,6 @@ mod imp {
 }
 
 /// The `--data-dir` a daemon command line names, if any.
-#[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
 fn data_dir_arg(words: &[String]) -> Option<PathBuf> {
     let mut words = words.iter();
     while let Some(word) = words.next() {
@@ -882,9 +881,6 @@ mod imp {
         if use_unit(process, data_dir) {
             return unit_command("restart");
         }
-        // This app relaunches the daemon itself: refuse before stopping it if
-        // the new one would not be reachable.
-        spawn_check?;
         // Relaunch the daemon the way it was started. The old one must have
         // exited and released the data-dir lock first, or the new one exits
         // at once.
@@ -892,6 +888,13 @@ mod imp {
             Some(pid) => Some(command_line(pid).ok_or_else(|| super::launch_unknown(pid))?),
             None => None,
         };
+        // A relaunch with the old command line, environment and directory
+        // listens where the old daemon did. Only a daemon this app starts
+        // for its data directory may not: refuse that before stopping
+        // anything.
+        if original.is_none() {
+            spawn_check?;
+        }
         stop(None, process)?;
         match original {
             Some(launch) => spawn(&launch),
@@ -1081,14 +1084,22 @@ mod imp {
         process: DaemonProcess,
         spawn_check: Result<(), String>,
     ) -> Result<(), String> {
-        // Refuse before stopping the daemon if its replacement would not be
-        // reachable. The old one must be gone before the new one takes the
-        // lock.
-        spawn_check.clone()?;
         let original = match process.target()? {
             Some(pid) => Some(command_line(pid).ok_or_else(|| super::launch_unknown(pid))?),
             None => None,
         };
+        // Refuse before stopping the daemon if its replacement would not be
+        // reachable. A relaunch with the old command line listens where the
+        // old daemon did when that line names its data directory (the pipe
+        // is named after it); otherwise the data directory, and the pipe,
+        // come from this app's environment. The old one must be gone before
+        // the new one takes the lock.
+        let names_data_dir = original
+            .as_ref()
+            .is_some_and(|(_, args)| super::data_dir_arg(&super::windows_words(args)).is_some());
+        if !names_data_dir {
+            spawn_check.clone()?;
+        }
         // Windows does not tell another process's working directory, so a
         // relative path could not be resolved as the daemon resolved it.
         if let Some((flag, value)) = original
@@ -1151,8 +1162,37 @@ const DAEMON_ENV: &[&str] = &[
 /// value is relative, as `(flag, value)`.
 #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
 fn relative_path_flag(args: &str) -> Option<(&'static str, String)> {
-    // Split as Windows does for the common cases: whitespace outside double
-    // quotes separates; the quotes themselves are dropped.
+    let words = windows_words(args);
+    let absolute = |p: &str| {
+        let b = p.as_bytes();
+        p.starts_with(r"\\")
+            || p.starts_with("//")
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'\\' | b'/'))
+    };
+    for (i, w) in words.iter().enumerate() {
+        for flag in ["--data-dir", "--log-dir"] {
+            let value = if w == flag {
+                words.get(i + 1).cloned()
+            } else {
+                w.strip_prefix(flag)
+                    .and_then(|rest| rest.strip_prefix('='))
+                    .map(str::to_string)
+            };
+            if let Some(value) = value.filter(|v| !absolute(v)) {
+                return Some((flag, value));
+            }
+        }
+    }
+    None
+}
+
+/// A Windows argument string split as Windows does for the common cases:
+/// whitespace outside double quotes separates; the quotes are dropped.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn windows_words(args: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
     let mut quoted = false;
@@ -1178,30 +1218,7 @@ fn relative_path_flag(args: &str) -> Option<(&'static str, String)> {
     if any {
         words.push(word);
     }
-    let absolute = |p: &str| {
-        let b = p.as_bytes();
-        p.starts_with(r"\\")
-            || p.starts_with("//")
-            || (b.len() >= 3
-                && b[0].is_ascii_alphabetic()
-                && b[1] == b':'
-                && matches!(b[2], b'\\' | b'/'))
-    };
-    for (i, w) in words.iter().enumerate() {
-        for flag in ["--data-dir", "--log-dir"] {
-            let value = if w == flag {
-                words.get(i + 1).cloned()
-            } else {
-                w.strip_prefix(flag)
-                    .and_then(|rest| rest.strip_prefix('='))
-                    .map(str::to_string)
-            };
-            if let Some(value) = value.filter(|v| !absolute(v)) {
-                return Some((flag, value));
-            }
-        }
-    }
-    None
+    words
 }
 
 /// The arguments part of a Windows command line: what follows the program,
@@ -1295,8 +1312,19 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 mod tests {
     use super::{
         arguments_of, cmdline_args, data_dir_arg, job_is_running, job_pid, relative_path_flag,
-        same_dir, systemd_words,
+        same_dir, systemd_words, windows_words,
     };
+
+    #[test]
+    fn a_windows_command_line_names_its_data_dir() {
+        assert_eq!(
+            data_dir_arg(&windows_words(
+                r#"--data-dir "C:\Users\a b\mm" --port 45818"#
+            )),
+            Some(std::path::PathBuf::from(r"C:\Users\a b\mm"))
+        );
+        assert_eq!(data_dir_arg(&windows_words("--port 45818")), None);
+    }
 
     #[test]
     fn systemd_exec_start_is_unquoted_as_systemd_does() {

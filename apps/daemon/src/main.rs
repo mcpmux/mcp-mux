@@ -221,6 +221,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
     // daemon on the same data dir) is fatal rather than silent.
     let gateway_events =
         mcpmux_core::EventSender::from_broadcast(gateway_state.read().await.domain_event_sender());
+    // Placeholders for redacted argument overrides stay valid across restarts.
+    control::handlers::init_args_tag_key(&runtime.data_dir);
     let control_state = std::sync::Arc::new(control::ControlState {
         runtime: runtime.clone(),
         gateway_state: gateway_state.clone(),

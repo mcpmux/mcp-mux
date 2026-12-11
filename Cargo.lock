@@ -3184,6 +3184,7 @@ dependencies = [
  "mcpmux-runtime",
  "mcpmux-storage",
  "reqwest 0.13.2",
+ "ring",
  "serde",
  "serde_json",
  "tempfile",

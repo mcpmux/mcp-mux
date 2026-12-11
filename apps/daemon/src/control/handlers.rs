@@ -2031,6 +2031,10 @@ async fn servers_create(
     if let Some(ref bak) = backup {
         let _ = std::fs::remove_file(bak);
     }
+    // The file and its rows are done: release the Space files before a
+    // connect that can take minutes, or every other edit (an attached
+    // desktop's included) waits on it.
+    drop(_space_guard);
 
     state.runtime.server_discovery.reload_user_spaces().await;
     state.emit(DomainEvent::ServerInstalled {
@@ -2182,14 +2186,83 @@ fn redact_server_secrets(mut server: mcpmux_core::InstalledServer) -> mcpmux_cor
     server
 }
 
-/// A tag of a stored argument list, keyed with a secret drawn when the
-/// daemon starts: it tells whether the list changed since a read, without
-/// letting anyone outside the daemon test guesses against it.
+/// The key [`args_tag`] is keyed with.
+static ARGS_TAG_KEY: std::sync::OnceLock<ring::hmac::Key> = std::sync::OnceLock::new();
+
+/// Key [`args_tag`] with the key kept in `<data_dir>/redaction.key`, created
+/// on first use, so placeholders read before a daemon restart still match
+/// after it. Without it (unwritable data directory, tests) the key is drawn
+/// per process, and a restart only makes old placeholders stale.
+pub fn init_args_tag_key(data_dir: &std::path::Path) {
+    match load_or_create_tag_key(&data_dir.join("redaction.key")) {
+        Ok(key) => {
+            let _ = ARGS_TAG_KEY.set(ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key));
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "cannot keep the redaction key; placeholders go stale on restart")
+        }
+    }
+}
+
+fn load_or_create_tag_key(path: &std::path::Path) -> std::io::Result<[u8; 32]> {
+    use ring::rand::SecureRandom;
+    use std::io::Write;
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            if let Ok(key) = <[u8; 32]>::try_from(bytes.as_slice()) {
+                return Ok(key);
+            }
+            // Not a key this daemon wrote: replace it.
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    let mut key = [0u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut key)
+        .map_err(|_| std::io::Error::other("no system randomness"))?;
+    let tmp = path.with_extension(format!("key.tmp.{}", Uuid::new_v4()));
+    {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&key)?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })?;
+    Ok(key)
+}
+
+/// A tag of a stored argument list, keyed with a secret only the daemon
+/// holds: it tells whether the list changed since a read, without letting
+/// anyone outside the daemon test guesses against it.
 fn args_tag(args: &[String]) -> String {
-    use std::hash::BuildHasher;
-    static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
-        std::sync::OnceLock::new();
-    format!("{:016x}", KEY.get_or_init(Default::default).hash_one(args))
+    let key = ARGS_TAG_KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        use ring::rand::SecureRandom;
+        ring::rand::SystemRandom::new()
+            .fill(&mut key)
+            .expect("system randomness");
+        ring::hmac::Key::new(ring::hmac::HMAC_SHA256, &key)
+    });
+    let mut context = ring::hmac::Context::with_key(key);
+    for arg in args {
+        // Length-prefixed, so ["ab", "c"] and ["a", "bc"] differ.
+        context.update(&(arg.len() as u64).to_le_bytes());
+        context.update(arg.as_bytes());
+    }
+    let tag = context.sign();
+    tag.as_ref()[..8]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
 }
 
 /// [`restore_redacted`] for argument overrides, whose placeholders carry the
@@ -4904,6 +4977,33 @@ mod custom_server_validation_tests {
 #[cfg(test)]
 mod redaction_tests {
     use super::*;
+
+    #[test]
+    fn the_tag_key_is_kept_across_restarts() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("redaction.key");
+        let first = load_or_create_tag_key(&path).unwrap();
+        assert_eq!(load_or_create_tag_key(&path).unwrap(), first);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // Anything that is not a key is replaced.
+        std::fs::write(&path, b"short").unwrap();
+        let replaced = load_or_create_tag_key(&path).unwrap();
+        assert_ne!(replaced, first);
+        assert_eq!(load_or_create_tag_key(&path).unwrap(), replaced);
+    }
+
+    #[test]
+    fn args_tags_tell_lists_apart() {
+        let tag = |v: &[&str]| args_tag(&v.iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(tag(&["a", "b"]), tag(&["a", "b"]));
+        assert_ne!(tag(&["ab", "c"]), tag(&["a", "bc"]));
+        assert_eq!(tag(&["x"]).len(), 16);
+    }
 
     fn server_with_inputs() -> mcpmux_core::InstalledServer {
         let definition: mcpmux_core::ServerDefinition = serde_json::from_value(json!({

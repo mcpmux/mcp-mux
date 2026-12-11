@@ -1402,6 +1402,11 @@ pub struct DaemonStatus {
     /// apply until the daemon is started without it.
     #[serde(default)]
     pub port_pinned: bool,
+    /// The server registry the daemon reads (`--registry-url`,
+    /// `MCPMUX_REGISTRY_URL`, or the default), so an attached client browses
+    /// and installs from the same catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_url: Option<String>,
 }
 
 /// Level of the management surface a desktop app needs to attach to a daemon.

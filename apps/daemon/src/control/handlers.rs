@@ -435,6 +435,7 @@ async fn status(state: &ControlState) -> Result<serde_json::Value, ApiError> {
         attach_api: mcpmux_control::ATTACH_API_VERSION,
         public_base_url,
         port_pinned: state.port_pinned,
+        registry_url: Some(state.runtime.config.registry_url.clone()),
     };
     Ok(serde_json::to_value(status).expect("DaemonStatus is serializable"))
 }

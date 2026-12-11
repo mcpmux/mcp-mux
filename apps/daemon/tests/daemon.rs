@@ -1042,6 +1042,31 @@ async fn control_socket_streams_events_after_subscribe_ack() {
 }
 
 #[tokio::test]
+async fn status_reports_the_registry_the_daemon_reads() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let runtime_dir = tempfile::tempdir().unwrap();
+    let (mut child, _port) = spawn_daemon_with(
+        data_dir.path(),
+        runtime_dir.path(),
+        &["--registry-url", "http://registry.invalid"],
+    )
+    .await;
+    let socket = socket_path(runtime_dir.path(), data_dir.path());
+
+    // An attached desktop browses and installs from this catalog.
+    let status = call(&socket, &request("st", "status")).await;
+    assert_eq!(
+        status.data.unwrap()["registry_url"],
+        "http://registry.invalid"
+    );
+
+    unsafe {
+        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+    }
+    let _ = child.wait();
+}
+
+#[tokio::test]
 async fn logs_clear_deletes_a_servers_logs_through_the_daemon() {
     let data_dir = tempfile::tempdir().unwrap();
     let runtime_dir = tempfile::tempdir().unwrap();

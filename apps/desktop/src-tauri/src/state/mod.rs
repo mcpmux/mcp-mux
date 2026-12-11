@@ -200,15 +200,20 @@ impl AppState {
         // The read-only caches stay local: they hold no database state, and
         // the app reads the same registry and the same log files the daemon
         // writes. Discovery is wired the way the runtime wires it, so the
-        // registry (and `MCPMUX_REGISTRY_URL`) and its settings apply here too.
+        // registry and its settings apply here too. The registry is the one
+        // the daemon reports (its `--registry-url` may differ from this
+        // app's environment); with no daemon answering at startup, it is
+        // `MCPMUX_REGISTRY_URL` or the default, as the daemon's would be.
         let server_discovery = Arc::new(
             mcpmux_core::service::ServerDiscoveryService::new(
                 resolved_data_dir.clone(),
                 spaces_dir.clone(),
             )
             .with_registry_api(
-                std::env::var("MCPMUX_REGISTRY_URL")
-                    .unwrap_or_else(|_| mcpmux_runtime::DEFAULT_REGISTRY_URL.to_string()),
+                status
+                    .and_then(|s| s.registry_url.clone())
+                    .or_else(|| std::env::var("MCPMUX_REGISTRY_URL").ok())
+                    .unwrap_or_else(|| mcpmux_runtime::DEFAULT_REGISTRY_URL.to_string()),
             )
             .with_settings_service(Arc::new(
                 mcpmux_core::service::AppSettingsService::new(settings_repository.clone()),

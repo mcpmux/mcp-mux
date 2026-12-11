@@ -634,6 +634,12 @@ impl ServerAppService {
         let space_config_path = crate::get_space_config_path(spaces_dir, &space_id_str)
             .map_err(|e| anyhow!("Invalid space id: {e}"))?;
 
+        // The row update and the file edit both happen under the lock other
+        // processes edit and sync the file with: a sync between them would
+        // find the entry with no UserConfig row and try to install it again,
+        // and a lock that times out must fail before the row changes.
+        let _files = crate::lock_space_files(spaces_dir).await?;
+
         // 1. Update SQLite FIRST so that if the file watcher triggers as soon as
         //    we edit `<space_id>.json`, the row is already `PrivateLibrary` and
         //    will not be uninstalled by `UserSpaceSyncService`.
@@ -659,9 +665,7 @@ impl ServerAppService {
             None
         };
 
-        // 2. Remove the old UserConfig entry from `<space_id>.json` atomically,
-        //    under the lock other processes edit it with.
-        let _files = crate::lock_space_files(spaces_dir).await?;
+        // 2. Remove the old UserConfig entry from `<space_id>.json` atomically.
         if space_config_path.is_file() {
             let mut doc = read_space_config_doc(&space_config_path)?;
             if let Some(servers_map) = doc.get_mut("mcpServers").and_then(|v| v.as_object_mut()) {

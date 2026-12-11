@@ -54,7 +54,8 @@ pub fn get_space_config_path(spaces_dir: &Path, space_id: &str) -> Result<PathBu
 /// [`lock_space_files`].
 #[must_use = "the lock is released when this is dropped"]
 pub struct SpaceFilesLock {
-    _file: std::fs::File,
+    /// `None` where the filesystem cannot lock (see [`lock_space_files`]).
+    _file: Option<std::fs::File>,
 }
 
 /// How long [`lock_space_files`] waits for another holder: less than a
@@ -74,20 +75,39 @@ const SPACE_FILES_LOCK_WAIT: std::time::Duration = std::time::Duration::from_sec
 /// It is an advisory lock (`flock`, `LockFileEx` on Windows) on
 /// `<spaces_dir>/.space-files.lock`. Each call opens its own handle, so two
 /// calls conflict within one process too: never take it twice on one path.
+///
+/// The only error is another holder keeping it past the wait
+/// (`ErrorKind::TimedOut`). Where it cannot be taken at all (a read-only
+/// directory, a filesystem without locks), edits go ahead unlocked, as they
+/// did before there was a lock, with a warning.
 pub async fn lock_space_files(spaces_dir: &Path) -> std::io::Result<SpaceFilesLock> {
     use fs2::FileExt;
-    std::fs::create_dir_all(spaces_dir)?;
     let path = spaces_dir.join(".space-files.lock");
-    let file = std::fs::OpenOptions::new()
+    let unlocked = |e: std::io::Error| {
+        tracing::warn!(
+            path = %path.display(),
+            error = %e,
+            "cannot lock the Space config files; editing them unlocked"
+        );
+        Ok(SpaceFilesLock { _file: None })
+    };
+    if let Err(e) = std::fs::create_dir_all(spaces_dir) {
+        return unlocked(e);
+    }
+    let file = match std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .read(true)
         .write(true)
-        .open(&path)?;
+        .open(&path)
+    {
+        Ok(file) => file,
+        Err(e) => return unlocked(e),
+    };
     let deadline = tokio::time::Instant::now() + SPACE_FILES_LOCK_WAIT;
     loop {
         match file.try_lock_exclusive() {
-            Ok(()) => return Ok(SpaceFilesLock { _file: file }),
+            Ok(()) => return Ok(SpaceFilesLock { _file: Some(file) }),
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock
                     || e.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
@@ -104,7 +124,8 @@ pub async fn lock_space_files(spaces_dir: &Path) -> std::io::Result<SpaceFilesLo
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
             }
-            Err(e) => return Err(e),
+            // ENOLCK, EOPNOTSUPP and the like: this filesystem cannot lock.
+            Err(e) => return unlocked(e),
         }
     }
 }
@@ -127,5 +148,14 @@ mod space_files_lock_tests {
             .expect("the waiter never got the lock")
             .unwrap()
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_directory_that_cannot_hold_the_lock_is_edited_unlocked() {
+        let dir = tempfile::tempdir().unwrap();
+        let not_a_dir = dir.path().join("file");
+        std::fs::write(&not_a_dir, b"").unwrap();
+        // create_dir_all fails under a regular file: no lock, and no error.
+        let _unlocked = lock_space_files(&not_a_dir.join("spaces")).await.unwrap();
     }
 }

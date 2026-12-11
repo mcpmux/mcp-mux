@@ -151,36 +151,19 @@ impl ServerAppService {
         if let InstallationSource::UserConfig { file_path } = &server.source {
             // The Space files live in one directory; another process may be
             // editing this one (see `lock_space_files`), so the edit holds
-            // the lock. Busy: fail before anything is removed, and let the
-            // user retry. Not lockable at all (a read-only directory): the
-            // file cannot be edited either, so the row goes with a warning,
-            // as a failed edit always did. A missing file needs no lock.
+            // the lock. Busy past the wait: fail before anything is removed,
+            // and let the user retry. A missing file needs no lock (and no
+            // directory is created for one).
             let locked = match file_path.parent().filter(|_| file_path.exists()) {
-                Some(dir) => match crate::lock_space_files(dir).await {
-                    Ok(lock) => Some(lock),
-                    Err(e) if e.kind() == std::io::ErrorKind::TimedOut => {
-                        return Err(anyhow!(
-                            "cannot remove {server_id} from {} now: {e}",
-                            file_path.display()
-                        ));
-                    }
-                    Err(e) => {
-                        warn!(
-                            server_id = server_id,
-                            file = %file_path.display(),
-                            error = %e,
-                            "Cannot lock the config file; leaving it unchanged"
-                        );
-                        None
-                    }
-                },
+                Some(dir) => Some(crate::lock_space_files(dir).await.map_err(|e| {
+                    anyhow!(
+                        "cannot remove {server_id} from {} now: {e}",
+                        file_path.display()
+                    )
+                })?),
                 None => None,
             };
-            let edit = if locked.is_some() || !file_path.exists() {
-                Self::remove_from_config_file(file_path, server_id)
-            } else {
-                Err(anyhow!("the config file could not be locked"))
-            };
+            let edit = Self::remove_from_config_file(file_path, server_id);
             drop(locked);
             if let Err(e) = edit {
                 warn!(

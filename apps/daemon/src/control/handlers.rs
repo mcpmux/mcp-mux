@@ -2532,10 +2532,32 @@ async fn servers_remove(
     state.server_manager.set_disconnected(&key).await;
     mark_unavailable(state, space, &p.server_id).await;
 
-    state
+    if let Err(e) = state
         .server_app_service()
         .uninstall(space, &p.server_id)
-        .await?;
+        .await
+    {
+        // Refused before removing anything (its Space file was busy): bring
+        // back what was torn down above, or an enabled server stays stopped.
+        let still = state
+            .runtime
+            .repositories
+            .installed_server
+            .get_by_server_id(&space.to_string(), &p.server_id)
+            .await
+            .ok()
+            .flatten();
+        if let Some(still) = still.filter(|s| s.enabled) {
+            if let Err(reconnect) = enable_and_connect_server(state, space, &still).await {
+                tracing::warn!(
+                    server_id = %p.server_id,
+                    error = %reconnect.message,
+                    "could not reconnect a server whose removal failed"
+                );
+            }
+        }
+        return Err(e.into());
+    }
     if installed.is_from_user_config() {
         state.runtime.server_discovery.reload_user_spaces().await;
     }

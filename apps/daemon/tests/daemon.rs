@@ -959,6 +959,30 @@ async fn control_socket_streams_events_after_subscribe_ack() {
         assert!(response.ok, "{method} failed: {:?}", response.error);
     }
 
+    // servers.disable reports it, so an attached desktop's toggle follows.
+    send(
+        &mut other_write,
+        &mut other_reader,
+        "c2b",
+        "servers.disable",
+        serde_json::json!({
+            "server_id": "saved-server",
+            "space_id": "00000000-0000-0000-0000-000000000001",
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let envelope: EventEnvelope = read_frame(&mut reader).await.unwrap();
+            if let mcpmux_core::DomainEvent::ServerDisabled { server_id, .. } = envelope.event {
+                assert_eq!(server_id, "saved-server");
+                return;
+            }
+        }
+    })
+    .await
+    .expect("did not receive ServerDisabled for servers.disable");
+
     // A row-only removal (the attached space-file sync) stops the server and
     // reports the uninstall: the row is gone, so nothing may keep serving it.
     send(

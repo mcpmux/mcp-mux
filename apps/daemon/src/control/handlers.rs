@@ -2445,6 +2445,12 @@ async fn servers_enable(
     let space = resolve_space(state, p.space_id.as_deref()).await?;
     let installed = find_installed(state, space, &p.server_id).await?;
     let status = enable_and_connect_server(state, space, &installed).await?;
+    // The UI (an attached desktop's included) reloads on this, as for a
+    // `servers.save` that sets the flag.
+    state.emit(DomainEvent::ServerEnabled {
+        space_id: space,
+        server_id: p.server_id.clone(),
+    });
 
     Ok(json!({
         "id": installed.id,
@@ -2482,6 +2488,10 @@ async fn servers_disable(
         .installed_server
         .set_enabled(&installed.id, false)
         .await?;
+    state.emit(DomainEvent::ServerDisabled {
+        space_id: space,
+        server_id: p.server_id.clone(),
+    });
 
     Ok(json!({
         "id": installed.id,

@@ -75,18 +75,25 @@ pub async fn create_space(
     let config_path = state.space_config_path(&space.id.to_string())?;
 
     // Under the lock every Space-file edit holds: the daemon this app may be
-    // attached to could be writing the file this moment.
-    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
-        .await
-        .map_err(|e| e.to_string())?;
-    // Create default config file if it doesn't exist
-    if !config_path.exists() {
-        std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
-            .map_err(|e| format!("Failed to create config file: {}", e))?;
-        info!(
-            "[create_space] Created config file: {}",
-            config_path.display()
-        );
+    // attached to could be writing the file this moment. The Space exists
+    // already, so a busy lock must not fail the command (a retry would make
+    // a second one): the default file is optional, and reading the config
+    // creates it.
+    match mcpmux_core::lock_space_files(state.spaces_dir()).await {
+        Ok(_files) => {
+            if !config_path.exists() {
+                std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
+                    .map_err(|e| format!("Failed to create config file: {}", e))?;
+                info!(
+                    "[create_space] Created config file: {}",
+                    config_path.display()
+                );
+            }
+        }
+        Err(e) => warn!(
+            "[create_space] Skipped the default config file for {}: {}",
+            space.id, e
+        ),
     }
 
     // Emit domain event if gateway is running

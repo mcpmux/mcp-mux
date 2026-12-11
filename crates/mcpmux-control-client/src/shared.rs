@@ -269,6 +269,8 @@ fn call_timeout(method: Method) -> Duration {
         // the definition, one after another.
         | Method::LibrarySave
         | Method::LibraryDelete
+        // Waits for the Space-file lock (up to 20 s) before removing.
+        | Method::ServersRemove
         | Method::ConfigImport
         | Method::Doctor => SLOW_CALL_TIMEOUT,
         _ => CALL_TIMEOUT,

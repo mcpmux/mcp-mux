@@ -57,8 +57,10 @@ pub struct SpaceFilesLock {
     _file: std::fs::File,
 }
 
-/// How long [`lock_space_files`] waits for another holder.
-const SPACE_FILES_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(60);
+/// How long [`lock_space_files`] waits for another holder: less than a
+/// control call's 30 s timeout, so a waiting request fails as "locked"
+/// rather than as a daemon that did not answer.
+const SPACE_FILES_LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 
 /// Lock the Space config files of `spaces_dir` against every other process
 /// and task that takes this lock.

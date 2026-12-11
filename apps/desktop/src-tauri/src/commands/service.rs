@@ -932,7 +932,12 @@ mod imp {
                 None => command.env_remove(name),
             };
         }
+        // The daemon logs to its own files: it must not keep this app's
+        // terminal or output pipe open for as long as it runs.
         command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .status()
             .map(|s| {
                 if s.success() {
@@ -1029,6 +1034,9 @@ mod imp {
             .into_owned();
         std::process::Command::new(&bin)
             .args(["--data-dir", dir.as_str()])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -1073,6 +1081,9 @@ mod imp {
             command.raw_arg(args);
         }
         command
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
             .creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())
@@ -1114,7 +1125,21 @@ mod imp {
         }
         stop(None, process)?;
         match original {
-            Some((exe, args)) => spawn_raw(&exe, &args),
+            Some((exe, args)) => {
+                // Another process's environment cannot be read here, so a
+                // data directory the old daemon took from MCPMUX_DATA_DIR is
+                // named on the new command line: this app's, which the check
+                // above found the attached pipe is named after.
+                let args = match (names_data_dir, data_dir) {
+                    (false, Some(dir)) => format!(
+                        "{} --data-dir {}",
+                        args.trim_end(),
+                        super::quote_windows_arg(&dir.to_string_lossy())
+                    ),
+                    _ => args,
+                };
+                spawn_raw(&exe, args.trim_start())
+            }
             None => start(data_dir, spawn_check),
         }
     }
@@ -1187,6 +1212,15 @@ fn relative_path_flag(args: &str) -> Option<(&'static str, String)> {
         }
     }
     None
+}
+
+/// `value` as one Windows command-line argument: quoted, with the
+/// backslashes before the closing quote doubled (`\"` would read as a
+/// literal quote). A Windows path holds no `"` itself.
+#[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+fn quote_windows_arg(value: &str) -> String {
+    let trailing = value.len() - value.trim_end_matches('\\').len();
+    format!("\"{value}{}\"", "\\".repeat(trailing))
 }
 
 /// A Windows argument string split as Windows does for the common cases:
@@ -1311,9 +1345,16 @@ pub async fn service_restart(app_state: tauri::State<'_, crate::AppState>) -> Re
 #[cfg(test)]
 mod tests {
     use super::{
-        arguments_of, cmdline_args, data_dir_arg, job_is_running, job_pid, relative_path_flag,
-        same_dir, systemd_words, windows_words,
+        arguments_of, cmdline_args, data_dir_arg, job_is_running, job_pid, quote_windows_arg,
+        relative_path_flag, same_dir, systemd_words, windows_words,
     };
+
+    #[test]
+    fn windows_arguments_are_quoted_safely() {
+        assert_eq!(quote_windows_arg(r"D:\mm"), r#""D:\mm""#);
+        assert_eq!(quote_windows_arg(r"D:\"), r#""D:\\""#);
+        assert_eq!(quote_windows_arg(r"C:\a b\\"), r#""C:\a b\\\\""#);
+    }
 
     #[test]
     fn a_windows_command_line_names_its_data_dir() {

@@ -4196,6 +4196,18 @@ async fn apply_profile_change(state: &ControlState, queued: &mcpmux_core::Instal
         });
         return;
     }
+    // Resolving the profile awaited: a disable (or removal) that landed
+    // meanwhile wins, or connecting would turn the server back on.
+    match state
+        .runtime
+        .repositories
+        .installed_server
+        .get(&installed.id)
+        .await
+    {
+        Ok(Some(row)) if row.enabled => {}
+        _ => return,
+    }
     if let Err(e) = enable_and_connect_server(state, space, installed).await {
         warn!(error = %e.message, server_id = %installed.server_id, "[control] reconnect after a credential profile change failed");
     }

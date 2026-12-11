@@ -93,8 +93,11 @@ impl DaemonProcess {
 pub(crate) async fn status(app_state: &AppState) -> ServiceStatus {
     let attached = app_state.is_attached();
     let data_dir = app_state.data_dir().to_path_buf();
-    let process = daemon_process(app_state).await;
-    let answering = process != DaemonProcess::NotRunning;
+    // A daemon that holds the socket but does not answer is running too.
+    let (process, answering) = match daemon_process(app_state).await {
+        Ok(process) => (process, process != DaemonProcess::NotRunning),
+        Err(_) => (DaemonProcess::NotRunning, true),
+    };
     let mut status = blocking(move || Ok(imp::status(attached, Some(&data_dir), process)))
         .await
         .unwrap_or(ServiceStatus {
@@ -113,7 +116,7 @@ pub(crate) async fn status(app_state: &AppState) -> ServiceStatus {
 /// Start the daemon, unless one already answers for this data directory:
 /// a second one would only find the lock taken and exit.
 pub(crate) async fn start(app_state: &AppState) -> Result<(), String> {
-    if daemon_process(app_state).await != DaemonProcess::NotRunning {
+    if daemon_process(app_state).await? != DaemonProcess::NotRunning {
         return Ok(());
     }
     let spawn_check = ensure_reachable_after_start(app_state);
@@ -162,7 +165,7 @@ fn ensure_reachable_after_start(app_state: &AppState) -> Result<(), String> {
 /// Stop the daemon and, without a supervisor, wait for it to exit.
 pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
     let data_dir = app_state.data_dir().to_path_buf();
-    let process = daemon_process(app_state).await;
+    let process = daemon_process(app_state).await?;
     blocking(move || imp::stop(Some(&data_dir), process)).await
 }
 
@@ -170,7 +173,7 @@ pub(crate) async fn stop(app_state: &AppState) -> Result<(), String> {
 pub(crate) async fn restart(app_state: &AppState) -> Result<(), String> {
     let spawn_check = ensure_reachable_after_start(app_state);
     let data_dir = app_state.data_dir().to_path_buf();
-    let process = daemon_process(app_state).await;
+    let process = daemon_process(app_state).await?;
     blocking(move || imp::restart(Some(&data_dir), process, spawn_check)).await
 }
 
@@ -188,21 +191,34 @@ async fn blocking<T: Send + 'static>(
 /// The pid the daemon reports must match the process the OS says serves the
 /// socket before it is used, so a stale or spoofed answer can never steer a
 /// signal at another process.
-async fn daemon_process(app_state: &AppState) -> DaemonProcess {
+///
+/// Nothing accepting the connection is `NotRunning`. A daemon that accepts
+/// it but does not answer `status` in time (busy, or wedged) is an error:
+/// read as stopped, Stop would report success while it runs on, and Start
+/// would launch a second one.
+async fn daemon_process(app_state: &AppState) -> Result<DaemonProcess, String> {
     let Some(client) = app_state.control_client() else {
-        return DaemonProcess::NotRunning;
+        return Ok(DaemonProcess::NotRunning);
     };
     let socket: PathBuf = client.socket_path().to_path_buf();
+    let unresponsive = |why: String| {
+        format!(
+            "the McpMux daemon on {} is not answering ({why}); try again in a moment",
+            socket.display()
+        )
+    };
     let probe = async {
-        let mut client = mcpmux_control_client::ControlClient::connect(None, Some(&socket))
-            .await
-            .ok()?;
+        let Ok(mut client) =
+            mcpmux_control_client::ControlClient::connect(None, Some(&socket)).await
+        else {
+            return Ok(DaemonProcess::NotRunning);
+        };
         let peer = client.peer_pid().and_then(|p| u32::try_from(p).ok());
         let status: mcpmux_control::DaemonStatus = client
             .call_typed(mcpmux_control::Method::Status, serde_json::json!({}))
             .await
-            .ok()?;
-        Some(if peer == Some(status.pid) {
+            .map_err(|e| unresponsive(e.to_string()))?;
+        Ok(if peer == Some(status.pid) {
             DaemonProcess::Verified(status.pid)
         } else {
             DaemonProcess::Unverified(status.pid)
@@ -210,9 +226,7 @@ async fn daemon_process(app_state: &AppState) -> DaemonProcess {
     };
     tokio::time::timeout(Duration::from_secs(3), probe)
         .await
-        .ok()
-        .flatten()
-        .unwrap_or(DaemonProcess::NotRunning)
+        .unwrap_or_else(|_| Err(unresponsive("no answer within 3 s".to_string())))
 }
 
 // ---------------------------------------------------------------------------

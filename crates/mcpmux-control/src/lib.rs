@@ -761,7 +761,7 @@ pub struct CredentialsGetParams {
 /// holds a secret and the core crate keeps it out of any accidental
 /// serialization. The wire type below mirrors it field for field so the
 /// control protocol can carry it explicitly.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct CredentialWire {
     pub space_id: String,
     pub server_id: String,
@@ -779,6 +779,33 @@ pub struct CredentialWire {
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub last_used: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for CredentialWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        redacted_debug(f, "CredentialWire", self, &["value"])
+    }
+}
+
+/// `Debug` for a wire type carrying secrets: its JSON form with the named
+/// fields masked when set, so a logged request never shows a token.
+fn redacted_debug<T: Serialize>(
+    f: &mut std::fmt::Formatter<'_>,
+    name: &str,
+    value: &T,
+    secrets: &[&str],
+) -> std::fmt::Result {
+    let mut json = serde_json::to_value(value).map_err(|_| std::fmt::Error)?;
+    if let Some(map) = json.as_object_mut() {
+        for key in secrets {
+            if let Some(field) = map.get_mut(*key) {
+                if !field.is_null() && field.as_str() != Some("") {
+                    *field = serde_json::Value::String(REDACTED_SECRET.to_string());
+                }
+            }
+        }
+    }
+    write!(f, "{name} {json}")
 }
 
 /// `credentials.list` and `credentials.get` answer with the wire type too.
@@ -941,7 +968,7 @@ pub struct OutboundOauthSaveParams {
 }
 
 /// The wire form of an outbound OAuth registration.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct OutboundOauthWire {
     pub id: String,
     pub space_id: String,
@@ -969,6 +996,12 @@ pub struct OutboundOauthWire {
     pub created_at: Option<chrono::DateTime<chrono::Utc>>,
     #[serde(default)]
     pub updated_at: Option<chrono::DateTime<chrono::Utc>>,
+}
+
+impl std::fmt::Debug for OutboundOauthWire {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        redacted_debug(f, "OutboundOauthWire", self, &["client_secret"])
+    }
 }
 
 /// `outbound-oauth.delete` removes one outbound OAuth registration.
@@ -1594,6 +1627,27 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wire_secrets_never_show_in_debug_output() {
+        let credential: CredentialWire = serde_json::from_value(serde_json::json!({
+            "space_id": "s", "server_id": "x", "credential_type": "access_token",
+            "value": "tok-123-secret",
+        }))
+        .unwrap();
+        let shown = format!("{credential:?}");
+        assert!(!shown.contains("tok-123-secret"), "{shown}");
+        assert!(shown.contains("access_token"), "{shown}");
+
+        let oauth: OutboundOauthWire = serde_json::from_value(serde_json::json!({
+            "id": "i", "space_id": "s", "server_id": "x", "server_url": "https://a",
+            "client_id": "c", "client_secret": "cs-456-secret",
+        }))
+        .unwrap();
+        let shown = format!("{oauth:?}");
+        assert!(!shown.contains("cs-456-secret"), "{shown}");
+        assert!(shown.contains("https://a"), "{shown}");
+    }
 
     /// `spaces.update` must tell "leave the icon alone" (absent) from "clear
     /// it" (`null`); plain `Option` deserialization reads both as absent, so

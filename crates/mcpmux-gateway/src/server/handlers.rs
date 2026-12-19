@@ -87,14 +87,35 @@ fn host_to_http_origin(host: &str) -> Option<String> {
     })
 }
 
+/// True when an `http://HOST[:PORT]` origin points at this machine's loopback
+/// interface (`localhost`, `127.0.0.0/8`, `[::1]`). Those spellings reach the
+/// same socket, but they are *not* interchangeable in an RFC 9728 `resource`:
+/// MCP clients reject metadata whose `resource` doesn't cover the URL they
+/// dialed (`Protected resource http://localhost:PORT/mcp does not cover
+/// http://127.0.0.1:PORT/mcp`).
+fn is_loopback_origin(origin: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(origin) else {
+        return false;
+    };
+    match parsed.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
 /// The base URL to advertise in OAuth / MCP metadata.
 ///
 /// Precedence:
 /// 1. An explicitly configured public base URL (e.g. an https tunnel origin) —
 ///    pinned regardless of how the request arrived.
-/// 2. On a network bind (`0.0.0.0`), the host the client actually reached the
-///    gateway on (the request `Host` header), so the advertised endpoints are
-///    the LAN IP / hostname / mDNS name the client used, not `localhost`.
+/// 2. The host the client actually reached the gateway on (the request `Host`
+///    header), when it is usable as an origin: on a network bind (`0.0.0.0`)
+///    any host (the LAN IP / hostname / mDNS name the client used), and on a
+///    loopback bind only loopback spellings (`localhost`, `127.0.0.1`,
+///    `[::1]`). Windows and macOS clients disagree on which one they dial, so
+///    echoing it back keeps `resource`/`issuer` matching the client's URL.
 /// 3. Otherwise the configured local fallback (`base_url`, http://localhost:port).
 pub(crate) fn effective_base_url(
     public_base_url: Option<&str>,
@@ -105,12 +126,21 @@ pub(crate) fn effective_base_url(
     if let Some(public) = public_base_url.map(str::trim).filter(|s| !s.is_empty()) {
         return public.trim_end_matches('/').to_string();
     }
-    if network_bind {
-        if let Some(origin) = host_header
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .and_then(host_to_http_origin)
-        {
+    let requested = host_header
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .and_then(host_to_http_origin);
+    if let Some(origin) = requested {
+        let usable = if network_bind {
+            true
+        } else {
+            // A local-only bind still answers on whichever loopback name the
+            // client used; a non-loopback Host is not something we advertise.
+            // Require an explicit port so the metadata never points at :80.
+            is_loopback_origin(&origin)
+                && url::Url::parse(&origin).is_ok_and(|url| url.port().is_some())
+        };
+        if usable {
             return origin;
         }
     }
@@ -151,9 +181,40 @@ mod base_url_tests {
 
     #[test]
     fn loopback_bind_ignores_host_and_keeps_fallback() {
-        // Local-only behavior is unchanged even if a Host header is present.
+        // A non-loopback Host is never advertised on a local-only bind.
         assert_eq!(
             effective_base_url(None, false, Some("evil.example"), LOCAL),
+            LOCAL
+        );
+        assert_eq!(
+            effective_base_url(None, false, Some("evil.example:45818"), LOCAL),
+            LOCAL
+        );
+    }
+
+    #[test]
+    fn loopback_bind_mirrors_the_loopback_name_the_client_used() {
+        // Windows clients dial 127.0.0.1, macOS ones often localhost; the
+        // RFC 9728 `resource` has to cover whichever spelling was used.
+        assert_eq!(
+            effective_base_url(None, false, Some("127.0.0.1:45818"), LOCAL),
+            "http://127.0.0.1:45818"
+        );
+        assert_eq!(
+            effective_base_url(None, false, Some("localhost:45818"), LOCAL),
+            "http://localhost:45818"
+        );
+        assert_eq!(
+            effective_base_url(None, false, Some("[::1]:45818"), LOCAL),
+            "http://[::1]:45818"
+        );
+    }
+
+    #[test]
+    fn loopback_bind_without_a_port_falls_back() {
+        // No port means :80, which is not where the gateway listens.
+        assert_eq!(
+            effective_base_url(None, false, Some("localhost"), LOCAL),
             LOCAL
         );
     }

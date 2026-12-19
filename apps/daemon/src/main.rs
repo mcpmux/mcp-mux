@@ -22,6 +22,7 @@ use tracing_appender::non_blocking::WorkerGuard;
 mod args;
 mod control;
 mod service;
+mod web;
 use args::{Args, Command, KeyProviderArg, ServiceCommand};
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 4)]
@@ -115,6 +116,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
     };
 
     let server = runtime.build_gateway_server(gw_config.clone()).await?;
+    let broker = server.approval_broker();
     let gateway_state = server.state();
     // Capture the pool/feature/server-manager handles before `spawn` consumes
     // the server; the control socket drives the same live instances.
@@ -206,6 +208,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         gateway_origin: format!("http://{}:{}", bind_host, preferred_port),
         port: preferred_port,
     });
+    web::start(control_state.clone(), broker).await?;
     let control_server = match control::ControlServer::spawn(control_state).await {
         Ok(server) => server,
         Err(e) => {

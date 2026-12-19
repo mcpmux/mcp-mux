@@ -11,6 +11,8 @@ name = "mcpmuxd"
 path = "src/main.rs"
 
 [dependencies]
+axum.workspace = true
+subtle = "2"
 mcpmux-control.workspace = true
 mcpmux-core.workspace = true
 mcpmux-gateway.workspace = true

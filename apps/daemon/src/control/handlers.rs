@@ -106,7 +106,7 @@ pub struct ControlState {
 }
 
 impl ControlState {
-    fn server_app_service(&self) -> ServerAppService {
+    pub(crate) fn server_app_service(&self) -> ServerAppService {
         ServerAppService::new(
             self.runtime.repositories.installed_server.clone(),
             Some(self.runtime.repositories.server_feature_core.clone()),
@@ -128,7 +128,7 @@ impl ControlState {
     /// API keys against this repository's `inbound_client_api_keys` table, so
     /// CLI-registered clients MUST be created here — not through the legacy
     /// `ClientAppService`, whose `access_key` the gateway never checks.
-    fn inbound_client_repo(&self) -> InboundClientRepository {
+    pub(crate) fn inbound_client_repo(&self) -> InboundClientRepository {
         InboundClientRepository::new(self.runtime.database.clone())
     }
 
@@ -1065,7 +1065,22 @@ async fn servers_list(
         let status = match Uuid::parse_str(&server.space_id) {
             Ok(space) => {
                 let key = ServerKey::new(space, server.server_id.clone());
-                state.server_manager.get_status(&key).await
+                let status = state.server_manager.get_status(&key).await;
+                // A failed refresh during a tool call updates the pool before
+                // the manager. Keep an active browser flow distinguishable.
+                if status
+                    .as_ref()
+                    .is_some_and(|s| s.0 == ConnectionStatus::Connected)
+                    && state
+                        .pool_service
+                        .get_instance(space, &server.server_id)
+                        .is_some_and(|i| i.state() == mcpmux_gateway::InstanceState::OAuthPending)
+                {
+                    state.server_manager.set_auth_required(&key, None).await;
+                    state.server_manager.get_status(&key).await
+                } else {
+                    status
+                }
             }
             Err(_) => None,
         };
@@ -1886,7 +1901,7 @@ fn merge_settings(
     current
 }
 
-async fn enable_and_connect_server(
+pub(crate) async fn enable_and_connect_server(
     state: &ControlState,
     space: Uuid,
     installed: &mcpmux_core::InstalledServer,
@@ -2322,7 +2337,7 @@ async fn clients_delete(
 
 /// Generate a strong API key: `mcpk_` + 256 bits of UUID randomness. Returns
 /// `(key_id, plaintext, key_prefix)`; only the hash is ever stored.
-fn generate_api_key() -> (String, String, String) {
+pub(crate) fn generate_api_key() -> (String, String, String) {
     let key_id = Uuid::new_v4().to_string();
     let secret = format!("{}{}", Uuid::new_v4().simple(), Uuid::new_v4().simple());
     let plaintext = format!("mcpk_{secret}");
@@ -2628,10 +2643,17 @@ async fn config_import(
     state: &ControlState,
     p: ConfigImportParams,
 ) -> Result<serde_json::Value, ApiError> {
-    let space = resolve_space(state, p.space_id.as_deref()).await?;
-    let path = PathBuf::from(&p.file);
-    let raw = std::fs::read_to_string(&path)
+    let raw = std::fs::read_to_string(&p.file)
         .map_err(|e| ApiError::invalid(format!("cannot read {}: {e}", p.file)))?;
+    config_import_raw(state, p, raw).await
+}
+
+pub(crate) async fn config_import_raw(
+    state: &ControlState,
+    p: ConfigImportParams,
+    raw: String,
+) -> Result<serde_json::Value, ApiError> {
+    let space = resolve_space(state, p.space_id.as_deref()).await?;
     // Reject malformed input before touching storage.
     let mut parsed: serde_json::Value = serde_json::from_str(&raw)
         .map_err(|e| ApiError::invalid(format!("{} is not valid JSON: {e}", p.file)))?;

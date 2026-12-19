@@ -299,9 +299,8 @@ pub struct PendingAuthorization {
     pub code_challenge_method: Option<String>,
     /// Unix timestamp when this request expires
     pub expires_at: i64,
-    /// Consent token: cryptographic secret shared only via Tauri IPC.
-    /// Prevents any process from approving consent via HTTP without going
-    /// through the desktop app UI. Only present on initial consent requests
+    /// The desktop IPC or the authenticated admin service must present this
+    /// secret to consume a pending request. Only present on consent requests
     /// (not on auth-code entries used for token exchange).
     pub consent_token: Option<String>,
 }
@@ -496,7 +495,7 @@ pub async fn oauth_authorize(
         .map(|d| d.as_secs() as i64 + 300) // 5 minutes
         .unwrap_or(i64::MAX);
 
-    // Generate consent_token: a cryptographic secret shared only via Tauri IPC.
+    // Generate consent_token: a secret held by the gateway or shared via Tauri IPC.
     // This prevents any external process from approving consent by calling an
     // HTTP endpoint directly—only the desktop app UI that retrieves this token
     // via get_pending_consent can submit a valid approval.
@@ -526,7 +525,19 @@ pub async fn oauth_authorize(
         );
     }
 
-    // Build deep link URL for the Tauri app (only request_id - app fetches details from backend)
+    if state.read().await.web_consent {
+        let name = html_escape_text(&display_name);
+        let reference = html_escape_text(&request_id);
+        return ([
+            (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'none'; frame-ancestors 'none'"),
+            (axum::http::header::CACHE_CONTROL, "no-store"),
+        ], axum::response::Html(format!(r#"<!doctype html><meta charset="utf-8">
+            <title>McpMux · Authorize client</title>
+            <h1>Connect {name}</h1>
+            <p>Open Approvals in your McpMux console. Verify the client, callback and request ID before approving.</p>
+            <p>Request ID <code>{reference}</code></p>
+            <p>Use the return link in the console on the device running the client.</p>"#))).into_response();
+    }
     let deep_link_url = format!(
         "{}://authorize?request_id={}",
         branding::DEEP_LINK_SCHEME,

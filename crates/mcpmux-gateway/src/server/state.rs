@@ -52,6 +52,8 @@ pub struct GatewayState {
     /// metadata handlers advertise the host a remote client actually used
     /// instead of `localhost`, without changing local-only behavior.
     pub network_bind: bool,
+    /// Send incoming clients to the authenticated operator console for approval.
+    pub web_consent: bool,
     /// Active client sessions
     pub sessions: HashMap<Uuid, ClientSession>,
     /// Access key to client ID mapping
@@ -109,6 +111,7 @@ impl GatewayState {
         Self {
             base_url: "http://localhost:3100".to_string(), // Default
             public_base_url: None,
+            web_consent: false,
             network_bind: false,
             sessions: HashMap::new(),
             access_keys: HashMap::new(),
@@ -267,6 +270,19 @@ impl GatewayState {
         }
         self.pending_consents
             .insert(request_id.to_string(), request);
+    }
+
+    /// Outstanding requests for an authenticated local operator. Never return
+    /// the private consent token, PKCE challenge, or OAuth state to the browser.
+    pub fn consent_summaries(&self) -> Vec<serde_json::Value> {
+        self.pending_consents
+            .iter()
+            .filter(|(_, p)| p.expires_at >= unix_now())
+            .map(|(id, p)| {
+                serde_json::json!({"id":id, "client":p.client_id, "name":p.client_name,
+                "redirect":p.redirect_uri, "scope":p.scope, "expires":p.expires_at})
+            })
+            .collect()
     }
 
     /// Look up a consent request without consuming it (for showing the

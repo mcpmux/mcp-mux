@@ -1,0 +1,15 @@
+**
+!Cargo.toml
+!Cargo.lock
+!branding.toml
+!crates/
+!apps/
+!tests/rust/
+apps/desktop/**
+!apps/desktop/src-tauri/
+!apps/desktop/src-tauri/Cargo.toml
+!apps/desktop/src-tauri/src/
+!apps/desktop/src-tauri/src/main.rs
+**/node_modules
+**/target
+**/.env*

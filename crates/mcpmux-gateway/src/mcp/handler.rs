@@ -27,6 +27,8 @@ use mcpmux_core::FeatureType;
 /// - Server management via ServerManager
 #[derive(Clone)]
 pub struct McpMuxGatewayHandler {
+    pub(crate) policy: crate::server::LivePolicy,
+    pub(crate) endpoint: Option<(uuid::Uuid, String)>,
     pub services: Arc<ServiceContainer>,
     pub notification_bridge: Arc<MCPNotifier>,
 }
@@ -34,6 +36,8 @@ pub struct McpMuxGatewayHandler {
 impl McpMuxGatewayHandler {
     pub fn new(services: Arc<ServiceContainer>, notification_bridge: Arc<MCPNotifier>) -> Self {
         Self {
+            policy: Default::default(),
+            endpoint: None,
             services,
             notification_bridge,
         }
@@ -204,7 +208,36 @@ impl McpMuxGatewayHandler {
         let space_id = resolved.space_id.ok_or_else(|| {
             McpError::internal_error("No space resolved (no default space configured)", None)
         })?;
+        if self
+            .endpoint
+            .as_ref()
+            .is_some_and(|(space, _)| *space != space_id)
+        {
+            return Err(McpError::invalid_params(
+                "Endpoint outside resolved space",
+                None,
+            ));
+        }
         Ok((space_id, resolved.feature_set_ids))
+    }
+
+    fn scope(&self, client: &str) -> Option<Vec<String>> {
+        let policy = self.policy.read().expect("gateway policy");
+        let allowed = policy
+            .clients
+            .as_ref()
+            .map(|clients| clients.get(client).cloned().unwrap_or_default())
+            .filter(|ids| !ids.iter().any(|s| s == "*"));
+        match &self.endpoint {
+            None => allowed,
+            Some((space, id))
+                if policy.endpoints.get(id) == Some(space)
+                    && allowed.as_ref().is_none_or(|ids| ids.contains(id)) =>
+            {
+                Some(vec![id.clone()])
+            }
+            Some(_) => Some(Vec::new()),
+        }
     }
 
     // Roots is deprecated by SEP-2577, but clients and servers still use it.
@@ -757,6 +790,7 @@ impl ServerHandler for McpMuxGatewayHandler {
         // Resolve routing once: the resolver returns the authoritative
         // (Space, FS) for this session — this may differ from oauth_ctx
         // when a WorkspaceBinding redirects to another space.
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id_owned.as_deref(), &oauth_ctx.client_id)
             .await?;
@@ -773,6 +807,7 @@ impl ServerHandler for McpMuxGatewayHandler {
         // Convert to MCP Tool types with qualified names (prefix.tool_name)
         let mut mcp_tools: Vec<Tool> = tools
             .iter()
+            .filter(|f| scope.as_ref().is_none_or(|ids| ids.contains(&f.server_id)))
             .filter_map(|f| {
                 f.raw_json.as_ref().and_then(|json| {
                     let mut tool: Tool = serde_json::from_value(json.clone()).ok()?;
@@ -787,12 +822,14 @@ impl ServerHandler for McpMuxGatewayHandler {
         // tools. The set is empty when that built-in server is disabled for the
         // Space, and any individual tools the Space has turned off are filtered
         // out — all configured per Space via the Built-in Servers tab.
-        mcp_tools.extend(
-            self.services
-                .meta_tool_registry
-                .list_as_tools_for_space(&space_id)
-                .await,
-        );
+        if scope.is_none() {
+            mcp_tools.extend(
+                self.services
+                    .meta_tool_registry
+                    .list_as_tools_for_space(&space_id)
+                    .await,
+            );
+        }
 
         // Log tool names at DEBUG level for visibility
         let tool_names: Vec<String> = mcp_tools.iter().map(|t| t.name.to_string()).collect();
@@ -836,6 +873,7 @@ impl ServerHandler for McpMuxGatewayHandler {
         // Resolve routing once — the binding's target space is authoritative
         // (may differ from oauth_ctx.space_id). Needed both to gate the
         // per-Space meta tools below and to route a normal tool call.
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id, &oauth_ctx.client_id)
             .await?;
@@ -845,7 +883,8 @@ impl ServerHandler for McpMuxGatewayHandler {
         // server (or this specific tool) is disabled for the Space we fall
         // through to the feature-set path, where the tool misses and surfaces a
         // normal "not found" error.
-        if crate::services::is_meta_tool(&params.name)
+        if scope.is_none()
+            && crate::services::is_meta_tool(&params.name)
             && self.services.meta_tool_registry.contains(&params.name)
             && self
                 .services
@@ -876,7 +915,8 @@ impl ServerHandler for McpMuxGatewayHandler {
             .services
             .pool_services
             .routing_service
-            .call_tool(
+            .call_tool_scoped(
+                scope.as_deref(),
                 space_id,
                 &feature_set_ids,
                 &params.name,
@@ -953,6 +993,7 @@ impl ServerHandler for McpMuxGatewayHandler {
             &oauth_ctx.client_id,
         )
         .await;
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id_owned.as_deref(), &oauth_ctx.client_id)
             .await?;
@@ -968,6 +1009,7 @@ impl ServerHandler for McpMuxGatewayHandler {
         // Convert to MCP Prompt types with qualified names (prefix.prompt_name)
         let mcp_prompts: Vec<Prompt> = prompts
             .iter()
+            .filter(|f| scope.as_ref().is_none_or(|ids| ids.contains(&f.server_id)))
             .filter_map(|f| {
                 f.raw_json.as_ref().and_then(|json| {
                     let mut prompt: Prompt = serde_json::from_value(json.clone()).ok()?;
@@ -1005,6 +1047,7 @@ impl ServerHandler for McpMuxGatewayHandler {
             &oauth_ctx.client_id,
         )
         .await;
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id_owned.as_deref(), &oauth_ctx.client_id)
             .await?;
@@ -1024,6 +1067,8 @@ impl ServerHandler for McpMuxGatewayHandler {
                 McpError::internal_error(format!("Failed to verify authorization: {}", e), None)
             })?;
 
+        let mut authorized_prompts = authorized_prompts;
+        authorized_prompts.retain(|f| scope.as_ref().is_none_or(|ids| ids.contains(&f.server_id)));
         let matched = match_feature(&authorized_prompts, FeatureType::Prompt, &params.name)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let (server_id, prompt_name) = match matched {
@@ -1067,6 +1112,7 @@ impl ServerHandler for McpMuxGatewayHandler {
             &oauth_ctx.client_id,
         )
         .await;
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id_owned.as_deref(), &oauth_ctx.client_id)
             .await?;
@@ -1083,6 +1129,7 @@ impl ServerHandler for McpMuxGatewayHandler {
 
         let mcp_resources: Vec<Resource> = resources
             .iter()
+            .filter(|f| scope.as_ref().is_none_or(|ids| ids.contains(&f.server_id)))
             .filter_map(|f| {
                 f.raw_json
                     .as_ref()
@@ -1117,6 +1164,7 @@ impl ServerHandler for McpMuxGatewayHandler {
             &oauth_ctx.client_id,
         )
         .await;
+        let scope = self.scope(&oauth_ctx.client_id);
         let (space_id, feature_set_ids) = self
             .resolve_routing(session_id_owned.as_deref(), &oauth_ctx.client_id)
             .await?;
@@ -1135,6 +1183,9 @@ impl ServerHandler for McpMuxGatewayHandler {
                 McpError::internal_error(format!("Failed to verify authorization: {}", e), None)
             })?;
 
+        let mut authorized_resources = authorized_resources;
+        authorized_resources
+            .retain(|f| scope.as_ref().is_none_or(|ids| ids.contains(&f.server_id)));
         let matched = match_feature(&authorized_resources, FeatureType::Resource, &params.uri)
             .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
         let server_id = match matched {

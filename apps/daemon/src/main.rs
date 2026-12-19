@@ -20,6 +20,7 @@ use tracing::{info, warn};
 use tracing_appender::non_blocking::WorkerGuard;
 
 mod args;
+mod config;
 mod control;
 mod service;
 use args::{Args, Command, KeyProviderArg, ServiceCommand};
@@ -71,17 +72,24 @@ async fn run(args: Args) -> anyhow::Result<()> {
         mcpmux_core::branding::DISPLAY_NAME,
     );
 
+    let config = args
+        .config
+        .as_deref()
+        .map(config::Config::load)
+        .transpose()?;
     let mut runtime_builder = RuntimeBuilder::new()
         .with_data_dir(
             args.data_dir
                 .clone()
                 .unwrap_or_else(mcpmux_runtime::default_data_dir),
         )
-        .with_registry_url(
+        .with_registry_url(if config.as_ref().is_some_and(|c| !c.registry) {
+            String::new()
+        } else {
             args.registry_url
                 .clone()
-                .unwrap_or_else(|| mcpmux_runtime::DEFAULT_REGISTRY_URL.to_string()),
-        )
+                .unwrap_or_else(|| mcpmux_runtime::DEFAULT_REGISTRY_URL.to_string())
+        })
         .with_key_provider_policy(map_key_policy(args.key_provider));
     if let Some(log_dir) = args.log_dir.clone() {
         runtime_builder = runtime_builder.with_log_dir(log_dir);
@@ -114,7 +122,15 @@ async fn run(args: Args) -> anyhow::Result<()> {
         enable_cors: true,
     };
 
-    let server = runtime.build_gateway_server(gw_config.clone()).await?;
+    let policy: mcpmux_gateway::server::LivePolicy =
+        std::sync::Arc::new(std::sync::RwLock::new(match &config {
+            Some(cfg) => cfg.sync(&runtime).await?,
+            None => Default::default(),
+        }));
+    let server = runtime
+        .build_gateway_server(gw_config.clone())
+        .await?
+        .with_policy(policy.clone());
     let gateway_state = server.state();
     // Capture the pool/feature/server-manager handles before `spawn` consumes
     // the server; the control socket drives the same live instances.
@@ -206,6 +222,9 @@ async fn run(args: Args) -> anyhow::Result<()> {
         gateway_origin: format!("http://{}:{}", bind_host, preferred_port),
         port: preferred_port,
     });
+    if let (Some(path), Some(initial)) = (args.config.clone(), config) {
+        tokio::spawn(config::watch(path, initial, policy, control_state.clone()));
+    }
     let control_server = match control::ControlServer::spawn(control_state).await {
         Ok(server) => server,
         Err(e) => {

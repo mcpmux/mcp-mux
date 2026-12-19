@@ -220,6 +220,18 @@ impl RoutingService {
         tool_name: &str,
         arguments: Value,
     ) -> Result<ToolCallResult> {
+        self.call_tool_scoped(None, space_id, feature_set_ids, tool_name, arguments)
+            .await
+    }
+
+    pub(crate) async fn call_tool_scoped(
+        &self,
+        endpoint: Option<&[String]>,
+        space_id: Uuid,
+        feature_set_ids: &[String],
+        tool_name: &str,
+        arguments: Value,
+    ) -> Result<ToolCallResult> {
         let space_id_str = space_id.to_string();
 
         // Authorize AND route in one step by matching the requested qualified
@@ -229,10 +241,13 @@ impl RoutingService {
         // straight from the matched feature, so there's no dependency on the
         // prefix-cache reverse lookup, which could be stale and surface a
         // listed tool as "not allowed by the current grants".
-        let allowed_features = self
+        let mut allowed_features = self
             .feature_service
             .resolve_feature_sets(&space_id_str, feature_set_ids)
             .await?;
+        if let Some(ids) = endpoint {
+            allowed_features.retain(|f| ids.contains(&f.server_id));
+        }
 
         let feature =
             match_feature(&allowed_features, FeatureType::Tool, tool_name).map_err(|e| {

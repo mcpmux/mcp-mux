@@ -1,0 +1,17 @@
+services:
+  gateway:
+    build: .
+    image: mcpmux:headless
+    network_mode: host
+    restart: unless-stopped
+    init: true
+    security_opt:
+      - no-new-privileges:true
+    cap_drop: [ALL]
+    environment:
+      MCPMUX_CONFIG: /etc/mcpmux.toml
+    volumes:
+      - state:/data
+      - ./gateway.toml:/etc/mcpmux.toml:ro
+volumes:
+  state:

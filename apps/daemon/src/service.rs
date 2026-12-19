@@ -26,7 +26,7 @@ pub fn install(args: &Args) -> anyhow::Result<()> {
     let executable =
         env::current_exe().context("could not determine the mcpmuxd executable path")?;
     let unit_path = user_unit_dir()?.join(UNIT_NAME);
-    let unit = render_unit(&ServiceConfig::from_args(args, executable));
+    let unit = render_unit(&ServiceConfig::from_args(args, executable)?);
 
     fs::create_dir_all(
         unit_path
@@ -51,6 +51,7 @@ struct ServiceConfig {
     executable: PathBuf,
     data_dir: PathBuf,
     port: Option<u16>,
+    config_path: Option<PathBuf>,
     registry_url: Option<String>,
     key_provider: &'static str,
     log_dir: Option<PathBuf>,
@@ -59,20 +60,25 @@ struct ServiceConfig {
 }
 
 impl ServiceConfig {
-    fn from_args(args: &Args, executable: PathBuf) -> Self {
-        Self {
+    fn from_args(args: &Args, executable: PathBuf) -> anyhow::Result<Self> {
+        Ok(Self {
             executable,
             data_dir: args
                 .data_dir
                 .clone()
                 .unwrap_or_else(mcpmux_runtime::default_data_dir),
             port: args.port,
+            config_path: args
+                .config
+                .as_ref()
+                .map(std::fs::canonicalize)
+                .transpose()?,
             registry_url: args.registry_url.clone(),
             key_provider: args.key_provider.as_str(),
             log_dir: args.log_dir.clone(),
             log_filter: args.log_filter.clone(),
             public_base_url: args.public_base_url.clone(),
-        }
+        })
     }
 }
 
@@ -97,6 +103,9 @@ fn render_unit(config: &ServiceConfig) -> String {
     ];
     if let Some(port) = config.port {
         command.extend(["--port".to_string(), port.to_string()]);
+    }
+    if let Some(path) = &config.config_path {
+        command.extend(["--config".to_string(), quote_systemd_arg(path)]);
     }
     if let Some(registry_url) = &config.registry_url {
         command.extend([
@@ -171,6 +180,7 @@ mod tests {
             executable: PathBuf::from("/opt/mcpmux/bin/mcpmuxd"),
             data_dir: PathBuf::from("/var/lib/mcpmux data"),
             port: Some(45819),
+            config_path: None,
             registry_url: Some("https://registry.example.test".to_string()),
             key_provider: "file",
             log_dir: Some(PathBuf::from("/var/log/mcpmux")),

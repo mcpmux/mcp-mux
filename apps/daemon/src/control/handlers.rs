@@ -13,8 +13,8 @@ use mcpmux_control::{
     codes, AuthUrlResponse, BaseDirsAddParams, BaseDirsListParams, BaseDirsRemoveParams,
     ClientsCreateParams, ClientsDeleteParams, ClientsListParams, ConfigExportParams,
     ConfigExportResponse, ConfigExportSpaceParams, ConfigExportSpaceResponse, ConfigImportParams,
-    ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse, DaemonStatus,
-    FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
+    ConfigImportPurgeFailure, ConfigImportResponse, ConfigValidateParams, ConfigValidateResponse,
+    DaemonStatus, FeatureSetsAddMemberParams, FeatureSetsCreateParams, FeatureSetsDeleteParams,
     FeatureSetsGetParams, FeatureSetsListParams, FeatureSetsRemoveMemberParams,
     FeatureSetsUpdateParams, InstalledServerRef, LibraryDeleteParams, LibrarySaveParams,
     LogsListParams, Method, OAuthClientStatusResponse, OAuthRedirectUriResponse, PortResponse,
@@ -2976,6 +2976,7 @@ async fn config_import(
             backup: None,
             launches,
             stored_as_inputs,
+            purge_failures: Vec::new(),
         })
         .expect("ConfigImportResponse is serializable"));
     }
@@ -3035,8 +3036,17 @@ async fn config_import(
         let key = ServerKey::new(space, server_id.clone());
         state.server_manager.set_disconnected(&key).await;
     }
-    sync.purge_removed_server_credentials(&space.to_string(), &result.removed)
-        .await;
+    // The import stays committed either way; what could not be deleted is
+    // reported so it can be cleaned up.
+    let purge_failures = sync
+        .purge_removed_server_credentials(&space.to_string(), &result.removed)
+        .await
+        .into_iter()
+        .map(|failure| ConfigImportPurgeFailure {
+            server_id: failure.server_id,
+            error: failure.error,
+        })
+        .collect();
     drop(registration_locks);
 
     Ok(serde_json::to_value(ConfigImportResponse {
@@ -3048,6 +3058,7 @@ async fn config_import(
         backup: backup.map(|bak| bak.to_string_lossy().to_string()),
         launches,
         stored_as_inputs,
+        purge_failures,
     })
     .expect("ConfigImportResponse is serializable"))
 }

@@ -54,7 +54,7 @@ pub use client::ClientAppService;
 pub use permission::PermissionAppService;
 pub use server::ServerAppService;
 pub use space::SpaceAppService;
-pub use user_space_sync::{SyncResult, UserSpaceSyncService};
+pub use user_space_sync::{CredentialPurgeFailure, SyncResult, UserSpaceSyncService};
 
 use crate::event_bus::EventBus;
 use crate::repository::*;

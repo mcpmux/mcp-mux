@@ -980,6 +980,19 @@ pub struct ConfigImportResponse {
     /// in the Space file: input ids keyed by the document's server key.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub stored_as_inputs: std::collections::BTreeMap<String, Vec<String>>,
+    /// Removed servers whose stored tokens or OAuth client could not all be
+    /// deleted. The import itself is kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub purge_failures: Vec<ConfigImportPurgeFailure>,
+}
+
+/// A server removed by `config.import` whose stored credentials or OAuth
+/// client could not all be deleted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ConfigImportPurgeFailure {
+    pub server_id: String,
+    /// What was not deleted, and why (never credential values).
+    pub error: String,
 }
 
 /// `workspace.config` response. The snippet includes the
@@ -1205,6 +1218,25 @@ mod tests {
             extend_zeroizing(&mut buf, chunk);
         }
         assert_eq!(&buf[..], b"abcdefghijklmnop");
+    }
+
+    #[test]
+    fn an_import_response_reports_purge_failures_and_parses_without_them() {
+        let older: ConfigImportResponse = serde_json::from_value(serde_json::json!({
+            "space_id": "s", "dry_run": false, "added": [], "updated": [], "removed": ["b"]
+        }))
+        .unwrap();
+        assert!(older.purge_failures.is_empty());
+
+        let failed = ConfigImportResponse {
+            purge_failures: vec![ConfigImportPurgeFailure {
+                server_id: "b".to_string(),
+                error: "OAuth client not deleted".to_string(),
+            }],
+            ..older
+        };
+        let json = serde_json::to_value(&failed).unwrap();
+        assert_eq!(json["purge_failures"][0]["server_id"], "b");
     }
 
     #[test]

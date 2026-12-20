@@ -1110,7 +1110,8 @@ async fn test_user_space_sync_removal_purges_credentials_only_once_committed() {
     );
     assert!(has_token().await, "a reinstalled server keeps its tokens");
 
-    // 3. Once a removal is committed, purging deletes both.
+    // 3. Once a removal is committed, purging deletes both. What can't be
+    //    deleted is reported, and the rest still is.
     std::fs::write(
         &space_file,
         serde_json::json!({ "mcpServers": {} }).to_string(),
@@ -1120,9 +1121,35 @@ async fn test_user_space_sync_removal_purges_credentials_only_once_committed() {
         .sync_from_file(&space_id, &space_file)
         .await
         .unwrap();
-    sync_service
+    db.lock()
+        .await
+        .connection()
+        .execute_batch(
+            "CREATE TRIGGER keep_clients BEFORE DELETE ON outbound_oauth_clients \
+             BEGIN SELECT RAISE(ABORT, 'database is locked'); END;",
+        )
+        .unwrap();
+    let failures = sync_service
         .purge_removed_server_credentials(&space_id, &result.removed)
         .await;
+    assert_eq!(failures.len(), 1, "{failures:?}");
+    assert_eq!(failures[0].server_id, "custom-hubspot");
+    assert!(
+        failures[0].error.contains("OAuth client not deleted"),
+        "{failures:?}"
+    );
+    assert!(has_client().await);
+    assert!(!has_token().await, "the tokens are deleted regardless");
+
+    db.lock()
+        .await
+        .connection()
+        .execute_batch("DROP TRIGGER keep_clients;")
+        .unwrap();
+    let failures = sync_service
+        .purge_removed_server_credentials(&space_id, &result.removed)
+        .await;
+    assert!(failures.is_empty(), "{failures:?}");
     assert!(
         !has_client().await,
         "a committed removal must delete the orphaned outbound_oauth_clients row"

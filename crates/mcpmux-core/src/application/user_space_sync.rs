@@ -37,6 +37,15 @@ impl SyncResult {
     }
 }
 
+/// A removed server whose stored credentials or OAuth client could not all be
+/// deleted (see [`UserSpaceSyncService::purge_removed_server_credentials`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CredentialPurgeFailure {
+    pub server_id: String,
+    /// What could not be deleted, and why. Never holds credential values.
+    pub error: String,
+}
+
 /// Service for syncing user space JSON config files to InstalledServer records
 pub struct UserSpaceSyncService {
     installed_repo: Arc<dyn InstalledServerRepository>,
@@ -78,10 +87,25 @@ impl UserSpaceSyncService {
     /// server's tokens and client secret must survive that. Call this once the
     /// removal is committed. A server that is installed again by then is
     /// skipped.
-    pub async fn purge_removed_server_credentials(&self, space_id: &str, server_ids: &[String]) {
-        let Ok(space_uuid) = uuid::Uuid::parse_str(space_id) else {
-            return;
+    ///
+    /// Every server is attempted; the ones whose credentials or OAuth client
+    /// could not all be deleted are returned.
+    pub async fn purge_removed_server_credentials(
+        &self,
+        space_id: &str,
+        server_ids: &[String],
+    ) -> Vec<CredentialPurgeFailure> {
+        let failure = |server_id: &str, error: String| CredentialPurgeFailure {
+            server_id: server_id.to_string(),
+            error,
         };
+        let Ok(space_uuid) = uuid::Uuid::parse_str(space_id) else {
+            return server_ids
+                .iter()
+                .map(|id| failure(id, format!("invalid Space id '{space_id}'")))
+                .collect();
+        };
+        let mut failures = Vec::new();
         for server_id in server_ids {
             match self
                 .installed_repo
@@ -97,9 +121,14 @@ impl UserSpaceSyncService {
                         error = %e,
                         "Not purging credentials: can't tell whether the server is installed"
                     );
+                    failures.push(failure(
+                        server_id,
+                        format!("could not tell whether the server is still installed: {e}"),
+                    ));
                     continue;
                 }
             }
+            let mut errors = Vec::new();
             if let Some(ref cred_repo) = self.credential_repo {
                 if let Err(e) = cred_repo.delete_all(&space_uuid, server_id).await {
                     warn!(
@@ -108,6 +137,7 @@ impl UserSpaceSyncService {
                         error = %e,
                         "Failed to delete credentials for removed user-config server"
                     );
+                    errors.push(format!("stored credentials not deleted: {e}"));
                 }
             }
             if let Some(ref oauth_repo) = self.outbound_oauth_repo {
@@ -118,9 +148,14 @@ impl UserSpaceSyncService {
                         error = %e,
                         "Failed to delete outbound OAuth client for removed user-config server"
                     );
+                    errors.push(format!("OAuth client not deleted: {e}"));
                 }
             }
+            if !errors.is_empty() {
+                failures.push(failure(server_id, errors.join("; ")));
+            }
         }
+        failures
     }
 
     /// Ensure no two user-config entries normalize to the same MCP server id.

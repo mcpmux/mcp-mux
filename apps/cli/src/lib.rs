@@ -1921,7 +1921,25 @@ fn render_config_import(value: &Value) -> Result<()> {
     if !backup.is_empty() {
         println!("backup: {backup}");
     }
+    for line in purge_failure_lines(value) {
+        eprintln!("{line}");
+    }
     Ok(())
+}
+
+/// Warnings for removed servers whose stored credentials or OAuth client an
+/// import could not delete.
+fn purge_failure_lines(value: &Value) -> Vec<String> {
+    as_array(value.get("purge_failures").unwrap_or(&Value::Null))
+        .into_iter()
+        .map(|failure| {
+            format!(
+                "warning: credentials of removed server {} were not all deleted: {}",
+                str_at(failure, "server_id"),
+                str_at(failure, "error")
+            )
+        })
+        .collect()
 }
 
 fn render_config_validate(value: &Value) -> Result<()> {
@@ -2317,6 +2335,23 @@ mod tests {
                 "  a: npx -y pkg  [env: NODE_OPTIONS]",
             ]
         );
+    }
+
+    #[test]
+    fn an_import_warns_about_credentials_it_could_not_delete() {
+        let imported = serde_json::json!({
+            "dry_run": false, "added": [], "updated": [], "removed": ["b"],
+            "purge_failures": [{"server_id": "b", "error": "OAuth client not deleted: locked"}]
+        });
+        assert_eq!(
+            purge_failure_lines(&imported),
+            [
+                "warning: credentials of removed server b were not all deleted: \
+              OAuth client not deleted: locked"
+            ]
+        );
+        // From a daemon that doesn't report them
+        assert!(purge_failure_lines(&serde_json::json!({"removed": ["b"]})).is_empty());
     }
 
     #[test]

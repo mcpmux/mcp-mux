@@ -521,4 +521,39 @@ describe('OAuthClientCredentialsModal', () => {
     );
     expect(screen.queryByTestId('oauth-client-id-input')).not.toBeInTheDocument();
   });
+
+  it('moves focus into the dialog, reaches the secret toggle by keyboard, and announces errors', async () => {
+    invokeMock.mockImplementation(async (cmd: string) => {
+      if (cmd === 'get_server_oauth_client') return baseInfo;
+      throw new Error('Saved the new OAuth client, but signing out of the previous one failed');
+    });
+
+    render(
+      <OAuthClientCredentialsModal
+        spaceId="space-1"
+        serverId="hubspot"
+        serverName="HubSpot"
+        onClose={vi.fn()}
+        onSaved={vi.fn()}
+        onCleared={vi.fn()}
+      />
+    );
+
+    // In the dialog right away, then on the Client ID field once it loads
+    expect(screen.getByTestId('oauth-client-modal')).toHaveFocus();
+    const clientIdInput = await screen.findByTestId('oauth-client-id-input');
+    await waitFor(() => expect(clientIdInput).toHaveFocus());
+
+    const toggle = screen.getByRole('button', { name: 'Show secret' });
+    expect(toggle).not.toHaveAttribute('tabindex');
+    fireEvent.click(toggle);
+    expect(screen.getByTestId('oauth-client-secret-input')).toHaveAttribute('type', 'text');
+    expect(screen.getByRole('button', { name: 'Hide secret' })).toBeInTheDocument();
+
+    fireEvent.change(clientIdInput, { target: { value: 'hs-client-123' } });
+    fireEvent.click(screen.getByTestId('oauth-client-save-btn'));
+    expect(await screen.findByRole('alert')).toHaveTextContent(
+      'signing out of the previous one failed'
+    );
+  });
 });

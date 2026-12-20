@@ -84,6 +84,8 @@ export function OAuthClientCredentialsModal({
 
   const mountedRef = useRef(true);
   const copiedTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const dialogRef = useRef<HTMLFormElement>(null);
+  const clientIdInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -94,6 +96,22 @@ export function OAuthClientCredentialsModal({
       }
     };
   }, []);
+
+  // Focus moves into the dialog when it opens
+  useEffect(() => {
+    dialogRef.current?.focus();
+  }, []);
+
+  const loaded = !loading && !loadError && info !== null;
+  // Then to the Client ID field once it can be edited, unless the user has
+  // already moved focus elsewhere
+  useEffect(() => {
+    if (!loaded) return;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === dialogRef.current) {
+      clientIdInputRef.current?.focus();
+    }
+  }, [loaded]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -286,8 +304,10 @@ export function OAuthClientCredentialsModal({
       data-testid="oauth-client-modal-overlay"
     >
       <form
+        ref={dialogRef}
+        tabIndex={-1}
         onSubmit={handleSubmit}
-        className="dropdown-menu animate-in fade-in scale-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden duration-150"
+        className="dropdown-menu animate-in fade-in scale-in flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden outline-none duration-150"
         data-testid="oauth-client-modal"
         role="dialog"
         aria-modal="true"
@@ -459,6 +479,7 @@ export function OAuthClientCredentialsModal({
                   Client ID <span className="text-[rgb(var(--error))]">*</span>
                 </label>
                 <input
+                  ref={clientIdInputRef}
                   id="oauth-client-id-input"
                   type="text"
                   value={clientId}
@@ -532,7 +553,7 @@ export function OAuthClientCredentialsModal({
                     disabled={formDisabled || authMethod === 'none'}
                     className="absolute inset-y-0 right-0 flex items-center px-2.5 text-[rgb(var(--muted))] hover:text-[rgb(var(--foreground))] disabled:opacity-50"
                     aria-label={showSecret ? 'Hide secret' : 'Show secret'}
-                    tabIndex={-1}
+                    aria-controls="oauth-client-secret-input"
                   >
                     {showSecret ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
                   </button>
@@ -654,6 +675,7 @@ export function OAuthClientCredentialsModal({
 
           {error && (
             <div
+              role="alert"
               className="rounded-lg border border-[rgb(var(--error))]/30 bg-[rgb(var(--error))]/10 p-3 text-xs text-[rgb(var(--error))]"
               data-testid="oauth-client-modal-error"
             >

@@ -340,6 +340,15 @@ pub async fn set_preregistered_oauth_client(
     input: SetOutboundOAuthClientInput,
     handles: OutboundOAuthRuntimeHandles<'_>,
 ) -> Result<SavedOutboundOAuthClient, OutboundOAuthError> {
+    // Resolved before the server's lock is taken: probing the callback ports
+    // can take over a second, which would hold up the server's token saves,
+    // and nothing the lock guards decides the port.
+    let callback_port = resolve_oauth_callback_port(
+        runtime.repositories.app_settings.as_ref(),
+        handles.pool_service,
+    )
+    .await;
+
     // Held from the reads of the server and its current client until the new
     // client is written: a sign-in, refresh, disable or logout can't change
     // them in between. Upgraded to a registration lock (superseding the
@@ -459,11 +468,6 @@ pub async fn set_preregistered_oauth_client(
         normalize_preregistered_redirect_host(input.redirect_host.as_deref(), default_host)
             .map_err(OutboundOAuthError::Invalid)?;
 
-    let callback_port = resolve_oauth_callback_port(
-        runtime.repositories.app_settings.as_ref(),
-        handles.pool_service,
-    )
-    .await;
     let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
 
     // A previous Save whose sign-out did not finish already stored the client
@@ -619,6 +623,8 @@ pub async fn clear_preregistered_oauth_client(
     // profile (e.g. after a master key reset) must not block clearing the client.
     ensure_http_transport(&installed, server_id)?;
 
+    // Looked up once the server's lock is released: probing the callback
+    // ports can take over a second, and nothing the lock guards decides it.
     let callback_port = || async {
         resolve_oauth_callback_port(
             runtime.repositories.app_settings.as_ref(),
@@ -645,7 +651,7 @@ pub async fn clear_preregistered_oauth_client(
         );
         return Ok(callback_port().await);
     }
-    let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
+    let registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
 
     // Tear down live instance, pending OAuth flows, and tokens before deleting,
     // holding the registration lock so a sign-in that started earlier can't
@@ -669,6 +675,7 @@ pub async fn clear_preregistered_oauth_client(
                 "Signed out, but the OAuth client credentials could not be cleared: {e}"
             ))
         })?;
+    drop(registration_lock);
 
     info!(
         space_id = %space_id,
@@ -1342,6 +1349,66 @@ mod tests {
         let saved = set("new").await.unwrap();
         assert!(signed_in().await);
         assert!(!saved.reauth_required);
+    }
+
+    #[tokio::test]
+    async fn set_probes_callback_ports_without_holding_the_server_lock() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        // Every candidate port is taken: resolving the port waits for a
+        // stopping gateway to release one before it picks another
+        let held = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let _hold_default =
+            std::net::TcpListener::bind(("127.0.0.1", branding::DEFAULT_OAUTH_CALLBACK_PORT)).ok();
+        runtime
+            .repositories
+            .app_settings
+            .set(
+                "oauth.callback_port",
+                &held.local_addr().unwrap().port().to_string(),
+            )
+            .await
+            .unwrap();
+
+        let set = {
+            let runtime = runtime.clone();
+            tokio::spawn(async move {
+                set_preregistered_oauth_client(
+                    &runtime,
+                    space.id,
+                    "srv",
+                    SetOutboundOAuthClientInput {
+                        client_id: "cid".to_string(),
+                        client_secret: None,
+                        clear_client_secret: false,
+                        token_endpoint_auth_method: None,
+                        redirect_host: None,
+                        scopes: None,
+                    },
+                    OutboundOAuthRuntimeHandles::default(),
+                )
+                .await
+            })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        // Meanwhile the server's lock stays free: its token saves aren't held up
+        let lock = tokio::time::timeout(
+            std::time::Duration::from_millis(500),
+            RegistrationGuards::shared().lock(space.id, "srv"),
+        )
+        .await
+        .expect("the server's lock is not held while callback ports are probed");
+        drop(lock);
+        set.await.unwrap().expect("set");
     }
 
     #[tokio::test]

@@ -287,11 +287,12 @@ impl RuntimeBuilder {
             source,
         })?;
 
-        let server_discovery = Arc::new(
-            ServerDiscoveryService::new(data_dir.clone(), spaces_dir.clone())
-                .with_registry_api(config.registry_url.clone())
-                .with_settings_service(app_settings_service.clone()),
-        );
+        let mut discovery = ServerDiscoveryService::new(data_dir.clone(), spaces_dir.clone())
+            .with_settings_service(app_settings_service.clone());
+        if !config.registry_url.is_empty() {
+            discovery = discovery.with_registry_api(config.registry_url.clone());
+        }
+        let server_discovery = Arc::new(discovery);
 
         let logs_dir = match &config.log_dir {
             Some(d) => d.clone(),

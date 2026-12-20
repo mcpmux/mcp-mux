@@ -99,3 +99,5 @@ recovery/
 # SQLite sidecar files; `*.db` alone does not cover these.
 *.db-shm
 *.db-wal
+# Local headless configuration
+/gateway.toml

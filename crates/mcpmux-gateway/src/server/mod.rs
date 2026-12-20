@@ -245,12 +245,23 @@ async fn reject_foreign_requests(
     next.run(request).await
 }
 
+/// Snapshot of configured HTTP routes and per-client server restrictions.
+#[derive(Default, Clone)]
+pub struct GatewayPolicy {
+    pub endpoints: std::collections::BTreeMap<String, uuid::Uuid>,
+    /// When set, an unknown authenticated client gets no servers.
+    pub clients: Option<std::collections::BTreeMap<String, Vec<String>>>,
+}
+
+pub type LivePolicy = Arc<std::sync::RwLock<GatewayPolicy>>;
+
 /// MCP Gateway Server
 ///
 /// Self-contained server that manages its own services and lifecycle.
 /// Follows Dependency Injection pattern - all external dependencies
 /// are injected through the constructor.
 pub struct GatewayServer {
+    policy: LivePolicy,
     config: GatewayConfig,
     state: Arc<RwLock<GatewayState>>,
     services: ServiceContainer,
@@ -293,10 +304,18 @@ impl GatewayServer {
         info!("[Gateway] Services initialized successfully");
 
         Self {
+            policy: Default::default(),
             config,
             state,
             services,
         }
+    }
+
+    /// Each configured path gets a separate session manager. A session ID
+    /// from the aggregate endpoint cannot be replayed on a scoped endpoint.
+    pub fn with_policy(mut self, policy: LivePolicy) -> Self {
+        self.policy = policy;
+        self
     }
 
     /// Get a reference to the gateway state
@@ -427,7 +446,7 @@ impl GatewayServer {
         }
 
         // Create MCP handler
-        let handler =
+        let mut handler =
             McpMuxGatewayHandler::new(Arc::new(self.services.clone()), notification_bridge.clone());
 
         // Create STATEFUL MCP service (full Streamable HTTP per spec 2025-11-25)
@@ -452,19 +471,55 @@ impl GatewayServer {
         http_cfg.sse_keep_alive = Some(std::time::Duration::from_secs(30));
         http_cfg.sse_retry = Some(std::time::Duration::from_secs(3));
         http_cfg.cancellation_token = CancellationToken::new();
-        let mcp_service = StreamableHttpService::new(
-            move || {
-                debug!("[Gateway] Creating handler instance for MCP session");
-                Ok(handler.clone())
-            },
-            LocalSessionManager::default().into(),
-            http_cfg,
-        );
+        handler.policy = self.policy.clone();
+        let service = move |handler: McpMuxGatewayHandler| {
+            StreamableHttpService::new(
+                move || {
+                    debug!("[Gateway] Creating handler instance for MCP session");
+                    Ok(handler.clone())
+                },
+                LocalSessionManager::default().into(),
+                http_cfg.clone(),
+            )
+        };
 
         // Wrap MCP service with OAuth middleware. server/discover is answered
         // inside it, so unauthenticated requests still get the 401 first.
+        let aggregate = service(handler.clone());
+        let sessions = Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let scoped = move |axum::extract::Path(id): axum::extract::Path<String>,
+                           request: axum::extract::Request| {
+            use axum::response::IntoResponse;
+            use tower::ServiceExt;
+            let target = {
+                let policy = handler.policy.read().expect("gateway policy");
+                let mut cache = sessions.lock().expect("endpoint sessions");
+                cache.retain(|(name, space), _| policy.endpoints.get(name) == Some(space));
+                policy.endpoints.get(&id).map(|space| {
+                    cache
+                        .entry((id.clone(), *space))
+                        .or_insert_with(|| {
+                            let mut scoped = handler.clone();
+                            scoped.endpoint = Some((*space, id));
+                            service(scoped)
+                        })
+                        .clone()
+                })
+            };
+            async move {
+                match target {
+                    Some(svc) => svc
+                        .oneshot(request)
+                        .await
+                        .expect("infallible MCP service")
+                        .into_response(),
+                    None => axum::http::StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        };
         let mcp_routes = Router::new()
-            .nest_service("/mcp", mcp_service)
+            .route("/servers/{id}/mcp", axum::routing::any(scoped))
+            .nest_service("/mcp", aggregate)
             .layer(middleware::from_fn(reject_server_discover))
             .layer(middleware::from_fn_with_state(
                 Arc::new(self.services.clone()),

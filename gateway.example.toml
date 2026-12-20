@@ -1,0 +1,19 @@
+# Leave the remote server catalog off. Add your own servers below.
+registry = false
+
+[servers]
+# [servers.linear]
+# url = "https://mcp.linear.app/mcp"
+
+# [servers.local]
+# command = "/usr/local/bin/my-mcp-server"
+# args = ["--stdio"]
+# env = { API_KEY = "${file:/run/secrets/local_key}" }
+
+# [servers.private]
+# url = "https://example.com/mcp"
+# headers = { Authorization = "Bearer ${UPSTREAM_TOKEN}" }
+
+# Adding a clients table denies unlisted client IDs. Replace with your own ID.
+# [clients.mcp_abcd1234]
+# servers = ["linear"]

@@ -29,6 +29,10 @@ pub struct Args {
     #[arg(long, global = true)]
     pub port: Option<u16>,
 
+    /// Manage default-space servers and HTTP paths from TOML.
+    #[arg(long, env = "MCPMUX_CONFIG", global = true)]
+    pub config: Option<PathBuf>,
+
     /// Registry API URL used by `ServerDiscoveryService`. Overrides
     /// `MCPMUX_REGISTRY_URL`. Defaults to `https://api.mcpmux.com`.
     #[arg(long, env = "MCPMUX_REGISTRY_URL", value_name = "URL", global = true)]

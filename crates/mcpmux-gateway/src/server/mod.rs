@@ -64,7 +64,9 @@ pub struct GatewayConfig {
     /// Public base URL advertised in OAuth metadata.
     ///
     /// When unset, the gateway behaves as a local-only server and advertises
-    /// `http://localhost:<port>`. When set, this must be the externally
+    /// the loopback name the client dialed (`localhost`, `127.0.0.1` or
+    /// `[::1]`), falling back to `http://localhost:<port>`. When set, this must
+    /// be the externally
     /// reachable origin fronting the gateway, for example a Cloudflare Tunnel
     /// URL such as `https://mcp.example.com`.
     pub public_base_url: Option<String>,

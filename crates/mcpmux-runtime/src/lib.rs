@@ -32,7 +32,8 @@ pub use lock::DataDirLock;
 pub use logging::{default_filter, init_tracing, LogSink, TracingConfig};
 pub use outbound_oauth::{
     clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
-    OutboundOAuthError, OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
+    OutboundOAuthError, OutboundOAuthRuntimeHandles, SavedOutboundOAuthClient,
+    SetOutboundOAuthClientInput,
 };
 pub use paths::{
     control_dir, control_dir_under, control_pipe_path, control_socket_path, default_data_dir,

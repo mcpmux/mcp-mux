@@ -322,7 +322,7 @@ pub async fn set_server_oauth_client(
     let saved =
         set_preregistered_oauth_client(app_state.runtime(), space_uuid, &server_id, input, handles)
             .await;
-    let (summary, callback_port) = match saved {
+    let saved = match saved {
         Ok(saved) => saved,
         Err(e) => {
             announce_partial_change(&gateway_state, &app_handle, space_uuid, &server_id, &e).await;
@@ -335,8 +335,8 @@ pub async fn set_server_oauth_client(
     Ok(build_client_info(
         &space_id,
         server_id,
-        Some(summary),
-        callback_port,
+        Some(saved.summary),
+        saved.callback_port,
     ))
 }
 

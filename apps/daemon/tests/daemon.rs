@@ -1486,6 +1486,7 @@ async fn daemon_manages_preregistered_oauth_clients_without_leaking_secrets() {
     assert_eq!(set_data["client_id"], "hs-client-abc");
     assert_eq!(set_data["has_client_secret"], true);
     assert_eq!(set_data["redirect_host"], "localhost");
+    assert_eq!(set_data["reauth_required"], false, "no sign-in was cleared");
 
     // 5. Get, inspect, and space export MUST NEVER contain the raw secret
     let get_resp = call(

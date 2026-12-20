@@ -884,6 +884,10 @@ pub struct OAuthClientStatusResponse {
     /// Scopes requested for a user-configured client, when overridden.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scopes: Option<String>,
+    /// Set by `servers.oauth-client.set` when saving signed the server out
+    /// of its previous client: it must sign in again before it connects.
+    #[serde(default)]
+    pub reauth_required: bool,
 }
 
 /// `port.get` / `port.set` / `port.clear` response.
@@ -1218,6 +1222,19 @@ mod tests {
             extend_zeroizing(&mut buf, chunk);
         }
         assert_eq!(&buf[..], b"abcdefghijklmnop");
+    }
+
+    #[test]
+    fn an_oauth_client_status_from_an_older_daemon_needs_no_reauth() {
+        let older: OAuthClientStatusResponse = serde_json::from_value(serde_json::json!({
+            "server_id": "hubspot", "space_id": "s", "user_configured": true,
+            "has_client_secret": false, "redirect_host": "localhost",
+            "redirect_uri": "http://localhost:45819/oauth2redirect", "callback_port": 45819,
+            "localhost_redirect_uri": "http://localhost:45819/oauth2redirect",
+            "loopback_ip_redirect_uri": "http://127.0.0.1:45819/oauth2redirect"
+        }))
+        .unwrap();
+        assert!(!older.reauth_required);
     }
 
     #[test]

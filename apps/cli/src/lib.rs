@@ -461,7 +461,13 @@ async fn run_servers_oauth_client(
                 scopes: scopes.clone(),
             };
             let value = client.call(Method::ServersOAuthClientSet, &params).await?;
-            emit(&cli.output, &value, render_oauth_client_status)
+            emit(&cli.output, &value, render_oauth_client_status)?;
+            if cli.output == OutputMode::Human {
+                if let Some(hint) = reauth_hint(&value, server_id, space.as_deref()) {
+                    println!("{hint}");
+                }
+            }
+            Ok(())
         }
         OAuthClientCommand::Clear { server_id, space } => {
             confirm(
@@ -477,6 +483,18 @@ async fn run_servers_oauth_client(
             emit(&cli.output, &value, render_oauth_client_status)
         }
     }
+}
+
+/// What to run next when saving the client signed the server out.
+fn reauth_hint(value: &Value, server_id: &str, space: Option<&str>) -> Option<String> {
+    if value.get("reauth_required").and_then(Value::as_bool) != Some(true) {
+        return None;
+    }
+    let space_flag = space.map(|s| format!(" --space {s}")).unwrap_or_default();
+    Some(format!(
+        "Signed out of the previous OAuth client. Sign in again: \
+         mcpmux-cli servers auth {server_id}{space_flag}"
+    ))
 }
 
 /// Hard byte cap for reading a client secret from stdin or interactive prompt
@@ -2335,6 +2353,24 @@ mod tests {
                 "  a: npx -y pkg  [env: NODE_OPTIONS]",
             ]
         );
+    }
+
+    #[test]
+    fn a_client_save_that_signed_out_says_how_to_sign_in_again() {
+        let signed_out = serde_json::json!({"server_id": "hubspot", "reauth_required": true});
+        assert_eq!(
+            reauth_hint(&signed_out, "hubspot", Some("work")).as_deref(),
+            Some(
+                "Signed out of the previous OAuth client. Sign in again: \
+                 mcpmux-cli servers auth hubspot --space work"
+            )
+        );
+        assert!(reauth_hint(&signed_out, "hubspot", None)
+            .unwrap()
+            .ends_with("servers auth hubspot"));
+        // Kept the sign-in, or from a daemon that doesn't say
+        assert!(reauth_hint(&serde_json::json!({"reauth_required": false}), "x", None).is_none());
+        assert!(reauth_hint(&serde_json::json!({}), "x", None).is_none());
     }
 
     #[test]

@@ -2178,6 +2178,7 @@ fn build_oauth_client_status(
                 localhost_redirect_uri,
                 loopback_ip_redirect_uri,
                 scopes: summary.scopes,
+                reauth_required: false,
             }
         }
         None => OAuthClientStatusResponse {
@@ -2193,6 +2194,7 @@ fn build_oauth_client_status(
             localhost_redirect_uri,
             loopback_ip_redirect_uri,
             scopes: None,
+            reauth_required: false,
         },
     }
 }
@@ -2262,14 +2264,16 @@ async fn servers_oauth_client_set(
     let saved = set_preregistered_oauth_client(&state.runtime, space, &server_id, input, handles)
         .await
         .inspect_err(|e| announce_partial_oauth_change(state, space, &server_id, e));
-    let (summary, callback_port) = saved?;
+    let saved = saved?;
 
     state.emit(DomainEvent::ServerConfigUpdated {
         space_id: space,
         server_id: server_id.clone(),
     });
 
-    let response = build_oauth_client_status(space, server_id, Some(summary), callback_port);
+    let mut response =
+        build_oauth_client_status(space, server_id, Some(saved.summary), saved.callback_port);
+    response.reauth_required = saved.reauth_required;
     Ok(serde_json::to_value(response).expect("OAuthClientStatusResponse is serializable"))
 }
 

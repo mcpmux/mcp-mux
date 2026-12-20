@@ -214,6 +214,7 @@ async fn resolve_http_server_url(
 
 /// Tear down live connections, pending OAuth flows, stored tokens, cached
 /// availability, and in-memory `ServerManager` state for `server_id`.
+/// Returns whether the server was signed in (it had tokens, or was connected).
 ///
 /// Call it while holding [`lock_client_registration`]: an OAuth exchange or
 /// refresh in flight then can't write until the change is done, and is
@@ -224,7 +225,7 @@ async fn reset_server_oauth_runtime(
     server_id: &str,
     installed: &InstalledServer,
     handles: &OutboundOAuthRuntimeHandles<'_>,
-) -> Result<(), OutboundOAuthError> {
+) -> Result<bool, OutboundOAuthError> {
     let space_id_str = space_id.to_string();
 
     if let Some(pool) = handles.pool_service {
@@ -236,15 +237,19 @@ async fn reset_server_oauth_runtime(
     // Every step runs even when an earlier one fails; the first failure is
     // returned at the end.
     let mut failure = None;
-    if let Err(e) = runtime
+    let mut was_signed_in = installed.oauth_connected;
+    match runtime
         .repositories
         .credential
         .clear_tokens(&space_id, server_id)
         .await
     {
-        failure.get_or_insert(OutboundOAuthError::Internal(format!(
-            "Failed to clear OAuth tokens for '{server_id}': {e}"
-        )));
+        Ok(cleared) => was_signed_in |= cleared,
+        Err(e) => {
+            failure.get_or_insert(OutboundOAuthError::Internal(format!(
+                "Failed to clear OAuth tokens for '{server_id}': {e}"
+            )));
+        }
     }
 
     if let Err(e) = runtime
@@ -297,19 +302,28 @@ async fn reset_server_oauth_runtime(
         }
     }
 
-    failure.map_or(Ok(()), Err)
+    failure.map_or(Ok(was_signed_in), Err)
+}
+
+/// A pre-registered OAuth client [`set_preregistered_oauth_client`] saved.
+/// Holds no `client_secret`.
+#[derive(Debug)]
+pub struct SavedOutboundOAuthClient {
+    pub summary: OutboundOAuthClientSummary,
+    pub callback_port: u16,
+    /// Saving signed the server out of its previous client: it needs a new
+    /// sign-in before it can connect.
+    pub reauth_required: bool,
 }
 
 /// Save or update a pre-registered OAuth client for an installed HTTP server.
-///
-/// Returns `(summary, callback_port)` — the raw `client_secret` is never returned.
 pub async fn set_preregistered_oauth_client(
     runtime: &Runtime,
     space_id: Uuid,
     server_id: &str,
     input: SetOutboundOAuthClientInput,
     handles: OutboundOAuthRuntimeHandles<'_>,
-) -> Result<(OutboundOAuthClientSummary, u16), OutboundOAuthError> {
+) -> Result<SavedOutboundOAuthClient, OutboundOAuthError> {
     // Held from the reads of the server and its current client until the new
     // client is written: a sign-in, refresh, disable or logout can't change
     // them in between. Upgraded to a registration lock (superseding the
@@ -512,27 +526,30 @@ pub async fn set_preregistered_oauth_client(
         OutboundOAuthError::Internal(format!("Failed to save OAuth client credentials: {e}"))
     })?;
 
-    if credentials_unchanged {
+    let reauth_required = if credentials_unchanged {
         // The tokens were issued to this same client: the connection, and a
         // sign-in in progress, stay. (One that finishes with the old redirect
         // host doesn't overwrite the new one: see `record_accepted_redirect_uri`.)
         drop(lock);
+        false
     } else {
         // Then tear down the live instance, pending OAuth flows and the old
         // client's tokens. Saved first so a failed save leaves the server signed
         // in with its old client; the lock keeps a sign-in or refresh in flight
         // from writing in between.
         let _registration_lock = RegistrationGuards::shared().upgrade(space_id, server_id, lock);
-        reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles)
-            .await
-            .map_err(|e| {
-                OutboundOAuthError::Incomplete(format!(
-                    "Saved the new OAuth client, but signing out of the previous one did not \
-                     finish ({e}); save it again to finish"
-                ))
-            })?;
+        let was_signed_in =
+            reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles)
+                .await
+                .map_err(|e| {
+                    OutboundOAuthError::Incomplete(format!(
+                        "Saved the new OAuth client, but signing out of the previous one did \
+                         not finish ({e}); save it again to finish"
+                    ))
+                })?;
         finish_pending_sign_out(settings, &sign_out_key).await;
-    }
+        was_signed_in
+    };
 
     info!(
         space_id = %space_id,
@@ -545,8 +562,11 @@ pub async fn set_preregistered_oauth_client(
     // Callers announce the change (ServerConfigUpdated) on the gateway's event
     // channel, which also reaches the runtime bus: emitting here too would
     // deliver it twice.
-    let summary = OutboundOAuthClientSummary::from(registration);
-    Ok((summary, callback_port))
+    Ok(SavedOutboundOAuthClient {
+        summary: OutboundOAuthClientSummary::from(registration),
+        callback_port,
+        reauth_required,
+    })
 }
 
 /// Clear a server's outbound OAuth client registration and revert to automatic
@@ -876,7 +896,7 @@ mod tests {
         )
         .await;
 
-        let (summary, _port) = set_preregistered_oauth_client(
+        let SavedOutboundOAuthClient { summary, .. } = set_preregistered_oauth_client(
             &runtime,
             space.id,
             "templated-profile",
@@ -936,7 +956,7 @@ mod tests {
             .is_err());
 
         // Replacing with a new secret must succeed without calling get() on the broken row!
-        let (summary, _) = set_preregistered_oauth_client(
+        let SavedOutboundOAuthClient { summary, .. } = set_preregistered_oauth_client(
             &runtime,
             space.id,
             "hubspot",
@@ -997,16 +1017,17 @@ mod tests {
             )
         };
 
-        let (summary, _) = set(Some("contacts.read  offline_access\ncontacts.read"))
-            .await
-            .unwrap();
+        let SavedOutboundOAuthClient { summary, .. } =
+            set(Some("contacts.read  offline_access\ncontacts.read"))
+                .await
+                .unwrap();
         assert_eq!(
             summary.scopes.as_deref(),
             Some("contacts.read offline_access")
         );
 
         // Omitted: kept
-        let (summary, _) = set(None).await.unwrap();
+        let SavedOutboundOAuthClient { summary, .. } = set(None).await.unwrap();
         assert_eq!(
             summary.scopes.as_deref(),
             Some("contacts.read offline_access")
@@ -1033,7 +1054,7 @@ mod tests {
         ));
 
         // Empty: removed (request the advertised scopes again)
-        let (summary, _) = set(Some("")).await.unwrap();
+        let SavedOutboundOAuthClient { summary, .. } = set(Some("")).await.unwrap();
         assert_eq!(summary.scopes, None);
     }
 
@@ -1157,14 +1178,19 @@ mod tests {
             .is_some()
         };
 
-        set(Some("s3cret"), None, None).await.unwrap();
+        let saved = set(Some("s3cret"), None, None).await.unwrap();
+        assert!(!saved.reauth_required, "there was no sign-in to clear");
         let connection = sign_in().await;
 
         // Saved again unchanged (the secret omitted or entered again), or with
         // only another redirect host: the tokens and the connection stay
-        set(None, None, None).await.unwrap();
-        set(Some("s3cret"), None, None).await.unwrap();
-        set(None, Some("127.0.0.1"), None).await.unwrap();
+        for saved in [
+            set(None, None, None).await.unwrap(),
+            set(Some("s3cret"), None, None).await.unwrap(),
+            set(None, Some("127.0.0.1"), None).await.unwrap(),
+        ] {
+            assert!(!saved.reauth_required);
+        }
         assert!(signed_in().await);
         assert!(connection.is_current());
 
@@ -1191,7 +1217,12 @@ mod tests {
         let connection = sign_in().await;
 
         // Another secret or other scopes: a new sign-in
-        set(Some("other"), None, None).await.unwrap();
+        assert!(
+            set(Some("other"), None, None)
+                .await
+                .unwrap()
+                .reauth_required
+        );
         assert!(!signed_in().await);
         assert!(!connection.is_current());
         let connection = sign_in().await;
@@ -1286,13 +1317,15 @@ mod tests {
 
         // Saving the same client again finishes the sign-out
         fail_token_deletes(false).await;
-        set("new").await.expect("the sign-out finishes");
+        let saved = set("new").await.expect("the sign-out finishes");
         assert!(!signed_in().await, "the old client's tokens are cleared");
+        assert!(saved.reauth_required);
 
         // Once it has, an unchanged save keeps the new client's sign-in
         sign_in().await;
-        set("new").await.unwrap();
+        let saved = set("new").await.unwrap();
         assert!(signed_in().await);
+        assert!(!saved.reauth_required);
     }
 
     #[tokio::test]

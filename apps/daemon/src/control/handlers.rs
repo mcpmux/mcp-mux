@@ -91,7 +91,9 @@ impl From<OutboundOAuthError> for ApiError {
         match error {
             OutboundOAuthError::Invalid(msg) => Self::invalid(msg),
             OutboundOAuthError::NotFound(msg) => Self::not_found(msg),
-            OutboundOAuthError::Internal(msg) => Self::internal(msg),
+            OutboundOAuthError::Internal(msg) | OutboundOAuthError::Incomplete(msg) => {
+                Self::internal(msg)
+            }
         }
     }
 }
@@ -2257,8 +2259,10 @@ async fn servers_oauth_client_set(
         feature_service: Some(state.feature_service.as_ref()),
     };
 
-    let (summary, callback_port) =
-        set_preregistered_oauth_client(&state.runtime, space, &server_id, input, handles).await?;
+    let saved = set_preregistered_oauth_client(&state.runtime, space, &server_id, input, handles)
+        .await
+        .inspect_err(|e| announce_partial_oauth_change(state, space, &server_id, e));
+    let (summary, callback_port) = saved?;
 
     state.emit(DomainEvent::ServerConfigUpdated {
         space_id: space,
@@ -2281,7 +2285,9 @@ async fn servers_oauth_client_clear(
     };
 
     let callback_port =
-        clear_preregistered_oauth_client(&state.runtime, space, &p.server_id, handles).await?;
+        clear_preregistered_oauth_client(&state.runtime, space, &p.server_id, handles)
+            .await
+            .inspect_err(|e| announce_partial_oauth_change(state, space, &p.server_id, e))?;
 
     state.emit(DomainEvent::ServerConfigUpdated {
         space_id: space,
@@ -2290,6 +2296,22 @@ async fn servers_oauth_client_clear(
 
     let response = build_oauth_client_status(space, p.server_id, None, callback_port);
     Ok(serde_json::to_value(response).expect("OAuthClientStatusResponse is serializable"))
+}
+
+/// A client change that failed part-way still changed what is stored: announce
+/// it so clients show the current state.
+fn announce_partial_oauth_change(
+    state: &ControlState,
+    space: Uuid,
+    server_id: &str,
+    error: &OutboundOAuthError,
+) {
+    if matches!(error, OutboundOAuthError::Incomplete(_)) {
+        state.emit(DomainEvent::ServerConfigUpdated {
+            space_id: space,
+            server_id: server_id.to_string(),
+        });
+    }
 }
 
 async fn mark_unavailable(state: &ControlState, space: Uuid, server_id: &str) {

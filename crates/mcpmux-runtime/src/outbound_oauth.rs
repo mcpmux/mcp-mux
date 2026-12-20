@@ -10,7 +10,8 @@
 //! - Same-`client_id` guard on secret preservation (prevents silent cross-app secret carryover)
 //! - Partial-update preservation of `token_endpoint_auth_method` and `redirect_host`
 //! - Changes under the server's registration lock (an in-flight OAuth exchange or
-//!   refresh can't clobber them), saving before the teardown
+//!   refresh can't clobber them), saving before the teardown; a teardown that
+//!   doesn't finish stays pending, so the next Save of the same client finishes it
 //! - Unconditional `ServerManager` + feature-availability reset (works for disabled servers
 //!   and when the gateway is stopped)
 
@@ -41,6 +42,28 @@ pub enum OutboundOAuthError {
     NotFound(String),
     #[error("{0}")]
     Internal(String),
+    /// The change was partly applied (e.g. the new client was saved but the
+    /// sign-out of the previous one failed): callers still announce it, so
+    /// what is shown matches what is stored.
+    #[error("{0}")]
+    Incomplete(String),
+}
+
+/// App setting recording that a saved client's sign-out of the previous one
+/// has not finished, keyed by Space and server.
+fn sign_out_pending_key(space_id: Uuid, server_id: &str) -> String {
+    format!("oauth.client_sign_out_pending.{space_id}.{server_id}")
+}
+
+/// Forget a pending sign-out once one has finished.
+async fn finish_pending_sign_out(settings: &dyn AppSettingsRepository, key: &str) {
+    if let Err(e) = settings.delete(key).await {
+        // Kept, it only makes the next Save sign out once more
+        warn!(
+            "[OutboundOAuth] Failed to clear the pending sign-out marker: {}",
+            e
+        );
+    }
 }
 
 /// Input for saving a pre-registered OAuth client.
@@ -413,19 +436,33 @@ pub async fn set_preregistered_oauth_client(
     .await;
     let redirect_uri = branding::oauth_callback_uri_for_host(redirect_host, callback_port);
 
+    // A previous Save whose sign-out did not finish already stored the client
+    // being saved, so it looks unchanged: this Save must sign out regardless,
+    // or the previous client's tokens would survive it.
+    let settings = runtime.repositories.app_settings.as_ref();
+    let sign_out_key = sign_out_pending_key(space_id, server_id);
+    let sign_out_pending = settings
+        .get(&sign_out_key)
+        .await
+        .map_err(|e| {
+            OutboundOAuthError::Internal(format!("Failed to read the OAuth sign-out state: {e}"))
+        })?
+        .is_some();
+
     // Whether the tokens stored now were issued to the client being saved: same
     // server origin, client_id, secret, auth method and scopes as the saved
     // custom client. (After the server moved to another origin, its tokens must
     // never be sent there.)
     let existing_user_client = existing_summary.as_ref().filter(|s| s.user_configured);
-    let mut credentials_unchanged = existing_user_client.is_some_and(|s| {
-        extract_origin(&s.server_url).is_some()
-            && extract_origin(&s.server_url) == extract_origin(&server_url)
-            && s.client_id == client_id
-            && s.token_endpoint_auth_method == auth_method
-            && s.scopes == scopes
-            && s.has_client_secret == effective_secret.is_some()
-    });
+    let mut credentials_unchanged = !sign_out_pending
+        && existing_user_client.is_some_and(|s| {
+            extract_origin(&s.server_url).is_some()
+                && extract_origin(&s.server_url) == extract_origin(&server_url)
+                && s.client_id == client_id
+                && s.token_endpoint_auth_method == auth_method
+                && s.scopes == scopes
+                && s.has_client_secret == effective_secret.is_some()
+        });
     if credentials_unchanged && secret_from_input {
         // A secret was entered: unchanged only if it is the one saved
         let saved = repo.get(&space_id, server_id).await.ok().flatten();
@@ -462,6 +499,15 @@ pub async fn set_preregistered_oauth_client(
         updated_at: now,
     };
 
+    if !credentials_unchanged {
+        // Recorded before the new client is saved, and removed only once the
+        // sign-out below has finished: a Save after a failed (or interrupted)
+        // sign-out then signs out too.
+        settings.set(&sign_out_key, "1").await.map_err(|e| {
+            OutboundOAuthError::Internal(format!("Failed to save OAuth client credentials: {e}"))
+        })?;
+    }
+
     repo.save(&registration).await.map_err(|e| {
         OutboundOAuthError::Internal(format!("Failed to save OAuth client credentials: {e}"))
     })?;
@@ -480,11 +526,12 @@ pub async fn set_preregistered_oauth_client(
         reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles)
             .await
             .map_err(|e| {
-                OutboundOAuthError::Internal(format!(
+                OutboundOAuthError::Incomplete(format!(
                     "Saved the new OAuth client, but signing out of the previous one did not \
-                     finish ({e}); log out of the server to finish"
+                     finish ({e}); save it again to finish"
                 ))
             })?;
+        finish_pending_sign_out(settings, &sign_out_key).await;
     }
 
     info!(
@@ -567,7 +614,14 @@ pub async fn clear_preregistered_oauth_client(
     // Tear down live instance, pending OAuth flows, and tokens before deleting,
     // holding the registration lock so a sign-in that started earlier can't
     // write the registration back after it is deleted.
-    reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles).await?;
+    reset_server_oauth_runtime(runtime, space_id, server_id, &installed, &handles)
+        .await
+        .map_err(|e| OutboundOAuthError::Incomplete(e.to_string()))?;
+    finish_pending_sign_out(
+        runtime.repositories.app_settings.as_ref(),
+        &sign_out_pending_key(space_id, server_id),
+    )
+    .await;
 
     runtime
         .repositories
@@ -575,7 +629,9 @@ pub async fn clear_preregistered_oauth_client(
         .delete(&space_id, server_id)
         .await
         .map_err(|e| {
-            OutboundOAuthError::Internal(format!("Failed to clear OAuth client credentials: {e}"))
+            OutboundOAuthError::Incomplete(format!(
+                "Signed out, but the OAuth client credentials could not be cleared: {e}"
+            ))
         })?;
 
     info!(
@@ -1142,6 +1198,101 @@ mod tests {
         set(None, None, Some("read")).await.unwrap();
         assert!(!signed_in().await);
         assert!(!connection.is_current());
+    }
+
+    #[tokio::test]
+    async fn saving_again_after_a_failed_sign_out_finishes_it() {
+        let (_dir, runtime, space) = test_runtime().await;
+        install_http_server(
+            &runtime,
+            &space,
+            "srv",
+            "https://mcp.example.com/",
+            true,
+            None,
+        )
+        .await;
+        let set = |client_id: &str| {
+            set_preregistered_oauth_client(
+                &runtime,
+                space.id,
+                "srv",
+                SetOutboundOAuthClientInput {
+                    client_id: client_id.to_string(),
+                    client_secret: None,
+                    clear_client_secret: false,
+                    token_endpoint_auth_method: None,
+                    redirect_host: None,
+                    scopes: None,
+                },
+                OutboundOAuthRuntimeHandles::default(),
+            )
+        };
+        let sign_in = || async {
+            mcpmux_core::CredentialRepository::save(
+                runtime.repositories.credential.as_ref(),
+                &mcpmux_core::Credential::access_token(space.id, "srv", "live", None),
+            )
+            .await
+            .unwrap();
+        };
+        let signed_in = || async {
+            mcpmux_core::CredentialRepository::get(
+                runtime.repositories.credential.as_ref(),
+                &space.id,
+                "srv",
+                &mcpmux_core::CredentialType::AccessToken,
+            )
+            .await
+            .unwrap()
+            .is_some()
+        };
+        // Deleting tokens fails while the trigger exists (like a database error)
+        let database = &runtime.database;
+        let fail_token_deletes = |fail: bool| async move {
+            let sql = if fail {
+                "CREATE TRIGGER keep_tokens BEFORE DELETE ON credentials \
+                 BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END;"
+            } else {
+                "DROP TRIGGER keep_tokens;"
+            };
+            database
+                .lock()
+                .await
+                .connection()
+                .execute_batch(sql)
+                .unwrap();
+        };
+
+        set("old").await.unwrap();
+        sign_in().await;
+
+        // The new client is saved, but its sign-out of the old one fails
+        fail_token_deletes(true).await;
+        let err = set("new").await.expect_err("the sign-out fails");
+        assert!(matches!(err, OutboundOAuthError::Incomplete(_)), "{err}");
+        assert!(
+            signed_in().await,
+            "the old client's tokens are still stored"
+        );
+        let saved = runtime
+            .repositories
+            .backend_oauth
+            .get_summary(&space.id, "srv")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.client_id, "new");
+
+        // Saving the same client again finishes the sign-out
+        fail_token_deletes(false).await;
+        set("new").await.expect("the sign-out finishes");
+        assert!(!signed_in().await, "the old client's tokens are cleared");
+
+        // Once it has, an unchanged save keeps the new client's sign-in
+        sign_in().await;
+        set("new").await.unwrap();
+        assert!(signed_in().await);
     }
 
     #[tokio::test]

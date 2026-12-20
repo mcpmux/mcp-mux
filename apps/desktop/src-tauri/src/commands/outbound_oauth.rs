@@ -19,7 +19,7 @@ use std::sync::Arc;
 use mcpmux_core::{branding, DomainEvent, OutboundOAuthClientSummary};
 use mcpmux_runtime::outbound_oauth::{
     clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
-    OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
+    OutboundOAuthError, OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
 };
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, State};
@@ -204,6 +204,20 @@ async fn emit_server_config_updated(
     }
 }
 
+/// A client change that failed part-way still changed what is stored: announce
+/// it so the UI shows the current state.
+async fn announce_partial_change(
+    gateway_state: &Arc<RwLock<GatewayAppState>>,
+    app_handle: &tauri::AppHandle,
+    space_uuid: Uuid,
+    server_id: &str,
+    error: &OutboundOAuthError,
+) {
+    if matches!(error, OutboundOAuthError::Incomplete(_)) {
+        emit_server_config_updated(gateway_state, app_handle, space_uuid, server_id).await;
+    }
+}
+
 /// Get McpMux's active OAuth Redirect URLs (for copying into an external OAuth app).
 #[tauri::command]
 pub async fn get_oauth_redirect_info(
@@ -305,10 +319,16 @@ pub async fn set_server_oauth_client(
         feature_service: feature_service.as_deref(),
     };
 
-    let (summary, callback_port) =
+    let saved =
         set_preregistered_oauth_client(app_state.runtime(), space_uuid, &server_id, input, handles)
-            .await
-            .map_err(|e| e.to_string())?;
+            .await;
+    let (summary, callback_port) = match saved {
+        Ok(saved) => saved,
+        Err(e) => {
+            announce_partial_change(&gateway_state, &app_handle, space_uuid, &server_id, &e).await;
+            return Err(e.to_string());
+        }
+    };
 
     emit_server_config_updated(&gateway_state, &app_handle, space_uuid, &server_id).await;
 
@@ -344,10 +364,20 @@ pub async fn clear_server_oauth_client(
         feature_service: feature_service.as_deref(),
     };
 
-    let callback_port =
-        clear_preregistered_oauth_client(app_state.runtime(), space_uuid, &server_id, handles)
-            .await
-            .map_err(|e| e.to_string())?;
+    let callback_port = match clear_preregistered_oauth_client(
+        app_state.runtime(),
+        space_uuid,
+        &server_id,
+        handles,
+    )
+    .await
+    {
+        Ok(port) => port,
+        Err(e) => {
+            announce_partial_change(&gateway_state, &app_handle, space_uuid, &server_id, &e).await;
+            return Err(e.to_string());
+        }
+    };
 
     emit_server_config_updated(&gateway_state, &app_handle, space_uuid, &server_id).await;
 

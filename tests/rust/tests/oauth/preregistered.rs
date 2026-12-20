@@ -1233,6 +1233,67 @@ async fn callback_server_shutdown_releases_port_and_fallback_port_is_stable() {
     manager3.shutdown_callback_server().await;
 }
 
+/// Checking whether the gateway may take a port, while the callback server
+/// runs, asks that server for its port. A probe would find the server's own
+/// port taken, wait for it, and save a new fallback port, moving the redirect
+/// URL users register.
+#[tokio::test]
+async fn a_gateway_port_check_asks_the_running_callback_server() {
+    use mcpmux_core::AppSettingsRepository;
+    use mcpmux_storage::SqliteAppSettingsRepository;
+
+    let pool = tests::services::test_pool_service();
+    let live_port = pool.oauth_manager().ensure_callback_port().await.unwrap();
+
+    let db = Arc::new(Mutex::new(Database::open_in_memory().unwrap()));
+    let settings: Arc<dyn AppSettingsRepository> =
+        Arc::new(SqliteAppSettingsRepository::new(Arc::clone(&db)));
+    settings
+        .set("oauth.callback_port", &live_port.to_string())
+        .await
+        .unwrap();
+    let other_port = loop {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        if port != live_port && port != branding::DEFAULT_OAUTH_CALLBACK_PORT {
+            break port;
+        }
+    };
+
+    let started = std::time::Instant::now();
+    assert!(
+        mcpmux_runtime::is_reserved_for_oauth_callbacks(settings.as_ref(), Some(&pool), live_port)
+            .await
+    );
+    assert!(
+        !mcpmux_runtime::is_reserved_for_oauth_callbacks(
+            settings.as_ref(),
+            Some(&pool),
+            other_port
+        )
+        .await
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "nothing is probed"
+    );
+    assert_eq!(
+        settings.get("oauth.callback_fallback_port").await.unwrap(),
+        None,
+        "no new fallback port is saved"
+    );
+    assert!(
+        mcpmux_runtime::is_reserved_for_oauth_callbacks(
+            settings.as_ref(),
+            Some(&pool),
+            branding::DEFAULT_OAUTH_CALLBACK_PORT
+        )
+        .await
+    );
+
+    pool.oauth_manager().shutdown_callback_server().await;
+}
+
 /// S3: If another local process already holds `[::1]:{port}` (IPv6 loopback),
 /// McpMux must not silently ignore `AddrInUse` and hand out that hijacked port
 /// for `http://localhost:{port}/oauth2redirect`.

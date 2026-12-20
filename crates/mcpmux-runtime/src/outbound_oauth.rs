@@ -139,6 +139,22 @@ pub async fn resolve_oauth_callback_port(
     OutboundOAuthManager::plan_callback_port(Some(settings_repo)).await
 }
 
+/// Whether the gateway must not listen on `port`: the OAuth callback server
+/// needs it (its port, or the default one), and the redirect URL users
+/// register would stop matching if the gateway took it.
+///
+/// Pass the live gateway's pool when there is one: its running callback
+/// server then reports its own port, instead of a probe finding that port
+/// taken and saving a new fallback port.
+pub async fn is_reserved_for_oauth_callbacks(
+    settings_repo: &dyn AppSettingsRepository,
+    pool_service: Option<&PoolService>,
+    port: u16,
+) -> bool {
+    port == branding::DEFAULT_OAUTH_CALLBACK_PORT
+        || port == resolve_oauth_callback_port(settings_repo, pool_service).await
+}
+
 /// Verify that `installed`'s cached definition declares an HTTP transport,
 /// without resolving inputs or linked credential profiles.
 fn ensure_http_transport(

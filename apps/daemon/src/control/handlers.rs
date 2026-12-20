@@ -39,8 +39,9 @@ use mcpmux_gateway::{
     PoolService, ServerKey, ServerManager,
 };
 use mcpmux_runtime::outbound_oauth::{
-    clear_preregistered_oauth_client, resolve_oauth_callback_port, set_preregistered_oauth_client,
-    OutboundOAuthError, OutboundOAuthRuntimeHandles, SetOutboundOAuthClientInput,
+    clear_preregistered_oauth_client, is_reserved_for_oauth_callbacks, resolve_oauth_callback_port,
+    set_preregistered_oauth_client, OutboundOAuthError, OutboundOAuthRuntimeHandles,
+    SetOutboundOAuthClientInput,
 };
 use mcpmux_runtime::Runtime;
 use mcpmux_storage::{InboundClient, InboundClientRepository, RegistrationType};
@@ -3216,14 +3217,13 @@ async fn port_set(state: &ControlState, p: PortSetParams) -> Result<serde_json::
     if p.port == 0 {
         return Err(ApiError::invalid("port must be between 1 and 65535"));
     }
-    // The OAuth callback server needs its port: the redirect URL users
-    // register would stop matching if the gateway took it.
-    let callback_port = resolve_oauth_callback_port(
+    if is_reserved_for_oauth_callbacks(
         state.runtime.repositories.app_settings.as_ref(),
         Some(state.pool_service.as_ref()),
+        p.port,
     )
-    .await;
-    if p.port == callback_port || p.port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+    .await
+    {
         return Err(ApiError::invalid(format!(
             "port {} is reserved for OAuth callbacks; choose a different gateway port",
             p.port

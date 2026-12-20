@@ -1256,7 +1256,11 @@ pub async fn get_gateway_port_settings(
 /// (1024–65535). Ports ≤ 1023 are rejected to avoid privileged-port
 /// surprises on Unix.
 #[tauri::command]
-pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Result<(), String> {
+pub async fn set_gateway_port(
+    port: u16,
+    app_state: State<'_, AppState>,
+    manager_state: State<'_, Arc<RwLock<ServerManagerState>>>,
+) -> Result<(), String> {
     if port < 1024 {
         return Err(format!(
             "Port {} is in the privileged range (≤ 1023). Choose a port between 1024 and 65535.",
@@ -1264,12 +1268,14 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
         ));
     }
 
-    // The OAuth callback server needs its port: the redirect URL users register
-    // would stop matching if the gateway took it.
-    let callback_port =
-        mcpmux_runtime::resolve_oauth_callback_port(app_state.settings_repository.as_ref(), None)
-            .await;
-    if port == callback_port || port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+    let pool_service = manager_state.read().await.pool_service.clone();
+    if mcpmux_runtime::is_reserved_for_oauth_callbacks(
+        app_state.settings_repository.as_ref(),
+        pool_service.as_deref(),
+        port,
+    )
+    .await
+    {
         return Err(format!(
             "Port {port} is reserved for OAuth callbacks. Choose a different gateway port."
         ));

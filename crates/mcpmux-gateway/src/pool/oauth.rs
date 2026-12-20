@@ -1838,26 +1838,35 @@ impl OutboundOAuthManager {
                     };
                     // Re-read under the lock: a save of the same client that kept
                     // this sign-in (e.g. another redirect host) must not be undone
-                    // by the copy read before discovery.
-                    let mut updated = match backend_oauth_repo.get(&space_id, server_id).await {
-                        Ok(Some(current))
+                    // by the copy read before discovery. When the current client
+                    // can't be read, or is another one, nothing is cached: the
+                    // cache only spares a later discovery.
+                    match backend_oauth_repo.get(&space_id, server_id).await {
+                        Ok(Some(mut current))
                             if current.user_configured && current.client_id == reg.client_id =>
                         {
-                            current
+                            current.server_url = server_url.to_string();
+                            current.metadata = Some(discovered_metadata.clone());
+                            current.updated_at = chrono::Utc::now();
+                            if let Err(e) = self
+                                .save_registration(backend_oauth_repo.as_ref(), &current)
+                                .await
+                            {
+                                warn!(
+                                    "[OAuth] Failed to cache metadata on pre-registered client \
+                                     {}/{}: {}",
+                                    space_id, server_id, e
+                                );
+                            }
                         }
-                        _ => reg.clone(),
-                    };
-                    updated.server_url = server_url.to_string();
-                    updated.metadata = Some(discovered_metadata.clone());
-                    updated.updated_at = chrono::Utc::now();
-                    if let Err(e) = self
-                        .save_registration(backend_oauth_repo.as_ref(), &updated)
-                        .await
-                    {
-                        warn!(
-                            "[OAuth] Failed to cache metadata on pre-registered client {}/{}: {}",
+                        Ok(_) => debug!(
+                            "[OAuth] Client of {}/{} changed during discovery; metadata not cached",
+                            space_id, server_id
+                        ),
+                        Err(e) => warn!(
+                            "[OAuth] Could not re-read the client of {}/{} ({}); metadata not cached",
                             space_id, server_id, e
-                        );
+                        ),
                     }
                 }
 

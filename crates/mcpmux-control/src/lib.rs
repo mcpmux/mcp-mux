@@ -1078,8 +1078,9 @@ where
 ///
 /// Best effort against leaving secrets in freed memory: the frame buffer is
 /// wiped on drop, and so is each smaller buffer it outgrows. Copies outside
-/// this function (the reader's own buffer, strings in the parsed value) are
-/// the caller's to handle; see [`take_params`].
+/// this function are not: the reader's own buffer (e.g. a `BufReader` around
+/// the connection) keeps the raw frame until it is overwritten, and strings in
+/// the parsed value are the caller's to handle; see [`take_params`].
 pub async fn read_frame<R, T>(reader: &mut R) -> Result<T, FrameError>
 where
     R: tokio::io::AsyncBufRead + Unpin,
@@ -1113,8 +1114,10 @@ where
 /// Deserialize a request's params by moving them out of the envelope.
 ///
 /// Strings move into `T` instead of being copied, so a secret in the params
-/// (e.g. `servers.oauth-client.set`'s `client_secret`) is left only in `T`,
-/// which can wipe it, and not also in the envelope's `serde_json::Value`.
+/// (e.g. `servers.oauth-client.set`'s `client_secret`) isn't also kept in the
+/// envelope's `serde_json::Value`, and `T` can wipe it. Best effort only:
+/// earlier copies (the connection's read buffer holding the raw frame,
+/// serde_json's buffer for a string it unescaped) are not wiped.
 pub fn take_params<T: DeserializeOwned>(request: &mut RequestEnvelope) -> serde_json::Result<T> {
     let params = std::mem::take(&mut request.params);
     if params.is_null() {

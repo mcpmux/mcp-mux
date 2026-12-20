@@ -69,6 +69,7 @@ impl std::fmt::Debug for RegisteredClient {
     }
 }
 
+/// Wipes this copy of the secret; copies handed to rmcp and oauth2 are not.
 impl Drop for RegisteredClient {
     fn drop(&mut self) {
         if let Some(ref mut secret) = self.client_secret {

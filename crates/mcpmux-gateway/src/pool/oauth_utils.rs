@@ -298,6 +298,8 @@ pub fn configure_registered_client(
         OAuthClientConfig::new(&client.client_id, redirect_uri).with_scopes(scopes.to_vec());
 
     if let Some(secret) = client.client_secret.as_deref() {
+        // rmcp keeps its own copy (and hands one to oauth2's `ClientSecret`),
+        // which isn't wiped when dropped
         config = config.with_client_secret(secret);
 
         let registered_method = client

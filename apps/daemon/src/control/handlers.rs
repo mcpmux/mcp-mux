@@ -288,8 +288,9 @@ pub async fn dispatch(
         Method::ServersAuthenticate => servers_authenticate(state, params(request)?).await,
         Method::OAuthRedirectUri => oauth_redirect_uri(state).await,
         Method::ServersOAuthClientGet => servers_oauth_client_get(state, params(request)?).await,
-        // Moved out of the envelope, so the client secret is left only in the
-        // params struct, which wipes it.
+        // Moved out of the envelope, so the parsed client secret isn't also
+        // kept there; the params struct wipes its copy. (The raw frame stays
+        // in the connection's read buffer until it is overwritten.)
         Method::ServersOAuthClientSet => {
             let params = mcpmux_control::take_params(request)
                 .map_err(|e| ApiError::invalid(e.to_string()))?;

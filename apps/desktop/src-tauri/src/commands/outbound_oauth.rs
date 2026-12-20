@@ -6,7 +6,11 @@
 //! - `client_secret` is stored encrypted at rest via `OutboundOAuthRepository`.
 //! - `client_secret` is NEVER returned over IPC (`ServerOAuthClientInfo` structurally
 //!   omits it and only reports `hasClientSecret`).
-//! - `client_secret` is NEVER written to logs (redacted in `Debug`, zeroized on `Drop`).
+//! - `client_secret` is NEVER written to logs (redacted in `Debug`).
+//! - The request's copy of `client_secret` is zeroized on `Drop`. That is best
+//!   effort: copies made on the way in (the IPC message, serde's buffers) and
+//!   those the OAuth libraries keep (rmcp's `OAuthClientConfig`, oauth2's
+//!   `ClientSecret`) are not wiped.
 //! - Read commands use `get_summary` / `list_summaries_for_space`, so stored secrets
 //!   are not decrypted, and resolve the callback port by probing: candidate ports are
 //!   bound and released, never kept. Only when none is free, even after a stopping
@@ -105,6 +109,7 @@ impl std::fmt::Debug for SetServerOAuthClientRequest {
     }
 }
 
+/// Wipes this copy of the secret only; see the module docs for the others.
 impl Drop for SetServerOAuthClientRequest {
     fn drop(&mut self) {
         if let Some(ref mut secret) = self.client_secret {

@@ -480,6 +480,8 @@ impl std::fmt::Debug for OutboundOAuthRegistration {
     }
 }
 
+/// Wipes this copy of the secret. Best effort: copies made elsewhere (when it
+/// was decrypted or deserialized, or handed to the OAuth libraries) are not.
 impl Drop for OutboundOAuthRegistration {
     fn drop(&mut self) {
         if let Some(ref mut secret) = self.client_secret {

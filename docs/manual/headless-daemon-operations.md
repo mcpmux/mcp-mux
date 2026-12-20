@@ -314,3 +314,5 @@ exclusive lock refuses the second process.
 - Control-socket integration tests: ping/status, doctor, protocol version
   mismatch, unknown method, live event streaming, and registry list against a
   spawned daemon
+
+See also [local web console and browser OAuth](headless-console.md).

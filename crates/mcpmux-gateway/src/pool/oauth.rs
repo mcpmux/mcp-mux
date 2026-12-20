@@ -124,6 +124,7 @@ pub struct OAuthCompleteEvent {
 /// If the preferred port is unavailable, a dynamic port is allocated and persisted
 /// for future use.
 pub struct OutboundOAuthManager {
+    pub web_redirect: std::sync::OnceLock<String>,
     /// Pending flows keyed by OAuth state parameter (for callback routing)
     pending_by_state: Arc<DashMap<String, PendingOAuthFlow>>,
     /// Active flow state by space+server (for duplicate detection)
@@ -160,6 +161,7 @@ impl OutboundOAuthManager {
     pub fn new() -> Self {
         let (completion_tx, _) = tokio::sync::broadcast::channel(32);
         Self {
+            web_redirect: Default::default(),
             pending_by_state: Arc::new(DashMap::new()),
             active_by_server: Arc::new(DashMap::new()),
             oauth_states: Arc::new(DashMap::new()),
@@ -664,7 +666,7 @@ impl OutboundOAuthManager {
                     |AxumState(pending): AxumState<Arc<DashMap<String, PendingOAuthFlow>>>,
                      Query(callback): Query<OAuthCallback>| async move {
                         let state = &callback.state;
-                        let state_short = if state.len() > 8 { &state[..8] } else { state };
+                        let state_short = state.get(..8).unwrap_or("short");
 
                         info!(
                             "[OAuth] Callback received on shared server, state={}",
@@ -835,7 +837,7 @@ impl OutboundOAuthManager {
     /// Routes the callback to the appropriate pending flow based on the state parameter.
     pub fn handle_callback(&self, callback: OAuthCallback) -> Result<(), String> {
         let state = &callback.state;
-        let state_short = if state.len() > 8 { &state[..8] } else { state };
+        let state_short = state.get(..8).unwrap_or("short");
 
         info!("[OAuth] Deep link callback received, state={}", state_short);
 
@@ -1095,7 +1097,11 @@ impl OutboundOAuthManager {
         };
 
         // Use loopback redirect URI with the shared port
-        let redirect_uri = Self::get_redirect_uri_with_port(callback_port);
+        let redirect_uri = self
+            .web_redirect
+            .get()
+            .cloned()
+            .unwrap_or_else(|| Self::get_redirect_uri_with_port(callback_port));
 
         info!(
             "[OAuth] Using shared callback server on port {}, redirect_uri={}",

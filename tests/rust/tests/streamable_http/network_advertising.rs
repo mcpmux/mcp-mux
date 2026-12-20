@@ -2,12 +2,20 @@
 //! address (`network_bind = true`) the OAuth/MCP discovery metadata must
 //! advertise the host the client actually reached it on (the request `Host`
 //! header) so a remote client gets a resolvable URL instead of `localhost`.
-//! On a loopback bind the static base URL is used regardless of `Host`.
+//! On a loopback bind only a loopback `Host` (`localhost`, `127.0.0.0/8`,
+//! `[::1]`) with an explicit port is mirrored; anything else keeps the static
+//! base URL.
 //!
-//! Drives the real `oauth_metadata` / `resource_metadata` handlers over HTTP.
+//! Drives the real `oauth_metadata` / `resource_metadata` handlers and the MCP
+//! OAuth middleware's 401 challenge over HTTP.
 
-use axum::{routing::get, Router};
+use axum::{
+    middleware,
+    routing::{any, get},
+    Router,
+};
 use mcpmux_core::{DomainEvent, ServerDiscoveryService, ServerLogManager};
+use mcpmux_gateway::mcp::mcp_oauth_middleware;
 use mcpmux_gateway::server::{
     oauth_metadata, resource_metadata, AppState, DependenciesBuilder, GatewayDependencies,
     GatewayState, ServiceContainer,
@@ -23,6 +31,7 @@ use tests::mocks::*;
 
 struct Harness {
     base: String,
+    port: u16,
     ct: CancellationToken,
 }
 
@@ -105,6 +114,13 @@ impl Harness {
                 "/.well-known/oauth-protected-resource/mcp",
                 get(resource_metadata),
             )
+            .route(
+                "/mcp",
+                any(|| async { "ok" }).layer(middleware::from_fn_with_state(
+                    services.clone(),
+                    mcp_oauth_middleware,
+                )),
+            )
             .with_state(app_state);
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
@@ -122,6 +138,7 @@ impl Harness {
 
         Self {
             base: format!("http://127.0.0.1:{port}"),
+            port,
             ct,
         }
     }
@@ -174,7 +191,7 @@ async fn network_bind_advertises_the_request_host() {
 }
 
 #[tokio::test]
-async fn loopback_bind_ignores_request_host() {
+async fn loopback_bind_ignores_a_non_loopback_host() {
     let h = Harness::start(false).await;
     let meta: serde_json::Value = reqwest::Client::new()
         .get(format!("{}/.well-known/oauth-authorization-server", h.base))
@@ -187,4 +204,72 @@ async fn loopback_bind_ignores_request_host() {
         .expect("json");
     // network_bind = false → the configured base URL is advertised, Host ignored.
     assert_eq!(meta["issuer"], "http://127.0.0.1:0");
+}
+
+#[tokio::test]
+async fn loopback_bind_mirrors_the_loopback_name_the_client_used() {
+    let h = Harness::start(false).await;
+    let client = reqwest::Client::new();
+
+    for name in ["localhost", "127.0.0.1"] {
+        let host = format!("{name}:{}", h.port);
+        let meta: serde_json::Value = client
+            .get(format!("{}/.well-known/oauth-authorization-server", h.base))
+            .header(reqwest::header::HOST, &host)
+            .send()
+            .await
+            .expect("request")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(meta["issuer"], format!("http://{host}"), "Host {host}");
+
+        let res: serde_json::Value = client
+            .get(format!(
+                "{}/.well-known/oauth-protected-resource/mcp",
+                h.base
+            ))
+            .header(reqwest::header::HOST, &host)
+            .send()
+            .await
+            .expect("request")
+            .json()
+            .await
+            .expect("json");
+        assert_eq!(res["resource"], format!("http://{host}/mcp"), "Host {host}");
+        assert_eq!(
+            res["authorization_servers"][0],
+            format!("http://{host}"),
+            "Host {host}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn loopback_bind_challenge_points_at_the_loopback_name_the_client_used() {
+    let h = Harness::start(false).await;
+    let host = format!("localhost:{}", h.port);
+
+    let response = reqwest::Client::new()
+        .post(format!("{}/mcp", h.base))
+        .header(reqwest::header::HOST, &host)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}"#)
+        .send()
+        .await
+        .expect("request");
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let challenge = response
+        .headers()
+        .get(reqwest::header::WWW_AUTHENTICATE)
+        .and_then(|v| v.to_str().ok())
+        .expect("WWW-Authenticate header")
+        .to_string();
+    let expected =
+        format!("resource_metadata=\"http://{host}/.well-known/oauth-protected-resource/mcp\"");
+    assert!(
+        challenge.contains(&expected),
+        "challenge {challenge:?} should contain {expected:?}"
+    );
 }

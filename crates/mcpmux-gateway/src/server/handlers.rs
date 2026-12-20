@@ -105,6 +105,13 @@ fn is_loopback_origin(origin: &str) -> bool {
     }
 }
 
+/// True when a `Host` header value names a port (`localhost:45818`,
+/// `[::1]:80`), as opposed to relying on the scheme default.
+fn host_has_explicit_port(host: &str) -> bool {
+    host.parse::<http::uri::Authority>()
+        .is_ok_and(|authority| authority.port_u16().is_some())
+}
+
 /// The base URL to advertise in OAuth / MCP metadata.
 ///
 /// Precedence:
@@ -126,19 +133,19 @@ pub(crate) fn effective_base_url(
     if let Some(public) = public_base_url.map(str::trim).filter(|s| !s.is_empty()) {
         return public.trim_end_matches('/').to_string();
     }
-    let requested = host_header
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .and_then(host_to_http_origin);
+    let host_header = host_header.map(str::trim).filter(|s| !s.is_empty());
+    let requested = host_header.and_then(host_to_http_origin);
     if let Some(origin) = requested {
         let usable = if network_bind {
             true
         } else {
             // A local-only bind still answers on whichever loopback name the
             // client used; a non-loopback Host is not something we advertise.
-            // Require an explicit port so the metadata never points at :80.
-            is_loopback_origin(&origin)
-                && url::Url::parse(&origin).is_ok_and(|url| url.port().is_some())
+            // Require the client to have named a port, so a bare `localhost`
+            // never makes the metadata point at :80. Read it from the raw
+            // header: the URL parser drops an explicit `:80`, which is still
+            // the right port for a gateway that listens there.
+            is_loopback_origin(&origin) && host_header.is_some_and(host_has_explicit_port)
         };
         if usable {
             return origin;
@@ -216,6 +223,64 @@ mod base_url_tests {
         assert_eq!(
             effective_base_url(None, false, Some("localhost"), LOCAL),
             LOCAL
+        );
+    }
+
+    #[test]
+    fn loopback_bind_keeps_an_explicit_default_port() {
+        // `:80` is dropped by URL normalisation but was named by the client, so
+        // a gateway listening on port 80 still mirrors the spelling it was given.
+        assert_eq!(
+            effective_base_url(None, false, Some("127.0.0.1:80"), LOCAL),
+            "http://127.0.0.1"
+        );
+        assert_eq!(
+            effective_base_url(None, false, Some("[::1]:80"), LOCAL),
+            "http://[::1]"
+        );
+    }
+
+    #[test]
+    fn loopback_bind_host_edge_cases() {
+        let cases: &[(&str, &str)] = &[
+            // Case-insensitive host, normalised to lower case.
+            ("LOCALHOST:45818", "http://localhost:45818"),
+            ("LocalHost:45818", "http://localhost:45818"),
+            // All of 127.0.0.0/8 is loopback.
+            ("127.0.0.2:45818", "http://127.0.0.2:45818"),
+            // Surrounding whitespace is trimmed.
+            ("  127.0.0.1:45818  ", "http://127.0.0.1:45818"),
+            // Look-alike domains are not loopback.
+            ("localhost.evil.com:45818", LOCAL),
+            ("127.0.0.1.nip.io:45818", LOCAL),
+            ("evil-localhost:45818", LOCAL),
+            ("sub.localhost:45818", LOCAL),
+            ("localhost.:45818", LOCAL),
+            // Userinfo, paths and garbage are never advertised.
+            ("user@127.0.0.1:45818", LOCAL),
+            ("127.0.0.1:45818/mcp", LOCAL),
+            ("127.0.0.1:notaport", LOCAL),
+            ("", LOCAL),
+        ];
+        for (host, expected) in cases {
+            assert_eq!(
+                effective_base_url(None, false, Some(host), LOCAL),
+                *expected,
+                "Host: {host:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn public_base_url_wins_on_a_loopback_bind() {
+        assert_eq!(
+            effective_base_url(
+                Some("https://mcp.example.com"),
+                false,
+                Some("127.0.0.1:45818"),
+                LOCAL
+            ),
+            "https://mcp.example.com"
         );
     }
 

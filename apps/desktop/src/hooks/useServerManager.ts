@@ -20,6 +20,7 @@ import {
   cancelAuth,
   retryConnection,
   onServerStatus,
+  onStatusesResync,
   onAuthProgress,
   onFeaturesUpdated,
   getConnectButtonLabel,
@@ -168,6 +169,14 @@ export function useServerManager({
     });
     statusPromise.then((unlisten) => unsubscribers.push(unlisten));
     listenerPromises.push(statusPromise);
+
+    // Attached: the daemon stream was (re)established, possibly to a
+    // restarted daemon. Replace the statuses wholesale.
+    const resyncPromise = onStatusesResync(() => {
+      refresh();
+    });
+    resyncPromise.then((unlisten) => unsubscribers.push(unlisten));
+    listenerPromises.push(resyncPromise);
 
     // Auth progress
     const authPromise = onAuthProgress((event: AuthProgressEvent) => {

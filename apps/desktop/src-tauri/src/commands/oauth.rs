@@ -347,10 +347,14 @@ impl ConsentError {
         }
     }
 
-    fn gateway_unavailable() -> Self {
+    fn gateway_unavailable(state: &GatewayAppState) -> Self {
         Self {
             code: "GATEWAY_UNAVAILABLE".to_string(),
-            message: "Gateway is not running".to_string(),
+            message: if state.managed_by_daemon {
+                crate::commands::gateway::ATTACHED_GATEWAY_UNAVAILABLE.to_string()
+            } else {
+                "Gateway is not running".to_string()
+            },
         }
     }
 }
@@ -380,7 +384,7 @@ pub async fn get_pending_consent(
     let gw_state = app_state
         .gateway_state
         .as_ref()
-        .ok_or_else(ConsentError::gateway_unavailable)?;
+        .ok_or_else(|| ConsentError::gateway_unavailable(&app_state))?;
 
     // Look up the consent request (expired requests are dropped)
     let lookup = {
@@ -492,7 +496,7 @@ pub async fn approve_oauth_consent(
 
     // Get gateway state
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
 
     // Take the consent request: checks the consent_token (which proves the
@@ -635,7 +639,7 @@ pub async fn get_oauth_clients(
 
     // Get gateway state and inbound client repository (direct access)
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
 
     let state = gw_state.read().await;
@@ -706,7 +710,7 @@ pub async fn approve_oauth_client(
 
     let app_state = gateway_state.read().await;
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
     let state = gw_state.read().await;
     let Some(repo) = state.inbound_client_repository() else {
@@ -795,7 +799,7 @@ pub async fn update_oauth_client(
 
     // Get gateway state and inbound client repository
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
 
     let state = gw_state.read().await;
@@ -857,7 +861,7 @@ pub async fn delete_oauth_client(
 
     // Get gateway state and inbound client repository
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
 
     let state = gw_state.read().await;
@@ -953,7 +957,7 @@ pub async fn register_api_key_client(
 ) -> Result<RegisteredApiKeyClient, String> {
     let app_state = gateway_state.read().await;
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
     let state = gw_state.read().await;
     let Some(repo) = state.inbound_client_repository() else {
@@ -1044,7 +1048,7 @@ async fn auto_map_api_key_client(
     let space_id = match locked_space_id {
         Some(s) => uuid::Uuid::parse_str(s).map_err(|e| e.to_string())?,
         None => {
-            app.space_service
+            app.space_service()
                 .get_default()
                 .await
                 .map_err(|e| e.to_string())?
@@ -1076,7 +1080,7 @@ pub async fn create_client_api_key(
 ) -> Result<RegisteredApiKeyClient, String> {
     let app_state = gateway_state.read().await;
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
     let state = gw_state.read().await;
     let Some(repo) = state.inbound_client_repository() else {
@@ -1125,7 +1129,7 @@ pub async fn list_client_api_keys(
 ) -> Result<Vec<ApiKeyInfo>, String> {
     let app_state = gateway_state.read().await;
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
     let state = gw_state.read().await;
     let Some(repo) = state.inbound_client_repository() else {
@@ -1158,7 +1162,7 @@ pub async fn revoke_client_api_key(
 ) -> Result<(), String> {
     let app_state = gateway_state.read().await;
     let Some(ref gw_state) = app_state.gateway_state else {
-        return Err("Gateway not running".to_string());
+        return Err(app_state.unavailable_reason());
     };
     let state = gw_state.read().await;
     let Some(repo) = state.inbound_client_repository() else {
@@ -1174,7 +1178,7 @@ pub async fn revoke_client_api_key(
 
 /// Open a URL without flashing a terminal window (Windows-specific)
 #[cfg(target_os = "windows")]
-fn open_url_no_flash(url: &str) -> Result<(), String> {
+pub(crate) fn open_url_no_flash(url: &str) -> Result<(), String> {
     use std::ffi::OsStr;
     use std::os::windows::ffi::OsStrExt;
     use std::ptr;
@@ -1216,7 +1220,7 @@ fn open_url_no_flash(url: &str) -> Result<(), String> {
 
 /// Open a URL using the default handler (non-Windows)
 #[cfg(not(target_os = "windows"))]
-fn open_url_no_flash(url: &str) -> Result<(), String> {
+pub(crate) fn open_url_no_flash(url: &str) -> Result<(), String> {
     open::that(url).map_err(|e| format!("Failed to open URL: {}", e))
 }
 
@@ -1336,7 +1340,7 @@ pub async fn get_oauth_client_grants(
 ) -> Result<Vec<String>, String> {
     let gw_state = gateway_state.read().await;
     let Some(ref grant_service) = gw_state.grant_service else {
-        return Err("Gateway not running".to_string());
+        return Err(gw_state.unavailable_reason());
     };
     grant_service
         .get_grants_for_space(&client_id, &space_id)
@@ -1362,7 +1366,7 @@ pub async fn grant_oauth_client_feature_set(
     let gw_state = gateway_state.read().await;
     let Some(ref grant_service) = gw_state.grant_service else {
         error!("[OAuth] Grant service unavailable (gateway not running)");
-        return Err("Gateway not running".to_string());
+        return Err(gw_state.unavailable_reason());
     };
 
     grant_service
@@ -1394,7 +1398,7 @@ pub async fn revoke_oauth_client_feature_set(
 ) -> Result<(), String> {
     let gw_state = gateway_state.read().await;
     let Some(ref grant_service) = gw_state.grant_service else {
-        return Err("Gateway not running".to_string());
+        return Err(gw_state.unavailable_reason());
     };
 
     grant_service

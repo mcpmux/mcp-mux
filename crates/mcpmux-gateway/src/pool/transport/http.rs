@@ -108,6 +108,10 @@ impl HttpTransport {
     /// Check if an error indicates OAuth is required
     fn requires_oauth(error_str: &str) -> bool {
         let error_lower = error_str.to_lowercase();
+        // Only signals the server actually used to ask for OAuth. "channel
+        // closed" / "transport channel closed" are generic transport failures
+        // (e.g. rmcp losing the session), not auth challenges: treating them
+        // as OAuth starts a DCR flow against servers that never asked for it.
         let oauth_indicators = [
             "401",
             "unauthorized",
@@ -115,8 +119,6 @@ impl HttpTransport {
             "auth required",
             "invalid_token",
             "oauth",
-            "channel closed",
-            "transport channel closed",
             "www-authenticate",
             "access token",
             "missing or invalid",
@@ -305,6 +307,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,
@@ -432,6 +439,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,
@@ -559,6 +571,11 @@ impl HttpTransport {
             }
             Ok(Err(e)) => {
                 let err_str = format!("{:#}", e);
+                debug!(
+                    server_id = %self.server_id,
+                    error = %self.without_url(err_str.clone()),
+                    "[HttpTransport] connect error"
+                );
                 if Self::requires_oauth(&err_str) {
                     info!(
                         server_id = %self.server_id,
@@ -918,8 +935,35 @@ mod tests {
     }
 
     #[test]
-    fn test_requires_oauth_channel_closed() {
-        assert!(HttpTransport::requires_oauth("transport channel closed"));
+    fn test_channel_closed_is_not_an_oauth_challenge() {
+        // rmcp's worker exits with "Transport channel closed" after any failed
+        // initialize, so the string says nothing about auth.
+        assert!(!HttpTransport::requires_oauth("transport channel closed"));
+        assert!(!HttpTransport::requires_oauth("Transport channel closed"));
+    }
+
+    #[test]
+    fn test_requires_oauth_rmcp_initialize_401() {
+        // What `format!("{:#}", e)` gives for a 401 on initialize with rmcp
+        // 3.x: the typed AuthRequired error reaches the caller, not the
+        // worker's "channel closed" exit reason.
+        assert!(HttpTransport::requires_oauth(
+            "Send message error Transport [rmcp::transport::streamable_http_client::StreamableHttpClientTransport<reqwest::async_impl::client::Client>] error: Auth required, when send initialize request"
+        ));
+    }
+
+    #[test]
+    fn test_requires_oauth_rmcp_unchallenged_401() {
+        // A 401 without a WWW-Authenticate challenge keeps its status in
+        // rmcp 3.x (`HTTP {status}`) instead of becoming AuthRequired; it
+        // must still read as an OAuth challenge now that "channel closed"
+        // no longer does.
+        assert!(HttpTransport::requires_oauth(
+            "Send message error Transport [rmcp::transport::streamable_http_client::StreamableHttpClientTransport<reqwest::async_impl::client::Client>] error: HTTP 401 Unauthorized, when send initialize request"
+        ));
+        assert!(HttpTransport::requires_oauth(
+            "error: authorization required: Bearer resource_metadata=\"https://example.com/.well-known/oauth-protected-resource\""
+        ));
     }
 
     #[test]

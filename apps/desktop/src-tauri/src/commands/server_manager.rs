@@ -20,7 +20,7 @@ use tracing::{info, warn};
 use uuid::Uuid;
 
 /// Server status for UI display
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
 pub struct ServerStatusResponse {
     pub server_id: String,
     pub status: ConnectionStatus,
@@ -36,6 +36,94 @@ pub struct ServerManagerState {
     pub pool_service: Option<Arc<mcpmux_gateway::PoolService>>,
 }
 
+/// Ask the daemon to enable or disable a server (attached mode).
+///
+/// Enabling also connects: the daemon's `servers.enable` persists the flag and
+/// drives the connection, so the desktop has nothing to do locally.
+async fn enable_or_disable_on_daemon(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+    enabled: bool,
+) -> Result<(), String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    let method = if enabled {
+        mcpmux_control::Method::ServersEnable
+    } else {
+        mcpmux_control::Method::ServersDisable
+    };
+    client
+        .call_typed::<serde_json::Value>(
+            method,
+            mcpmux_control::ServersTargetParams {
+                server_id: server_id.to_string(),
+                space_id: Some(space_id.to_string()),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Ask the daemon to drop a server's live connection, keeping it enabled
+/// (attached mode).
+async fn disconnect_on_daemon(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) -> Result<(), String> {
+    let client = app_state
+        .control_client()
+        .ok_or_else(|| "not attached to a daemon".to_string())?;
+    client
+        .call_typed::<serde_json::Value>(
+            mcpmux_control::Method::ServersDisconnect,
+            mcpmux_control::ServersDisconnectParams {
+                space_id: Some(space_id.to_string()),
+                server_id: server_id.to_string(),
+            },
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// Make the daemon drop a server's running instance and connect it again with
+/// its current configuration (attached mode).
+///
+/// `servers.enable` alone reuses a healthy instance, so new inputs, a rotated
+/// credential or an edited definition would not reach a process that is
+/// already running. Disconnecting first forces a fresh connection.
+pub(crate) async fn reconnect_on_daemon(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) -> Result<(), String> {
+    disconnect_on_daemon(app_state, space_id, server_id).await?;
+    enable_or_disable_on_daemon(app_state, space_id, server_id, true).await
+}
+
+/// The daemon's live status of one server (attached mode).
+async fn daemon_server_status(
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) -> Option<ConnectionStatus> {
+    let client = app_state.control_client()?;
+    let statuses = client
+        .call_typed::<HashMap<String, ServerStatusResponse>>(
+            mcpmux_control::Method::ServersStatus,
+            mcpmux_control::ServersStatusParams {
+                space_id: Some(space_id.to_string()),
+            },
+        )
+        .await
+        .ok()?;
+    statuses.get(server_id).map(|s| s.status)
+}
+
 // Event bridge moved to unified gateway event system in commands/gateway.rs
 // See: start_gateway_event_bridge() which handles all backend→frontend events
 
@@ -44,7 +132,25 @@ pub struct ServerManagerState {
 pub async fn get_server_statuses(
     space_id: String,
     state: State<'_, Arc<RwLock<ServerManagerState>>>,
+    app_state: State<'_, AppState>,
 ) -> Result<HashMap<String, ServerStatusResponse>, String> {
+    // In the attached mode the daemon owns the server manager and the pool,
+    // so it is the only process that knows the live status. Ask it.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        return client
+            .call_typed::<HashMap<String, ServerStatusResponse>>(
+                mcpmux_control::Method::ServersStatus,
+                mcpmux_control::ServersStatusParams {
+                    space_id: Some(space_id),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string());
+    }
+
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
     let manager_state = state.read().await;
@@ -91,6 +197,13 @@ pub async fn enable_server_v2(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    // In the attached mode the daemon owns the pool: enabling and connecting
+    // happen there, and the desktop only reports the resulting status.
+    if app_state.is_attached() {
+        enable_or_disable_on_daemon(&app_state, &space_id, &server_id, true).await?;
+        return Ok(());
+    }
 
     // Get installed server record
     let installed = app_state
@@ -198,6 +311,11 @@ pub async fn disable_server_v2(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
+    if app_state.is_attached() {
+        enable_or_disable_on_daemon(&app_state, &space_id, &server_id, false).await?;
+        return Ok(());
+    }
+
     // Get installed server record
     let installed = app_state
         .installed_server_repository
@@ -270,6 +388,56 @@ pub async fn start_auth_v2(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    // In attach mode the daemon starts the OAuth flow; the desktop opens the
+    // authorization URL it returns.
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        let resp: mcpmux_control::AuthUrlResponse = match client
+            .call_typed(
+                mcpmux_control::Method::ServersAuthenticate,
+                mcpmux_control::ServersAuthenticateParams {
+                    server_id: server_id.clone(),
+                    space_id: Some(space_id.clone()),
+                },
+            )
+            .await
+        {
+            Ok(resp) => resp,
+            Err(e) => {
+                // Stored tokens still worked, so the server connected without
+                // a new sign-in: that is success, as it is in local mode.
+                if daemon_server_status(&app_state, &space_id, &server_id).await
+                    == Some(ConnectionStatus::Connected)
+                {
+                    return Ok(());
+                }
+                return Err(e.to_string());
+            }
+        };
+        let Some(url) =
+            mcpmux_gateway::pool::oauth_utils::checked_oauth_url(&resp.authorization_url)
+        else {
+            // Don't leave the daemon waiting on a flow nobody will finish.
+            let _ = client
+                .call_typed::<serde_json::Value>(
+                    mcpmux_control::Method::ServersCancelAuth,
+                    mcpmux_control::ServersDisconnectParams {
+                        space_id: Some(space_id.clone()),
+                        server_id: server_id.clone(),
+                    },
+                )
+                .await;
+            return Err(mcpmux_gateway::pool::REFUSED_AUTH_URL.to_string());
+        };
+        // Open the parsed URL that was checked, not the raw string, and
+        // without a console flash on Windows: as `ServerManager::open_browser`.
+        crate::commands::oauth::open_url_no_flash(url.as_str())
+            .map_err(|e| format!("Failed to open browser: {e}"))?;
+        return Ok(());
+    }
 
     let manager_state = state.read().await;
     let manager = manager_state
@@ -371,6 +539,23 @@ pub async fn cancel_auth_v2(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersCancelAuth,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
     let manager_state = server_manager_state.read().await;
     let manager = manager_state
         .manager
@@ -437,6 +622,12 @@ pub async fn retry_connection(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
+    // Attached: the running instance lives in the daemon, so the daemon has
+    // to drop it before reconnecting with the new config.
+    if app_state.is_attached() {
+        return reconnect_on_daemon(&app_state, &space_id, &server_id).await;
+    }
+
     // First, remove the existing instance to force fresh connection with new config
     {
         let manager_state = state.read().await;
@@ -467,6 +658,23 @@ pub async fn logout_server(
     app_state: State<'_, AppState>,
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    if app_state.is_attached() {
+        let client = app_state
+            .control_client()
+            .ok_or_else(|| "not attached to a daemon".to_string())?;
+        client
+            .call_typed::<serde_json::Value>(
+                mcpmux_control::Method::ServersLogout,
+                mcpmux_control::ServersDisconnectParams {
+                    space_id: Some(space_id.clone()),
+                    server_id: server_id.clone(),
+                },
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
 
     let manager_state = server_manager_state.read().await;
     let manager = manager_state
@@ -562,6 +770,11 @@ pub async fn disconnect_server_v2(
     use mcpmux_core::AuthConfig;
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
+
+    if app_state.is_attached() {
+        disconnect_on_daemon(&app_state, &space_id, &server_id).await?;
+        return Ok(());
+    }
 
     let manager_state = server_manager_state.read().await;
     let manager = manager_state

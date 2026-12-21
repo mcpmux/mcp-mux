@@ -4,6 +4,8 @@ import {
   findPriorCredential,
   fillEmptyCredentialValues,
   filterNonEmptyProfileValues,
+  redactedKeys,
+  REDACTED_SECRET,
   getPriorCredentialValues,
   listCredentialProfiles,
   getCredentialProfilesForServer,
@@ -126,6 +128,23 @@ describe('credentials API (Issue #227)', () => {
       ).toEqual({
         TOKEN: 'prior-token',
       });
+    });
+  });
+
+  describe('redactedKeys', () => {
+    it('finds masked values, including text typed onto the mask', () => {
+      expect(
+        redactedKeys({
+          API_KEY: REDACTED_SECRET,
+          TOKEN: `${REDACTED_SECRET}x`,
+          URL: 'https://example.com',
+        }).sort()
+      ).toEqual(['API_KEY', 'TOKEN']);
+      expect(redactedKeys({ URL: 'https://example.com' })).toEqual([]);
+    });
+
+    it('matches the daemon placeholder', () => {
+      expect(REDACTED_SECRET).toBe('\u2022\u2022\u2022\u2022\u2022\u2022\u2022\u2022');
     });
   });
 

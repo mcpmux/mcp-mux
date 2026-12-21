@@ -8,6 +8,8 @@ export interface GatewayStatus {
   url: string | null;
   active_sessions: number;
   connected_backends: number;
+  /** True when the gateway runs inside the McpMux daemon (attached mode). */
+  managed_by_daemon?: boolean;
 }
 
 /**

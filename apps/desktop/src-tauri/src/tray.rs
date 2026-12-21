@@ -136,8 +136,8 @@ pub async fn update_tray_spaces<R: Runtime>(
     app: &AppHandle<R>,
     state: &AppState,
 ) -> tauri::Result<()> {
-    let spaces = state.space_service.list().await.unwrap_or_default();
-    let default_space = state.space_service.get_default().await.ok().flatten();
+    let spaces = state.space_service().list().await.unwrap_or_default();
+    let default_space = state.space_service().get_default().await.ok().flatten();
 
     if let Some(tray) = app.tray_by_id("mcpmux-tray") {
         let mut space_menu = SubmenuBuilder::new(app, "Switch Space");

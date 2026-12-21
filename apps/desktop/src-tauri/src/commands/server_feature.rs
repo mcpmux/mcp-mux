@@ -2,7 +2,7 @@
 //!
 //! IPC commands for querying discovered MCP features (tools, prompts, resources).
 
-use mcpmux_storage::{FeatureType, ServerFeature, ServerFeatureRepository};
+use mcpmux_storage::{FeatureType, ServerFeature};
 use serde::Serialize;
 use tauri::State;
 

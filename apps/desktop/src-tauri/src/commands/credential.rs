@@ -235,9 +235,14 @@ pub async fn find_prior_credential(
     server_id: String,
     input_ids: Option<Vec<String>>,
 ) -> Result<Option<PriorCredentialSummary>, String> {
+    // Attached, the values cannot be copied (see get_prior_credential_values),
+    // so do not offer to.
+    if state.is_attached() {
+        return Ok(None);
+    }
     find_prior(
         &*state.installed_server_repository,
-        state.space_service.repository().as_ref(),
+        state.space_service().repository().as_ref(),
         &space_id,
         &server_id,
         input_ids.as_deref(),
@@ -258,6 +263,17 @@ pub async fn get_prior_credential_values(
     server_id: String,
     input_ids: Vec<String>,
 ) -> Result<HashMap<String, String>, String> {
+    // Attached, secrets stay in the daemon: reads return a placeholder that
+    // only stands for the value stored for that same server, so it cannot be
+    // copied into another Space.
+    if state.is_attached() {
+        return Err(
+            "Reusing saved values from another Space is not available while McpMux is \
+             attached to the mcpmuxd daemon: stored secrets stay in the daemon. Enter the \
+             values instead."
+                .to_string(),
+        );
+    }
     get_prior(
         &*state.installed_server_repository,
         &source_space_id,
@@ -356,8 +372,12 @@ pub async fn update_credential_profile(
         .await
         .map_err(|e| format!("Failed to update credential profile: {e}"))?;
 
-    for server in &result.affected_servers {
-        reconnect_linked_server(server, &state, &server_manager_state, &gateway_state).await;
+    // Attached, the daemon applies the change to the linked servers itself;
+    // this app runs none of them.
+    if !state.is_attached() {
+        for server in &result.affected_servers {
+            reconnect_linked_server(server, &state, &server_manager_state, &gateway_state).await;
+        }
     }
 
     Ok(result.summary)
@@ -377,9 +397,19 @@ pub async fn delete_credential_profile(
         .await
         .map_err(|e| format!("Failed to delete credential profile: {e}"))?;
 
-    for server in &affected {
-        revoke_deleted_profile_for_server(server, &state, &server_manager_state, &gateway_state)
+    // Attached, the daemon revokes the deleted values itself (and disables
+    // a server left without a required key); a second, local pass would
+    // only race it.
+    if !state.is_attached() {
+        for server in &affected {
+            revoke_deleted_profile_for_server(
+                server,
+                &state,
+                &server_manager_state,
+                &gateway_state,
+            )
             .await;
+        }
     }
 
     Ok(())

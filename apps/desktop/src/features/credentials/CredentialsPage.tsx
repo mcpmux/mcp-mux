@@ -32,6 +32,8 @@ import {
   getCredentialProfile,
   updateCredentialProfile,
   deleteCredentialProfile,
+  redactedKeys,
+  REDACTED_SECRET,
   type CredentialProfileSummary,
   type CredentialProfile,
 } from '@/lib/api/credentials';
@@ -39,7 +41,7 @@ import { CreateProfileModal } from './CreateProfileModal';
 import { EditProfileModal } from './EditProfileModal';
 
 export function CredentialsPage() {
-  const { toasts, success, error: showError, dismiss } = useToast();
+  const { toasts, success, error: showError, info, dismiss } = useToast();
   const { confirm, ConfirmDialogElement } = useConfirm();
 
   const [profiles, setProfiles] = useState<CredentialProfileSummary[]>([]);
@@ -185,6 +187,14 @@ export function CredentialsPage() {
       setNewKeyName('');
       setNewKeyValue('');
       setNewKeyShow(false);
+      // Attached to the mcpmuxd daemon, saved secrets stay there: they come
+      // back masked. They can be replaced, not shown or copied.
+      if (redactedKeys(full.values).length > 0) {
+        info(
+          'Saved values are hidden',
+          'McpMux is attached to the mcpmuxd daemon, which keeps saved secrets to itself. Enter a new value to replace one.'
+        );
+      }
     } catch (err) {
       showError('Failed to unlock profile secrets', String(err));
     } finally {
@@ -193,6 +203,13 @@ export function CredentialsPage() {
   };
 
   const handleCopyValue = async (key: string, value: string) => {
+    if (value.includes(REDACTED_SECRET)) {
+      showError(
+        'Value not available',
+        `The saved value for "${key}" stays in the mcpmuxd daemon and cannot be copied here.`
+      );
+      return;
+    }
     try {
       await navigator.clipboard.writeText(value);
       setCopiedKey(key);
@@ -339,9 +356,9 @@ export function CredentialsPage() {
                 Credential Profiles
               </h1>
               <p className="mt-1 text-sm text-[rgb(var(--muted))]">
-                Reusable API keys, tokens, and server input variables shared across Spaces.
-                Profiles survive server uninstalls, rotate live across linked servers, and are
-                separate from per-Space OAuth sessions.
+                Reusable API keys, tokens, and server input variables shared across Spaces. Profiles
+                survive server uninstalls, rotate live across linked servers, and are separate from
+                per-Space OAuth sessions.
               </p>
             </div>
             <div className="flex items-center gap-2">

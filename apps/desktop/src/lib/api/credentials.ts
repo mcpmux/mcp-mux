@@ -42,6 +42,20 @@ export interface CredentialProfileSummary {
 }
 
 /**
+ * What the mcpmuxd daemon shows in place of a stored secret while the app is
+ * attached to it (`REDACTED_SECRET` in mcpmux-control). Sent back for the same
+ * server or profile it keeps the stored value, but it cannot seed a new one.
+ */
+export const REDACTED_SECRET = '\u2022'.repeat(8);
+
+/** The keys whose value is, or contains, the redaction placeholder. */
+export function redactedKeys(values: Record<string, string>): string[] {
+  return Object.entries(values)
+    .filter(([, v]) => v.includes(REDACTED_SECRET))
+    .map(([k]) => k);
+}
+
+/**
  * Strip empty/whitespace-only values before saving inputs as a reusable credential
  * profile so blank optional fields do not overwrite values on other servers.
  */

@@ -88,7 +88,7 @@ const AUTH_TIMEOUT: Duration = Duration::from_secs(300); // 5 minutes
 const REFRESH_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Connection status - runtime state, never persisted to DB
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 #[derive(Default)]
 pub enum ConnectionStatus {

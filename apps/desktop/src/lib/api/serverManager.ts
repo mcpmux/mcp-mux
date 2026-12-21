@@ -222,6 +222,17 @@ export async function onServerStatus(
 }
 
 /**
+ * Listen for the daemon event stream being (re)established, in the attached
+ * mode. Statuses held from before may be stale, and a restarted daemon numbers
+ * its flows from zero again: re-read them instead of comparing flow ids.
+ *
+ * @returns Unlisten function to stop listening
+ */
+export async function onStatusesResync(callback: () => void): Promise<UnlistenFn> {
+  return listen("server-statuses-resync", () => callback());
+}
+
+/**
  * Listen for auth progress updates (during OAuth flow)
  *
  * @param callback Called with remaining seconds

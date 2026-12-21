@@ -41,6 +41,7 @@ import {
   findPriorCredential,
   fillEmptyCredentialValues,
   filterNonEmptyProfileValues,
+  redactedKeys,
   getPriorCredentialValues,
   type PriorCredentialSummary,
   listCredentialProfiles,
@@ -793,6 +794,17 @@ export function ServersPage() {
           setActionLoading(null);
           return;
         }
+        // Attached to the daemon, saved secrets come back masked: a new
+        // profile needs the values themselves.
+        const masked = redactedKeys(nonEmptyValues);
+        if (masked.length > 0) {
+          showToast(
+            `Re-enter ${masked.join(', ')} to save a profile: saved secrets are not shown while McpMux is attached to the daemon`,
+            'error'
+          );
+          setActionLoading(null);
+          return;
+        }
         try {
           const newProfile = await createCredentialProfile(
             newProfileName.trim(),
@@ -931,8 +943,7 @@ export function ServersPage() {
       .then((summary) => {
         if (!active) return;
         const hasOverlap =
-          summary !== null &&
-          summary.available_keys.some((key) => emptyInputIds.includes(key));
+          summary !== null && summary.available_keys.some((key) => emptyInputIds.includes(key));
         setPriorCredential(hasOverlap ? summary : null);
       })
       .catch((err) => {
@@ -950,9 +961,7 @@ export function ServersPage() {
     if (!priorCredential || !configModal.server) return;
     const serverInputs = configModal.server.transport.metadata?.inputs ?? [];
     const declaredInputIds = serverInputs.map((input: InputDefinition) => input.id);
-    const emptyInputIds = declaredInputIds.filter(
-      (id) => !configModal.inputValues[id]?.trim()
-    );
+    const emptyInputIds = declaredInputIds.filter((id) => !configModal.inputValues[id]?.trim());
     if (emptyInputIds.length === 0) {
       setPriorCredential(null);
       return;
@@ -1779,37 +1788,37 @@ export function ServersPage() {
                 priorCredential.available_keys.some(
                   (key) => !profileManagedKeys.has(key) && !configModal.inputValues[key]?.trim()
                 ) && (
-                <div
-                  className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
-                  data-testid="prior-credential-nudge"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
-                    <span className="truncate">
-                      You have credentials in{' '}
-                      <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
-                    </span>
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
+                    data-testid="prior-credential-nudge"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
+                      <span className="truncate">
+                        You have credentials in{' '}
+                        <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleUsePriorCredential}
+                        className="btn btn-sm btn-primary"
+                        data-testid="prior-credential-use-btn"
+                      >
+                        Use
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPriorCredential(null)}
+                        className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
+                        data-testid="prior-credential-dismiss-btn"
+                      >
+                        Not now
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleUsePriorCredential}
-                      className="btn btn-sm btn-primary"
-                      data-testid="prior-credential-use-btn"
-                    >
-                      Use
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPriorCredential(null)}
-                      className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
-                      data-testid="prior-credential-dismiss-btn"
-                    >
-                      Not now
-                    </button>
-                  </div>
-                </div>
-              )}
+                )}
 
               {/* Central Credential Profile Selection */}
               {availableProfiles.length > 0 && (
@@ -2029,35 +2038,35 @@ export function ServersPage() {
               {/* Option to save current manual inputs as a reusable Credential Profile */}
               {!configModal.credentialProfileId &&
                 (configModal.server.transport.metadata?.inputs ?? []).length > 0 && (
-                <div className="rounded-lg border border-dashed border-[rgb(var(--border))] p-3">
-                  <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[rgb(var(--foreground))]">
-                    <input
-                      type="checkbox"
-                      checked={saveAsNewProfile}
-                      onChange={(e) => setSaveAsNewProfile(e.target.checked)}
-                      className="h-4 w-4 rounded border-[rgb(var(--border))] text-[rgb(var(--primary))] focus:ring-[rgb(var(--primary))]"
-                      data-testid="config-save-as-profile-check"
-                    />
-                    <span>Save credentials as reusable profile across Spaces</span>
-                  </label>
-                  {saveAsNewProfile && (
-                    <div className="mt-2 pl-6">
+                  <div className="rounded-lg border border-dashed border-[rgb(var(--border))] p-3">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-[rgb(var(--foreground))]">
                       <input
-                        type="text"
-                        value={newProfileName}
-                        onChange={(e) => setNewProfileName(e.target.value)}
-                        placeholder="Profile name (e.g., Work Account, Personal)"
-                        className="input w-full text-sm"
-                        data-testid="config-new-profile-name"
+                        type="checkbox"
+                        checked={saveAsNewProfile}
+                        onChange={(e) => setSaveAsNewProfile(e.target.checked)}
+                        className="h-4 w-4 rounded border-[rgb(var(--border))] text-[rgb(var(--primary))] focus:ring-[rgb(var(--primary))]"
+                        data-testid="config-save-as-profile-check"
                       />
-                      <p className="mt-1 text-[11px] text-[rgb(var(--muted))]">
-                        Secrets are encrypted with AES-256-GCM and available when configuring this
-                        server in any Space.
-                      </p>
-                    </div>
-                  )}
-                </div>
-              )}
+                      <span>Save credentials as reusable profile across Spaces</span>
+                    </label>
+                    {saveAsNewProfile && (
+                      <div className="mt-2 pl-6">
+                        <input
+                          type="text"
+                          value={newProfileName}
+                          onChange={(e) => setNewProfileName(e.target.value)}
+                          placeholder="Profile name (e.g., Work Account, Personal)"
+                          className="input w-full text-sm"
+                          data-testid="config-new-profile-name"
+                        />
+                        <p className="mt-1 text-[11px] text-[rgb(var(--muted))]">
+                          Secrets are encrypted with AES-256-GCM and available when configuring this
+                          server in any Space.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                )}
 
               {/* Additional Arguments (stdio only) */}
               {configModal.server.transport.type === 'stdio' && (

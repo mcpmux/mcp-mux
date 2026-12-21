@@ -25,7 +25,7 @@ use crate::tray;
 pub async fn list_spaces(state: State<'_, AppState>) -> Result<Vec<Space>, String> {
     tracing::info!("[list_spaces] Command invoked");
 
-    let spaces = state.space_service.list().await.map_err(|e| {
+    let spaces = state.space_service().list().await.map_err(|e| {
         tracing::error!("[list_spaces] Error: {}", e);
         e.to_string()
     })?;
@@ -43,7 +43,7 @@ pub async fn list_spaces(state: State<'_, AppState>) -> Result<Vec<Space>, Strin
 pub async fn get_space(id: String, state: State<'_, AppState>) -> Result<Option<Space>, String> {
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
     state
-        .space_service
+        .space_service()
         .get(&uuid)
         .await
         .map_err(|e| e.to_string())
@@ -66,7 +66,7 @@ pub async fn create_space(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
 ) -> Result<Space, String> {
     let space = state
-        .space_service
+        .space_service()
         .create(name.clone(), icon.clone())
         .await
         .map_err(|e| e.to_string())?;
@@ -74,14 +74,26 @@ pub async fn create_space(
     // Create default config file for the space (spaces_dir already exists via AppState::new)
     let config_path = state.space_config_path(&space.id.to_string())?;
 
-    // Create default config file if it doesn't exist
-    if !config_path.exists() {
-        std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
-            .map_err(|e| format!("Failed to create config file: {}", e))?;
-        info!(
-            "[create_space] Created config file: {}",
-            config_path.display()
-        );
+    // Under the lock every Space-file edit holds: the daemon this app may be
+    // attached to could be writing the file this moment. The Space exists
+    // already, so a busy lock must not fail the command (a retry would make
+    // a second one): the default file is optional, and reading the config
+    // creates it.
+    match mcpmux_core::lock_space_files(state.spaces_dir()).await {
+        Ok(_files) => {
+            if !config_path.exists() {
+                std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
+                    .map_err(|e| format!("Failed to create config file: {}", e))?;
+                info!(
+                    "[create_space] Created config file: {}",
+                    config_path.display()
+                );
+            }
+        }
+        Err(e) => warn!(
+            "[create_space] Skipped the default config file for {}: {}",
+            space.id, e
+        ),
     }
 
     // Emit domain event if gateway is running
@@ -123,7 +135,7 @@ pub async fn rename_space(
     }
 
     let space = state
-        .space_service
+        .space_service()
         .rename(&uuid, name.to_string())
         .await
         .map_err(|e| e.to_string())?;
@@ -158,7 +170,7 @@ pub async fn delete_space(
     let uuid = Uuid::parse_str(&id).map_err(|e| e.to_string())?;
 
     state
-        .space_service
+        .space_service()
         .delete(&uuid)
         .await
         .map_err(|e| e.to_string())?;
@@ -211,6 +223,11 @@ pub async fn read_space_config(
 ) -> Result<String, String> {
     let config_path = state.space_config_path(&space_id)?;
 
+    // Under the lock every Space-file edit holds: the daemon this app may be
+    // attached to could be writing the file this moment.
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
     // Create default config if it doesn't exist (for spaces created before this feature)
     if !config_path.exists() {
         std::fs::write(&config_path, DEFAULT_SPACE_CONFIG)
@@ -237,6 +254,11 @@ pub async fn save_space_config(
     serde_json::from_str::<serde_json::Value>(&content)
         .map_err(|e| format!("Invalid JSON: {}", e))?;
 
+    // Write and sync under the lock every Space-file edit holds (a daemon
+    // this app is attached to edits the same files).
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
     std::fs::write(&config_path, content)
         .map_err(|e| format!("Failed to write config file: {}", e))?;
 
@@ -269,6 +291,12 @@ pub async fn remove_server_from_config(
     state: State<'_, AppState>,
 ) -> Result<bool, String> {
     let config_path = state.space_config_path(&space_id)?;
+
+    // Read, change and write under the lock every Space-file edit holds (a
+    // daemon this app is attached to edits the same files).
+    let _files = mcpmux_core::lock_space_files(state.spaces_dir())
+        .await
+        .map_err(|e| e.to_string())?;
 
     // If config file doesn't exist, nothing to remove
     if !config_path.exists() {

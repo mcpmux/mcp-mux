@@ -605,7 +605,7 @@ pub async fn get_workspace_effective_features(
 
     // 2. Default Space — the routing fallback.
     let default_space = state
-        .space_service
+        .space_service()
         .get_default()
         .await
         .map_err(|e| e.to_string())?
@@ -654,7 +654,7 @@ pub async fn get_workspace_effective_features(
     };
 
     let space = state
-        .space_service
+        .space_service()
         .get(&space_id)
         .await
         .map_err(|e| e.to_string())?

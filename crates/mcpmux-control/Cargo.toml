@@ -9,6 +9,8 @@ description = "Versioned local control protocol shared by the McpMux daemon and 
 [dependencies]
 mcpmux-core.workspace = true
 
+chrono.workspace = true
+
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

@@ -464,7 +464,7 @@ fn redaction_needles(secrets: &[String]) -> Vec<String> {
         }
     }
 
-    needles.sort_by(|a, b| b.len().cmp(&a.len()));
+    needles.sort_by_key(|needle| std::cmp::Reverse(needle.len()));
     needles.dedup();
     needles
 }

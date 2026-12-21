@@ -32,6 +32,24 @@ pub fn extract_origin(url: &str) -> Option<String> {
     Some(origin)
 }
 
+/// Whether `registration`'s saved `server_url` shares the same origin (scheme,
+/// host, port) as `server_url`.
+///
+/// Used to prevent exfiltrating a pre-registered `client_secret` to a different
+/// origin if a server definition's URL is modified after credentials were saved.
+pub fn registration_matches_server_origin(
+    registration: &OutboundOAuthRegistration,
+    server_url: &str,
+) -> bool {
+    match (
+        extract_origin(&registration.server_url),
+        extract_origin(server_url),
+    ) {
+        (Some(saved), Some(current)) => saved.eq_ignore_ascii_case(&current),
+        _ => false,
+    }
+}
+
 /// Accept authorization server metadata without an `issuer`, as rmcp 2 did.
 ///
 /// rmcp 3 rejects it (RFC 8414 requires the field), which would lock out
@@ -164,18 +182,28 @@ fn check_discovered_endpoints(metadata: &AuthorizationMetadata) -> Result<(), Au
 }
 
 /// How [`pin_checked_metadata`] left the manager.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub enum MetadataPin {
     /// Pinned the metadata saved at sign-in.
-    Stored,
+    Stored(StoredOAuthMetadata),
     /// No metadata was saved; pinned freshly discovered, checked metadata.
-    Discovered,
+    Discovered(StoredOAuthMetadata),
     /// No metadata could be discovered (some servers don't publish it).
     /// Nothing is pinned, so the manager must not be used to refresh.
     Unavailable,
     /// The metadata names an endpoint McpMux won't send credentials to.
     /// Sign-in required.
     Refused,
+}
+
+impl MetadataPin {
+    /// Borrow the pinned metadata when metadata was successfully pinned.
+    pub fn metadata(&self) -> Option<&StoredOAuthMetadata> {
+        match self {
+            Self::Stored(m) | Self::Discovered(m) => Some(m),
+            Self::Unavailable | Self::Refused => None,
+        }
+    }
 }
 
 /// Pin the authorization server metadata on `manager` before it can refresh
@@ -194,7 +222,7 @@ pub async fn pin_checked_metadata(
             return MetadataPin::Refused;
         }
         manager.set_metadata(metadata);
-        return MetadataPin::Stored;
+        return MetadataPin::Stored(stored.clone());
     }
     let metadata = match discover_metadata_with_fallback(manager, server_url).await {
         Ok(metadata) => metadata,
@@ -207,8 +235,9 @@ pub async fn pin_checked_metadata(
         warn!("[OAuth] Discovered OAuth metadata refused, sign-in required: {e}");
         return MetadataPin::Refused;
     }
+    let stored = convert_to_stored_metadata(&metadata);
     manager.set_metadata(metadata);
-    MetadataPin::Discovered
+    MetadataPin::Discovered(stored)
 }
 
 /// Convert RMCP's AuthorizationMetadata to our StoredOAuthMetadata format.
@@ -297,11 +326,16 @@ pub fn configure_registered_client(
 /// `invalid_client`. This configures the client again from `registration`, the
 /// stored registration for the same server.
 ///
+/// `pinned_metadata` supplies the freshly discovered metadata pinned by
+/// [`pin_checked_metadata`] so explicit `token_endpoint_auth_method` narrowing
+/// still applies even when `registration.metadata` was not persisted.
+///
 /// Returns `Ok(false)` when there are no stored tokens, and also when the stored
 /// client can't be configured (logged), so the caller asks the user to sign in.
 pub async fn initialize_from_store(
     manager: &mut AuthorizationManager,
     registration: Option<&OutboundOAuthRegistration>,
+    pinned_metadata: Option<&StoredOAuthMetadata>,
 ) -> Result<bool, AuthError> {
     // Without stored metadata, rmcp discovers it here
     allow_missing_issuer(manager);
@@ -325,13 +359,10 @@ pub async fn initialize_from_store(
         .filter(|uri| Url::parse(uri).is_ok())
         .unwrap_or(&registration.server_url);
     let client = RegisteredClient::from(registration);
-    if let Err(e) = configure_registered_client(
-        manager,
-        registration.metadata.as_ref(),
-        &client,
-        redirect_uri,
-        &[],
-    ) {
+    let effective_metadata = registration.metadata.as_ref().or(pinned_metadata);
+    if let Err(e) =
+        configure_registered_client(manager, effective_metadata, &client, redirect_uri, &[])
+    {
         warn!(
             server_id = %registration.server_id,
             "[OAuth] Can't configure the stored OAuth client, sign-in required: {}", e
@@ -450,18 +481,22 @@ mod tests {
     async fn initialize_without_stored_tokens_needs_sign_in() {
         let mut manager = manager(false).await;
         let registration = confidential_registration();
-        assert!(!initialize_from_store(&mut manager, Some(&registration))
-            .await
-            .unwrap());
+        assert!(
+            !initialize_from_store(&mut manager, Some(&registration), None)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
     async fn initialize_restores_a_confidential_client() {
         let mut manager = manager(true).await;
         let registration = confidential_registration();
-        assert!(initialize_from_store(&mut manager, Some(&registration))
-            .await
-            .unwrap());
+        assert!(
+            initialize_from_store(&mut manager, Some(&registration), None)
+                .await
+                .unwrap()
+        );
         let (client_id, _) = manager.get_credentials().await.unwrap();
         assert_eq!(client_id, "client-123");
     }
@@ -471,9 +506,11 @@ mod tests {
         let mut manager = manager(true).await;
         let mut registration = confidential_registration();
         registration.redirect_uri = Some("not a url".to_string());
-        assert!(initialize_from_store(&mut manager, Some(&registration))
-            .await
-            .unwrap());
+        assert!(
+            initialize_from_store(&mut manager, Some(&registration), None)
+                .await
+                .unwrap()
+        );
     }
 
     /// A stored client that can't be configured means signing in again, not a hard
@@ -483,9 +520,11 @@ mod tests {
         let mut manager = manager(true).await;
         let mut registration = confidential_registration();
         registration.metadata = Some(stored_metadata("not a url"));
-        assert!(!initialize_from_store(&mut manager, Some(&registration))
-            .await
-            .unwrap());
+        assert!(
+            !initialize_from_store(&mut manager, Some(&registration), None)
+                .await
+                .unwrap()
+        );
     }
 
     #[tokio::test]
@@ -495,9 +534,49 @@ mod tests {
         registration.client_secret = None;
         // Metadata that would fail if it were applied: a public client doesn't touch it
         registration.metadata = Some(stored_metadata("not a url"));
-        assert!(initialize_from_store(&mut manager, Some(&registration))
-            .await
-            .unwrap());
+        assert!(
+            initialize_from_store(&mut manager, Some(&registration), None)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn initialize_uses_pinned_metadata_when_registration_metadata_is_none() {
+        let mut manager = manager(true).await;
+        let mut registration = confidential_registration();
+        registration.metadata = None;
+        let pinned = stored_metadata("https://auth.example.com/token");
+        assert!(
+            initialize_from_store(&mut manager, Some(&registration), Some(&pinned))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn registration_origin_matching_checks_scheme_host_and_port() {
+        let reg = confidential_registration();
+        assert!(registration_matches_server_origin(
+            &reg,
+            "https://mcp.example.com/v2/mcp"
+        ));
+        assert!(registration_matches_server_origin(
+            &reg,
+            "https://MCP.EXAMPLE.COM:443/other"
+        ));
+        assert!(!registration_matches_server_origin(
+            &reg,
+            "https://evil.example.com/mcp"
+        ));
+        assert!(!registration_matches_server_origin(
+            &reg,
+            "http://mcp.example.com/mcp"
+        ));
+        assert!(!registration_matches_server_origin(
+            &reg,
+            "https://mcp.example.com:8443/mcp"
+        ));
     }
 }
 

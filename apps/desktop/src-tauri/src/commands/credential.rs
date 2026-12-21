@@ -150,6 +150,8 @@ async fn reconnect_linked_server(
                     .await;
             }
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { .. } => {}
     }
 }
 

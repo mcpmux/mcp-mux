@@ -229,7 +229,7 @@ impl StartupOrchestrator {
         // This prevents auto-connect from setting "Connected" status without user approval
         let requires_oauth = matches!(
             definition.auth,
-            Some(mcpmux_core::domain::AuthConfig::Oauth)
+            Some(mcpmux_core::domain::AuthConfig::Oauth { .. })
         );
 
         if requires_oauth && !server.oauth_connected {
@@ -289,6 +289,10 @@ impl StartupOrchestrator {
                     self.server_manager.set_error(&key, error.clone()).await;
                 }
                 Err(anyhow::anyhow!("Connection failed: {}", error))
+            }
+            // A newer action set the server's state; leave it.
+            ConnectionResult::Superseded { reason } => {
+                Err(anyhow::anyhow!("Connection superseded: {}", reason))
             }
         }
     }

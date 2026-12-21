@@ -400,7 +400,7 @@ async fn test_get_client_id() {
         .unwrap();
     assert_eq!(
         oauth_repo.get_client_id(&space.id, "server").await.unwrap(),
-        Some(reg.client_id)
+        Some(reg.client_id.clone())
     );
 }
 
@@ -811,4 +811,324 @@ async fn test_uninstall_deletes_the_client_registration() {
         .unwrap()
         .expect("other server's registration kept");
     assert_eq!(kept.client_secret.as_deref(), Some("s3cr3t-value"));
+}
+
+#[tokio::test]
+async fn test_outbound_oauth_user_configured_and_zero_decryption_summaries() {
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open_in_memory().unwrap(),
+    ));
+    let key1 = generate_master_key().unwrap();
+    let enc1 = Arc::new(FieldEncryptor::new(&key1).unwrap());
+    let oauth_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), Arc::clone(&enc1));
+    let space_repo = SqliteSpaceRepository::new(Arc::clone(&db));
+
+    let space = fixtures::test_space("Summary Test Space");
+    SpaceRepository::create(&space_repo, &space).await.unwrap();
+
+    let confidential = OutboundOAuthRegistration::new(
+        space.id,
+        "hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-id",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("top-secret-hubspot".to_string()))
+    .with_token_endpoint_auth_method(Some("client_secret_post".to_string()))
+    .with_user_configured(true);
+
+    let public = OutboundOAuthRegistration::new(
+        space.id,
+        "public-mcp",
+        "https://mcp.public.example/",
+        "pub-client-id",
+        "http://127.0.0.1:45819/oauth2redirect",
+    )
+    .with_user_configured(false);
+
+    OutboundOAuthRepository::save(&oauth_repo, &confidential)
+        .await
+        .unwrap();
+    OutboundOAuthRepository::save(&oauth_repo, &public)
+        .await
+        .unwrap();
+
+    // Raw ciphertext in DB must not contain plaintext secret
+    {
+        let db_guard = db.lock().await;
+        let raw_ct: Option<String> = db_guard
+            .connection()
+            .query_row(
+                "SELECT client_secret_encrypted FROM outbound_oauth_clients WHERE server_id = 'hubspot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let raw_ct = raw_ct.expect("encrypted secret present");
+        assert!(!raw_ct.contains("top-secret-hubspot"));
+    }
+
+    // Open a repository with a DIFFERENT master key: `get` must fail decryption,
+    // while `get_summary` and `list_summaries_for_space` must succeed without decrypting!
+    let key2 = generate_master_key().unwrap();
+    let enc2 = Arc::new(FieldEncryptor::new(&key2).unwrap());
+    let wrong_key_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), enc2);
+
+    assert!(
+        OutboundOAuthRepository::get(&wrong_key_repo, &space.id, "hubspot")
+            .await
+            .is_err(),
+        "get() must attempt decryption and fail under wrong key"
+    );
+
+    let summary = OutboundOAuthRepository::get_summary(&wrong_key_repo, &space.id, "hubspot")
+        .await
+        .unwrap()
+        .expect("get_summary succeeds without decrypting secret");
+    assert!(summary.user_configured);
+    assert!(summary.has_client_secret);
+    assert_eq!(summary.client_id, "hs-client-id");
+    assert_eq!(
+        summary.token_endpoint_auth_method.as_deref(),
+        Some("client_secret_post")
+    );
+    assert_eq!(summary.callback_host(), "localhost");
+
+    let list = OutboundOAuthRepository::list_summaries_for_space(&wrong_key_repo, &space.id)
+        .await
+        .unwrap();
+    assert_eq!(list.len(), 2);
+    let pub_summary = list.iter().find(|s| s.server_id == "public-mcp").unwrap();
+    assert!(!pub_summary.user_configured);
+    assert!(!pub_summary.has_client_secret);
+    assert_eq!(pub_summary.callback_host(), "127.0.0.1");
+}
+
+#[tokio::test]
+async fn test_outbound_oauth_save_checkpoints_wal_on_secret_rotation_and_clear() {
+    let temp_dir = tempfile::tempdir().unwrap();
+    let db_path = temp_dir.path().join("wal-erasure.db");
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open(&db_path).unwrap(),
+    ));
+    let key = generate_master_key().unwrap();
+    let encryptor = Arc::new(FieldEncryptor::new(&key).unwrap());
+    let oauth_repo = SqliteOutboundOAuthRepository::new(Arc::clone(&db), encryptor);
+    let space_repo = SqliteSpaceRepository::new(Arc::clone(&db));
+
+    let space = fixtures::test_space("WAL Space");
+    SpaceRepository::create(&space_repo, &space).await.unwrap();
+
+    let mut reg = OutboundOAuthRegistration::new(
+        space.id,
+        "hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-id",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("first-secret-value-alpha".to_string()))
+    .with_user_configured(true);
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+
+    let first_ct: String = {
+        let guard = db.lock().await;
+        guard
+            .connection()
+            .query_row(
+                "SELECT client_secret_encrypted FROM outbound_oauth_clients WHERE server_id = 'hubspot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap()
+    };
+
+    // Rotate secret via save(), then clear via save() — checkpoint_wal() must
+    // flush and truncate WAL frames so the prior ciphertext does not linger in -wal.
+    reg.client_secret = Some("second-secret-value-beta".to_string());
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+
+    let wal_path = db_path.with_extension("db-wal");
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).unwrap();
+        assert!(
+            !wal_bytes
+                .windows(first_ct.len())
+                .any(|w| w == first_ct.as_bytes()),
+            "rotated ciphertext still present in WAL after save()"
+        );
+    }
+
+    reg.client_secret = None;
+    OutboundOAuthRepository::save(&oauth_repo, &reg)
+        .await
+        .unwrap();
+    if wal_path.exists() {
+        let wal_bytes = std::fs::read(&wal_path).unwrap();
+        assert!(
+            wal_bytes.is_empty(),
+            "WAL should be truncated after checkpoint_wal() on clear save()"
+        );
+    }
+}
+
+#[tokio::test]
+async fn test_user_space_sync_removal_purges_credentials_only_once_committed() {
+    use mcpmux_core::application::UserSpaceSyncService;
+
+    let temp_dir = tempfile::tempdir().unwrap();
+    let spaces_dir = temp_dir.path().join("spaces");
+    std::fs::create_dir_all(&spaces_dir).unwrap();
+
+    let db = Arc::new(Mutex::new(
+        mcpmux_storage::Database::open_in_memory().unwrap(),
+    ));
+    let key = generate_master_key().unwrap();
+    let encryptor = Arc::new(FieldEncryptor::new(&key).unwrap());
+    let space_repo = Arc::new(SqliteSpaceRepository::new(Arc::clone(&db)));
+    let installed_repo = Arc::new(SqliteInstalledServerRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+    let cred_repo = Arc::new(SqliteCredentialRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+    let oauth_repo = Arc::new(SqliteOutboundOAuthRepository::new(
+        Arc::clone(&db),
+        Arc::clone(&encryptor),
+    ));
+
+    let space = fixtures::test_space("Sync Cleanup Space");
+    SpaceRepository::create(space_repo.as_ref(), &space)
+        .await
+        .unwrap();
+
+    let space_file = spaces_dir.join(format!("{}.json", space.id));
+    std::fs::write(
+        &space_file,
+        serde_json::json!({
+            "mcpServers": {
+                "custom-hubspot": {
+                    "url": "https://mcp.hubspot.com/"
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let sync_service = UserSpaceSyncService::new(installed_repo.clone())
+        .with_credential_repo(cred_repo.clone())
+        .with_outbound_oauth_repo(oauth_repo.clone());
+
+    sync_service
+        .sync_from_file(&space.id.to_string(), &space_file)
+        .await
+        .unwrap();
+
+    // Save pre-registered OAuth credentials + token for custom-hubspot
+    let reg = OutboundOAuthRegistration::new(
+        space.id,
+        "custom-hubspot",
+        "https://mcp.hubspot.com/",
+        "hs-client-sync",
+        "http://localhost:45819/oauth2redirect",
+    )
+    .with_client_secret(Some("secret-must-be-cleaned-up".to_string()))
+    .with_user_configured(true);
+    OutboundOAuthRepository::save(oauth_repo.as_ref(), &reg)
+        .await
+        .unwrap();
+    CredentialRepository::save(
+        cred_repo.as_ref(),
+        &Credential::access_token(space.id, "custom-hubspot", "tok-sync", None),
+    )
+    .await
+    .unwrap();
+
+    let space_id = space.id.to_string();
+    let has_client = || async {
+        OutboundOAuthRepository::get(oauth_repo.as_ref(), &space.id, "custom-hubspot")
+            .await
+            .unwrap()
+            .is_some()
+    };
+    let has_token = || async {
+        CredentialRepository::get(
+            cred_repo.as_ref(),
+            &space.id,
+            "custom-hubspot",
+            &CredentialType::AccessToken,
+        )
+        .await
+        .unwrap()
+        .is_some()
+    };
+
+    // 1. Removing the server from <space_id>.json and re-syncing keeps its
+    //    credentials: the removal may be undone (a failed import, an editor
+    //    saving a half-edited file).
+    std::fs::write(
+        &space_file,
+        serde_json::json!({ "mcpServers": {} }).to_string(),
+    )
+    .unwrap();
+    let result = sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    assert_eq!(result.removed, vec!["custom-hubspot".to_string()]);
+    assert!(
+        has_client().await,
+        "a sync must not delete the OAuth client"
+    );
+    assert!(has_token().await, "a sync must not delete the tokens");
+
+    // 2. The server comes back (the import was undone): a late purge skips it.
+    std::fs::write(
+        &space_file,
+        serde_json::json!({
+            "mcpServers": { "custom-hubspot": { "url": "https://mcp.hubspot.com/" } }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    sync_service
+        .purge_removed_server_credentials(&space_id, &result.removed)
+        .await;
+    assert!(
+        has_client().await,
+        "a reinstalled server keeps its OAuth client"
+    );
+    assert!(has_token().await, "a reinstalled server keeps its tokens");
+
+    // 3. Once a removal is committed, purging deletes both.
+    std::fs::write(
+        &space_file,
+        serde_json::json!({ "mcpServers": {} }).to_string(),
+    )
+    .unwrap();
+    let result = sync_service
+        .sync_from_file(&space_id, &space_file)
+        .await
+        .unwrap();
+    sync_service
+        .purge_removed_server_credentials(&space_id, &result.removed)
+        .await;
+    assert!(
+        !has_client().await,
+        "a committed removal must delete the orphaned outbound_oauth_clients row"
+    );
+    assert!(
+        !has_token().await,
+        "a committed removal must delete the orphaned credentials"
+    );
 }

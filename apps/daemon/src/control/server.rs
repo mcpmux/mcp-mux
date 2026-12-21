@@ -302,7 +302,7 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     loop {
-        let request: RequestEnvelope = match read_frame(&mut reader).await {
+        let mut request: RequestEnvelope = match read_frame(&mut reader).await {
             Ok(request) => request,
             Err(mcpmux_control::FrameError::Closed) => return Ok(()),
             Err(e) => {
@@ -335,7 +335,7 @@ where
             return Ok(());
         }
 
-        let response = match dispatch(&state, &request).await {
+        let response = match dispatch(&state, &mut request).await {
             Ok(data) => ResponseEnvelope::ok(&request.request_id, &data),
             Err(err) => ResponseEnvelope::error(&request.request_id, err.code, err.message),
         };

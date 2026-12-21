@@ -13,8 +13,8 @@ use serde_json::{json, Value};
 
 use args::{
     BaseDirsCommand, Cli, ClientsCommand, Command, ConfigCommand, DaemonCommand,
-    FeatureSetsCommand, LibraryCommand, OutputMode, PortCommand, RegistryCommand, ServersCommand,
-    SpacesCommand, WorkspaceCommand, WorkspacesCommand,
+    FeatureSetsCommand, LibraryCommand, OAuthClientCommand, OutputMode, PortCommand,
+    RegistryCommand, ServersCommand, SpacesCommand, WorkspaceCommand, WorkspacesCommand,
 };
 use client::ControlClient;
 
@@ -377,15 +377,527 @@ async fn run_servers(
             emit(&cli.output, &value, render_mutation)
         }
         ServersCommand::Auth { server_id, space } => {
-            let value = client
+            match client
                 .call(
                     Method::ServersAuthenticate,
                     json!({"server_id": server_id, "space_id": space}),
                 )
-                .await?;
-            emit(&cli.output, &value, render_auth_url)
+                .await
+            {
+                Ok(value) => emit(&cli.output, &value, render_auth_url),
+                Err(err) => {
+                    let msg = err.to_string();
+                    let lower = msg.to_ascii_lowercase();
+                    if lower.contains("[dcr_not_supported]")
+                        || lower.contains("dynamic client registration not supported")
+                        || lower.contains("registration_not_supported")
+                    {
+                        let space_flag = space
+                            .as_deref()
+                            .map(|s| format!(" --space {s}"))
+                            .unwrap_or_default();
+                        bail!(
+                            "{msg}\n\n\
+                             This server requires a pre-registered OAuth client:\n  \
+                             1. Get McpMux's redirect URL:  mcpmux-cli servers oauth-client redirect-url\n  \
+                             2. Save client credentials:    mcpmux-cli servers oauth-client set {server_id}{space_flag} --client-id <ID> --prompt-secret\n  \
+                             3. Re-run authentication:      mcpmux-cli servers auth {server_id}{space_flag}"
+                        );
+                    }
+                    Err(err)
+                }
+            }
+        }
+        ServersCommand::OAuthClient { command } => {
+            run_servers_oauth_client(client, cli, command).await
         }
     }
+}
+
+async fn run_servers_oauth_client(
+    client: &mut ControlClient,
+    cli: &Cli,
+    command: &OAuthClientCommand,
+) -> Result<()> {
+    match command {
+        OAuthClientCommand::RedirectUrl => {
+            let value = client.call(Method::OAuthRedirectUri, json!({})).await?;
+            emit(&cli.output, &value, render_oauth_redirect_uri)
+        }
+        OAuthClientCommand::Get { server_id, space } => {
+            let value = client
+                .call(
+                    Method::ServersOAuthClientGet,
+                    json!({"server_id": server_id, "space_id": space}),
+                )
+                .await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+        OAuthClientCommand::Set {
+            server_id,
+            space,
+            client_id,
+            client_secret_stdin,
+            client_secret_env,
+            prompt_secret,
+            clear_secret,
+            auth_method,
+            redirect_host,
+            scopes,
+        } => {
+            let mut secret = resolve_cli_client_secret(
+                *client_secret_stdin,
+                client_secret_env.as_deref(),
+                *prompt_secret,
+            )?;
+            let params = mcpmux_control::ServersOAuthClientSetParams {
+                server_id: server_id.clone(),
+                space_id: space.clone(),
+                client_id: client_id.clone(),
+                client_secret: secret.as_mut().map(|s| std::mem::take(&mut **s)),
+                clear_client_secret: *clear_secret,
+                token_endpoint_auth_method: auth_method.clone(),
+                redirect_host: redirect_host.clone(),
+                scopes: scopes.clone(),
+            };
+            let value = client.call(Method::ServersOAuthClientSet, &params).await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+        OAuthClientCommand::Clear { server_id, space } => {
+            confirm(
+                cli,
+                &format!("clear custom OAuth client credentials for server {server_id}"),
+            )?;
+            let value = client
+                .call(
+                    Method::ServersOAuthClientClear,
+                    json!({"server_id": server_id, "space_id": space}),
+                )
+                .await?;
+            emit(&cli.output, &value, render_oauth_client_status)
+        }
+    }
+}
+
+/// Hard byte cap for reading a client secret from stdin or interactive prompt
+/// so piped streams cannot cause unbounded memory allocation.
+const MAX_SECRET_INPUT_BYTES: usize = mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN + 64;
+
+fn resolve_cli_client_secret(
+    from_stdin: bool,
+    from_env: Option<&str>,
+    prompt: bool,
+) -> Result<Option<zeroize::Zeroizing<String>>> {
+    if from_stdin {
+        return Ok(Some(read_secret_from_stdin()?));
+    }
+    if let Some(var_name) = from_env {
+        let raw = zeroize::Zeroizing::new(
+            std::env::var(var_name)
+                .map_err(|_| anyhow::anyhow!("environment variable '{var_name}' is not set"))?,
+        );
+        let trimmed = raw.trim_end_matches(['\r', '\n']);
+        if trimmed.trim().is_empty() {
+            bail!("environment variable '{var_name}' is empty");
+        }
+        return Ok(Some(zeroize::Zeroizing::new(trimmed.to_string())));
+    }
+    if prompt {
+        return Ok(Some(prompt_secret_no_echo()?));
+    }
+    Ok(None)
+}
+
+/// Read a piped secret from stdin through a duplicate of its descriptor, so it
+/// never passes through std's process-wide stdin buffer, which is never
+/// wiped. A terminal is refused: typed there, the secret would be echoed.
+fn read_secret_from_stdin() -> Result<zeroize::Zeroizing<String>> {
+    let stdin = std::io::stdin();
+    // Typed at a terminal, the secret would be echoed: that's what
+    // `--prompt-secret` is for.
+    if stdin.is_terminal() {
+        bail!(
+            "--client-secret-stdin reads a piped secret; to type it, use --prompt-secret \
+             (input is not echoed)"
+        );
+    }
+    #[cfg(unix)]
+    let direct = {
+        use std::os::fd::AsFd;
+        stdin
+            .as_fd()
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from)
+    };
+    #[cfg(windows)]
+    let direct = {
+        use std::os::windows::io::AsHandle;
+        stdin
+            .as_handle()
+            .try_clone_to_owned()
+            .ok()
+            .map(std::fs::File::from)
+    };
+    #[cfg(not(any(unix, windows)))]
+    let direct: Option<std::fs::File> = None;
+
+    match direct {
+        Some(mut file) => read_secret_from_reader(&mut file),
+        None => read_secret_from_reader(&mut stdin.lock()),
+    }
+}
+
+/// Move secret bytes into a string without leaving an unwiped copy: on invalid
+/// UTF-8 the bytes come back out of the error and are wiped with `bytes`.
+fn secret_bytes_to_string(
+    bytes: &mut zeroize::Zeroizing<Vec<u8>>,
+) -> Result<zeroize::Zeroizing<String>> {
+    match String::from_utf8(std::mem::take(&mut **bytes)) {
+        Ok(text) => Ok(zeroize::Zeroizing::new(text)),
+        Err(e) => {
+            **bytes = e.into_bytes();
+            bail!("client secret input was not valid UTF-8")
+        }
+    }
+}
+
+fn read_secret_from_reader<R: std::io::Read>(reader: &mut R) -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Read;
+
+    // Sized for the whole capped input up front: a growing Vec would free
+    // earlier copies of the secret without wiping them.
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_SECRET_INPUT_BYTES + 1));
+    reader
+        .take((MAX_SECRET_INPUT_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() > MAX_SECRET_INPUT_BYTES {
+        bail!(
+            "client secret input exceeds maximum allowed length ({} bytes)",
+            mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
+        );
+    }
+    let raw = secret_bytes_to_string(&mut bytes)?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        bail!("client secret read from stdin was empty");
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+#[cfg(unix)]
+fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static PROMPT_INTERRUPTED: AtomicBool = AtomicBool::new(false);
+
+    extern "C" fn on_prompt_signal(_sig: libc::c_int) {
+        PROMPT_INTERRUPTED.store(true, Ordering::SeqCst);
+    }
+
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "--prompt-secret requires an interactive terminal; use --client-secret-stdin or --client-secret-env instead"
+        );
+    }
+
+    let stdin = std::io::stdin();
+    let fd = stdin.as_raw_fd();
+
+    struct TermiosGuard {
+        fd: std::os::fd::RawFd,
+        original: libc::termios,
+    }
+    impl Drop for TermiosGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the exact termios snapshot read from this fd.
+            unsafe {
+                libc::tcsetattr(self.fd, libc::TCSANOW, &self.original);
+            }
+        }
+    }
+
+    struct SignalGuard {
+        prev_int: libc::sigaction,
+        prev_term: libc::sigaction,
+    }
+    impl Drop for SignalGuard {
+        fn drop(&mut self) {
+            // SAFETY: restoring the exact previous sigaction structs saved below.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.prev_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.prev_term, std::ptr::null_mut());
+            }
+        }
+    }
+
+    // SAFETY: `termios` is initialized by `tcgetattr` before being read.
+    let mut original = unsafe { std::mem::zeroed::<libc::termios>() };
+    if unsafe { libc::tcgetattr(fd, &mut original) } != 0 {
+        bail!(
+            "failed to read terminal attributes: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let _termios_guard = TermiosGuard { fd, original };
+
+    // Install SIGINT/SIGTERM handlers without SA_RESTART so Ctrl+C interrupts
+    // the raw read immediately, letting TermiosGuard restore ECHO cleanly.
+    PROMPT_INTERRUPTED.store(false, Ordering::SeqCst);
+    let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = on_prompt_signal as *const () as usize;
+    action.sa_flags = 0;
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+    }
+    let mut prev_int = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    let mut prev_term = unsafe { std::mem::zeroed::<libc::sigaction>() };
+    unsafe {
+        libc::sigaction(libc::SIGINT, &action, &mut prev_int);
+        libc::sigaction(libc::SIGTERM, &action, &mut prev_term);
+    }
+    let _signal_guard = SignalGuard {
+        prev_int,
+        prev_term,
+    };
+
+    let mut no_echo = original;
+    no_echo.c_lflag &= !libc::ECHO;
+    if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &no_echo) } != 0 {
+        bail!(
+            "failed to disable terminal echo: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    eprint!("OAuth client secret: ");
+    std::io::stderr().flush()?;
+
+    // Read directly from fd rather than BufRead::read_line so EINTR from Ctrl+C
+    // is observed immediately instead of retried by stdlib. Sized for the cap,
+    // so pushes never reallocate (and free an unwiped copy).
+    let mut bytes = zeroize::Zeroizing::new(Vec::with_capacity(MAX_SECRET_INPUT_BYTES));
+    let mut byte = 0u8;
+    loop {
+        if PROMPT_INTERRUPTED.load(Ordering::SeqCst) {
+            eprintln!();
+            bail!("secret prompt cancelled");
+        }
+        // SAFETY: reading 1 byte into stack buffer `byte` from valid stdin fd.
+        let n = unsafe { libc::read(fd, (&mut byte as *mut u8).cast::<libc::c_void>(), 1) };
+        if n == 0 {
+            break;
+        }
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                if PROMPT_INTERRUPTED.load(Ordering::SeqCst) {
+                    eprintln!();
+                    bail!("secret prompt cancelled");
+                }
+                continue;
+            }
+            eprintln!();
+            return Err(err.into());
+        }
+        if byte == b'\n' {
+            break;
+        }
+        if bytes.len() >= MAX_SECRET_INPUT_BYTES {
+            eprintln!();
+            bail!(
+                "client secret input exceeds maximum allowed length ({} bytes)",
+                mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
+            );
+        }
+        bytes.push(byte);
+    }
+    eprintln!();
+
+    let raw = secret_bytes_to_string(&mut bytes)?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if trimmed.trim().is_empty() {
+        bail!("client secret cannot be empty");
+    }
+    Ok(zeroize::Zeroizing::new(trimmed.to_string()))
+}
+
+#[cfg(windows)]
+fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+
+    type Handle = *mut std::ffi::c_void;
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const INVALID_HANDLE: Handle = std::ptr::without_provenance_mut(usize::MAX);
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetStdHandle(n_std_handle: u32) -> Handle;
+        fn GetConsoleMode(h_console_handle: Handle, lp_mode: *mut u32) -> i32;
+        fn SetConsoleMode(h_console_handle: Handle, dw_mode: u32) -> i32;
+        fn SetConsoleCtrlHandler(
+            handler_routine: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+        fn ReadConsoleW(
+            h_console_input: Handle,
+            lp_buffer: *mut std::ffi::c_void,
+            n_number_of_chars_to_read: u32,
+            lp_number_of_chars_read: *mut u32,
+            p_input_control: *mut std::ffi::c_void,
+        ) -> i32;
+    }
+
+    static SAVED_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(std::ptr::null_mut());
+    static SAVED_MODE: AtomicU32 = AtomicU32::new(0);
+
+    unsafe extern "system" fn restore_console_on_ctrl(_ctrl_type: u32) -> i32 {
+        let handle = SAVED_HANDLE.load(Ordering::SeqCst);
+        if !handle.is_null() {
+            let mode = SAVED_MODE.load(Ordering::SeqCst);
+            SetConsoleMode(handle, mode);
+        }
+        // Return FALSE (0) so default Ctrl+C termination still runs.
+        0
+    }
+
+    if !std::io::stdin().is_terminal() {
+        bail!(
+            "--prompt-secret requires an interactive terminal; use --client-secret-stdin or --client-secret-env instead"
+        );
+    }
+
+    // SAFETY: standard Win32 console handle lookup.
+    let handle = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+    if handle.is_null() || handle == INVALID_HANDLE {
+        bail!(
+            "failed to open Windows console input handle: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    let mut original_mode: u32 = 0;
+    // SAFETY: `handle` is validated non-null and non-INVALID_HANDLE.
+    if unsafe { GetConsoleMode(handle, &mut original_mode) } == 0 {
+        bail!(
+            "failed to read Windows console mode: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    struct ConsoleModeGuard {
+        handle: Handle,
+        original_mode: u32,
+        ctrl_registered: bool,
+    }
+    impl Drop for ConsoleModeGuard {
+        fn drop(&mut self) {
+            SAVED_HANDLE.store(std::ptr::null_mut(), Ordering::SeqCst);
+            // SAFETY: restoring the exact console mode saved above.
+            unsafe {
+                SetConsoleMode(self.handle, self.original_mode);
+                if self.ctrl_registered {
+                    SetConsoleCtrlHandler(Some(restore_console_on_ctrl), 0);
+                }
+            }
+        }
+    }
+
+    SAVED_HANDLE.store(handle, Ordering::SeqCst);
+    SAVED_MODE.store(original_mode, Ordering::SeqCst);
+    // SAFETY: registering static Win32 console ctrl handler.
+    let ctrl_registered = unsafe { SetConsoleCtrlHandler(Some(restore_console_on_ctrl), 1) } != 0;
+    let _guard = ConsoleModeGuard {
+        handle,
+        original_mode,
+        ctrl_registered,
+    };
+
+    let no_echo_mode = original_mode & !ENABLE_ECHO_INPUT;
+    // SAFETY: clearing ENABLE_ECHO_INPUT on the validated console handle.
+    if unsafe { SetConsoleMode(handle, no_echo_mode) } == 0 {
+        bail!(
+            "failed to disable console echo: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+
+    eprint!("OAuth client secret: ");
+    std::io::stderr().flush()?;
+
+    // Read UTF-16 straight from the console into a buffer that is wiped:
+    // std's stdin keeps a process-wide buffer of its own, which never is.
+    const NEWLINE: u16 = b'\n' as u16;
+    const CARRIAGE_RETURN: u16 = b'\r' as u16;
+    let mut units = zeroize::Zeroizing::new(vec![0u16; MAX_SECRET_INPUT_BYTES + 2]);
+    let mut len = 0;
+    while len < units.len() && !units[..len].contains(&NEWLINE) {
+        let rest = &mut units[len..];
+        let mut read: u32 = 0;
+        // SAFETY: `rest` is a writable buffer of `rest.len()` UTF-16 units, and
+        // `handle` is the validated console input handle.
+        let ok = unsafe {
+            ReadConsoleW(
+                handle,
+                rest.as_mut_ptr().cast(),
+                u32::try_from(rest.len()).unwrap_or(u32::MAX),
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            bail!(
+                "failed to read the console: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        if read == 0 {
+            break;
+        }
+        len += read as usize;
+    }
+    eprintln!();
+
+    let line = &units[..len];
+    let Some(end) = line
+        .iter()
+        .position(|&unit| unit == NEWLINE || unit == CARRIAGE_RETURN)
+        .or((len < units.len()).then_some(len))
+    else {
+        bail!(
+            "client secret input exceeds maximum allowed length ({} bytes)",
+            mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
+        );
+    };
+    // Up to 3 UTF-8 bytes per UTF-16 unit: decoding never reallocates.
+    let mut secret = zeroize::Zeroizing::new(String::with_capacity(end * 3));
+    for decoded in char::decode_utf16(line[..end].iter().copied()) {
+        match decoded {
+            Ok(ch) => secret.push(ch),
+            Err(_) => bail!("client secret input was not valid text"),
+        }
+    }
+    if secret.len() > MAX_SECRET_INPUT_BYTES {
+        bail!(
+            "client secret input exceeds maximum allowed length ({} bytes)",
+            mcpmux_core::MAX_OAUTH_CLIENT_SECRET_LEN
+        );
+    }
+    if secret.trim().is_empty() {
+        bail!("client secret cannot be empty");
+    }
+    Ok(secret)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn prompt_secret_no_echo() -> Result<zeroize::Zeroizing<String>> {
+    bail!(
+        "interactive hidden secret prompt is not supported on this platform; use --client-secret-stdin or --client-secret-env instead"
+    )
 }
 
 async fn run_registry(
@@ -1123,6 +1635,25 @@ fn render_servers_inspect(value: &Value) -> Result<()> {
         );
         println!("  env overrides: {}", join_keys(server, "env_overrides"));
         println!("  extra headers: {}", join_keys(server, "extra_headers"));
+        if server
+            .get("oauth_client_configured")
+            .and_then(Value::as_bool)
+            == Some(true)
+        {
+            let secret_state = if server
+                .get("oauth_client_has_secret")
+                .and_then(Value::as_bool)
+                == Some(true)
+            {
+                "saved (encrypted)"
+            } else {
+                "none"
+            };
+            println!(
+                "  oauth client: custom (client_id={}, secret={secret_state})",
+                str_at(server, "oauth_client_id"),
+            );
+        }
     }
     Ok(())
 }
@@ -1163,6 +1694,84 @@ fn render_servers_status(value: &Value) -> Result<()> {
 fn render_auth_url(value: &Value) -> Result<()> {
     println!("Open this URL to authorize {}:", str_at(value, "server_id"));
     println!("{}", str_at(value, "authorization_url"));
+    Ok(())
+}
+
+fn render_oauth_redirect_uri(value: &Value) -> Result<()> {
+    println!(
+        "OAuth Redirect URL (recommended): {}",
+        str_at(value, "localhost_redirect_uri")
+    );
+    println!(
+        "Loopback IP Redirect URL:         {}",
+        str_at(value, "loopback_ip_redirect_uri")
+    );
+    println!(
+        "Callback port:                    {}",
+        str_at(value, "callback_port")
+    );
+    Ok(())
+}
+
+fn render_oauth_client_status(value: &Value) -> Result<()> {
+    let user_configured = value
+        .get("user_configured")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let has_secret = value
+        .get("has_client_secret")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let client_id = str_at(value, "client_id");
+    let auth_method = str_at(value, "token_endpoint_auth_method");
+
+    println!(
+        "server: {}  space={}",
+        str_at(value, "server_id"),
+        str_at(value, "space_id")
+    );
+    println!(
+        "mode: {}",
+        if user_configured {
+            "pre-registered (user-configured)"
+        } else {
+            "automatic (CIMD/DCR)"
+        }
+    );
+    println!(
+        "client_id: {}",
+        if client_id.is_empty() {
+            "<none>"
+        } else {
+            &client_id
+        }
+    );
+    println!(
+        "client_secret: {}",
+        if has_secret {
+            "saved (encrypted)"
+        } else {
+            "none"
+        }
+    );
+    println!(
+        "token_endpoint_auth_method: {}",
+        if auth_method.is_empty() {
+            "auto"
+        } else {
+            &auth_method
+        }
+    );
+    let scopes = str_at(value, "scopes");
+    println!(
+        "scopes: {}",
+        if scopes.is_empty() {
+            "advertised by the server"
+        } else {
+            &scopes
+        }
+    );
+    println!("redirect_uri: {}", str_at(value, "redirect_uri"));
     Ok(())
 }
 
@@ -1724,6 +2333,138 @@ mod tests {
     }
 
     #[test]
+    fn oauth_client_cli_rejects_raw_secret_argv_and_parses_safe_flags() {
+        use clap::Parser;
+
+        // Raw `--client-secret` argv flag must NOT exist (keeps secrets out of ps/history)
+        assert!(Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret",
+            "leaked-in-argv",
+        ])
+        .is_err());
+
+        // Safe flags parse cleanly
+        let parsed = Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret-stdin",
+            "--auth-method",
+            "client_secret_post",
+            "--redirect-host",
+            "localhost",
+            "--scopes",
+            "crm.objects.contacts.read oauth",
+        ])
+        .unwrap();
+        match parsed.command {
+            Command::Servers {
+                command:
+                    ServersCommand::OAuthClient {
+                        command:
+                            OAuthClientCommand::Set {
+                                server_id,
+                                client_id,
+                                client_secret_stdin,
+                                auth_method,
+                                redirect_host,
+                                scopes,
+                                ..
+                            },
+                    },
+            } => {
+                assert_eq!(scopes.as_deref(), Some("crm.objects.contacts.read oauth"));
+                assert_eq!(server_id, "hubspot");
+                assert_eq!(client_id, "hs-123");
+                assert!(client_secret_stdin);
+                assert_eq!(auth_method.as_deref(), Some("client_secret_post"));
+                assert_eq!(redirect_host.as_deref(), Some("localhost"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `--client-secret-env` with default variable name
+        let parsed_env = Cli::try_parse_from([
+            "mcpmux-cli",
+            "servers",
+            "oauth-client",
+            "set",
+            "hubspot",
+            "--client-id",
+            "hs-123",
+            "--client-secret-env",
+        ])
+        .unwrap();
+        match parsed_env.command {
+            Command::Servers {
+                command:
+                    ServersCommand::OAuthClient {
+                        command:
+                            OAuthClientCommand::Set {
+                                client_secret_env, ..
+                            },
+                    },
+            } => {
+                assert_eq!(
+                    client_secret_env.as_deref(),
+                    Some("MCPMUX_OAUTH_CLIENT_SECRET")
+                );
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // `redirect-url`, `get`, and `clear`
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "redirect-url"]).is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "get", "hubspot"])
+                .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from(["mcpmux-cli", "servers", "oauth-client", "clear", "hubspot"])
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn invalid_utf8_secret_is_rejected_and_its_bytes_stay_in_the_wiped_buffer() {
+        let mut bytes = zeroize::Zeroizing::new(b"secret\xff".to_vec());
+        assert!(secret_bytes_to_string(&mut bytes).is_err());
+        assert_eq!(&bytes[..], b"secret\xff", "wiped when `bytes` drops");
+
+        let mut bytes = zeroize::Zeroizing::new(b"secret".to_vec());
+        assert_eq!(&*secret_bytes_to_string(&mut bytes).unwrap(), "secret");
+        assert!(bytes.is_empty());
+
+        let mut invalid = std::io::Cursor::new(b"abc\xfe\n".to_vec());
+        assert!(read_secret_from_reader(&mut invalid).is_err());
+    }
+
+    #[test]
+    fn read_secret_from_reader_trims_only_trailing_newlines() {
+        let mut cursor = std::io::Cursor::new(b"my-secret-value\r\n");
+        assert_eq!(
+            &*read_secret_from_reader(&mut cursor).unwrap(),
+            "my-secret-value"
+        );
+
+        let mut empty = std::io::Cursor::new(b"   \n");
+        assert!(read_secret_from_reader(&mut empty).is_err());
+    }
+
+    #[test]
     fn servers_create_parses_stdio_and_http_flags() {
         use clap::Parser;
 
@@ -1874,5 +2615,39 @@ mod tests {
         assert!(both_err.to_string().contains("not both"), "{both_err}");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_secret_from_reader_trims_newlines_and_enforces_size_cap() {
+        let mut ok_input = std::io::Cursor::new(b"my-oauth-secret-value\r\n".to_vec());
+        let secret = read_secret_from_reader(&mut ok_input).unwrap();
+        assert_eq!(secret.as_str(), "my-oauth-secret-value");
+
+        let mut empty_input = std::io::Cursor::new(b"   \n".to_vec());
+        assert!(read_secret_from_reader(&mut empty_input).is_err());
+
+        let oversized = vec![b'x'; MAX_SECRET_INPUT_BYTES + 10];
+        let mut oversized_input = std::io::Cursor::new(oversized);
+        let err = read_secret_from_reader(&mut oversized_input).unwrap_err();
+        assert!(
+            err.to_string().contains("exceeds maximum allowed length"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn resolve_cli_client_secret_reads_and_validates_env_var() {
+        let var_name = format!("MCPMUX_TEST_OAUTH_SECRET_{}", std::process::id());
+        std::env::set_var(&var_name, "env-secret-123\n");
+        let resolved = resolve_cli_client_secret(false, Some(&var_name), false)
+            .unwrap()
+            .expect("secret from env");
+        assert_eq!(resolved.as_str(), "env-secret-123");
+
+        std::env::set_var(&var_name, "   \n");
+        assert!(resolve_cli_client_secret(false, Some(&var_name), false).is_err());
+
+        std::env::remove_var(&var_name);
+        assert!(resolve_cli_client_secret(false, Some(&var_name), false).is_err());
     }
 }

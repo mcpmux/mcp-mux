@@ -20,6 +20,7 @@ use reqwest::StatusCode;
 use rmcp::transport::auth::AuthError;
 use serde::{Deserialize, Serialize};
 use tracing::warn;
+use zeroize::Zeroize;
 
 const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -65,6 +66,14 @@ impl std::fmt::Debug for RegisteredClient {
                 &self.token_endpoint_auth_method,
             )
             .finish()
+    }
+}
+
+impl Drop for RegisteredClient {
+    fn drop(&mut self) {
+        if let Some(ref mut secret) = self.client_secret {
+            secret.zeroize();
+        }
     }
 }
 
@@ -171,6 +180,51 @@ fn epoch_seconds(value: &serde_json::Value) -> Option<i64> {
     (secs.is_finite() && secs.abs() < 1e15).then_some(secs as i64)
 }
 
+/// Stable machine-readable marker embedded in `AuthError::RegistrationFailed`
+/// errors when the server rejects or disables Dynamic Client Registration so
+/// Desktop UI and CLI can reliably offer pre-registered OAuth client setup.
+pub const DCR_NOT_SUPPORTED_CODE: &str = "dcr_not_supported";
+
+/// Whether a registration endpoint rejection indicates the server does not
+/// support open Dynamic Client Registration (e.g. requires an initial access
+/// token / returns 401/403/405/501, or RFC 7591 `registration_not_supported`).
+pub fn is_dcr_not_supported_rejection(status: StatusCode, body: &str) -> bool {
+    if matches!(
+        status,
+        StatusCode::UNAUTHORIZED
+            | StatusCode::FORBIDDEN
+            | StatusCode::METHOD_NOT_ALLOWED
+            | StatusCode::NOT_IMPLEMENTED
+    ) {
+        return true;
+    }
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(body) {
+        if let Some(err) = json.get("error").and_then(|v| v.as_str()) {
+            if err.eq_ignore_ascii_case("registration_not_supported") {
+                return true;
+            }
+        }
+    }
+    body.to_ascii_lowercase()
+        .contains("registration_not_supported")
+}
+
+/// Format a registration failure, tagging DCR-unsupported rejections with
+/// `[dcr_not_supported]` so downstream UI and CLI surfaces detect them reliably.
+fn format_registration_error(err: RegistrationError) -> AuthError {
+    match &err {
+        RegistrationError::Rejected { status, body }
+            if is_dcr_not_supported_rejection(*status, body) =>
+        {
+            AuthError::RegistrationFailed(format!(
+                "Dynamic client registration not supported ({}) [{}]",
+                err, DCR_NOT_SUPPORTED_CODE
+            ))
+        }
+        _ => AuthError::RegistrationFailed(err.to_string()),
+    }
+}
+
 /// Whether a rejected registration may succeed without the optional client metadata.
 ///
 /// RFC 7591 §3.2.2 answers a request it won't accept, such as one with
@@ -206,8 +260,8 @@ pub async fn register_client(
 
     let branded = RegistrationRequest::branded(client_name, redirect_uri, scopes);
     match post_registration(&http, registration_endpoint, &branded).await {
-        Err(rejection @ RegistrationError::Rejected { status, .. })
-            if rejects_client_metadata(status) =>
+        Err(ref rejection @ RegistrationError::Rejected { status, ref body })
+            if rejects_client_metadata(status) && !is_dcr_not_supported_rejection(status, body) =>
         {
             warn!(
                 "[OAuth] Registration with client metadata rejected ({}); \
@@ -218,14 +272,27 @@ pub async fn register_client(
             post_registration(&http, registration_endpoint, &minimal)
                 .await
                 .map_err(|retry_error| {
-                    // Keep both reasons: the first one may be the one that matters
-                    AuthError::RegistrationFailed(format!(
-                        "{}; retried without client_uri/logo_uri/application_type: {}",
-                        rejection, retry_error
-                    ))
+                    let unsupported = matches!(
+                        &retry_error,
+                        RegistrationError::Rejected { status, body }
+                            if is_dcr_not_supported_rejection(*status, body)
+                    );
+                    if unsupported {
+                        AuthError::RegistrationFailed(format!(
+                            "Dynamic client registration not supported ({}; retried without \
+                             client_uri/logo_uri/application_type: {}) [{}]",
+                            rejection, retry_error, DCR_NOT_SUPPORTED_CODE
+                        ))
+                    } else {
+                        // Keep both reasons: the first one may be the one that matters
+                        AuthError::RegistrationFailed(format!(
+                            "{}; retried without client_uri/logo_uri/application_type: {}",
+                            rejection, retry_error
+                        ))
+                    }
                 })
         }
-        result => result.map_err(|e| AuthError::RegistrationFailed(e.to_string())),
+        result => result.map_err(format_registration_error),
     }
 }
 

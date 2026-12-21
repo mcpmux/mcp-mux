@@ -312,7 +312,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
       case 'basic':
         return { type: 'basic', instructions: instr };
       case 'oauth':
-        return { type: 'oauth' };
+        return instr ? { type: 'oauth', instructions: instr } : { type: 'oauth' };
       case 'none':
       default:
         return { type: 'none' };
@@ -896,7 +896,7 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
                     <option value="oauth">OAuth 2.1</option>
                   </select>
                 </div>
-                {authType !== 'none' && authType !== 'oauth' && (
+                {authType !== 'none' && (
                   <div>
                     <label className="mb-1 block text-xs font-medium text-[rgb(var(--muted))]">
                       Auth Instructions (optional)
@@ -905,7 +905,11 @@ export function PrivateServerModal({ initialServer, onClose, onSaved }: PrivateS
                       type="text"
                       value={authInstructions}
                       onChange={(e) => setAuthInstructions(e.target.value)}
-                      placeholder="Paste your Brevo API key"
+                      placeholder={
+                        authType === 'oauth'
+                          ? 'Optional OAuth setup instructions (e.g. create an OAuth app and paste Client ID)'
+                          : 'Paste your Brevo API key'
+                      }
                       className="input w-full"
                     />
                   </div>

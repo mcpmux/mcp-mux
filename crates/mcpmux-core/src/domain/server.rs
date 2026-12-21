@@ -89,7 +89,7 @@ pub struct ServerDefinition {
 
 impl ServerDefinition {
     pub fn requires_oauth(&self) -> bool {
-        matches!(self.auth, Some(AuthConfig::Oauth))
+        matches!(self.auth, Some(AuthConfig::Oauth { .. }))
     }
 }
 
@@ -202,7 +202,10 @@ pub enum AuthConfig {
     Basic {
         instructions: Option<String>,
     },
-    Oauth,
+    Oauth {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        instructions: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -367,7 +370,13 @@ mod tests {
                 },
                 "basic",
             ),
-            (AuthConfig::Oauth, "oauth"),
+            (AuthConfig::Oauth { instructions: None }, "oauth"),
+            (
+                AuthConfig::Oauth {
+                    instructions: Some("Create a custom MCP Connector".into()),
+                },
+                "oauth",
+            ),
         ];
         for (auth, tag) in cases {
             let json = serde_json::to_value(&auth).unwrap();
@@ -377,8 +386,9 @@ mod tests {
             let instructions = |a: &AuthConfig| match a {
                 AuthConfig::ApiKey { instructions }
                 | AuthConfig::OptionalApiKey { instructions }
-                | AuthConfig::Basic { instructions } => instructions.clone(),
-                AuthConfig::None | AuthConfig::Oauth => None,
+                | AuthConfig::Basic { instructions }
+                | AuthConfig::Oauth { instructions } => instructions.clone(),
+                AuthConfig::None => None,
             };
             assert_eq!(
                 std::mem::discriminant(&back),
@@ -391,5 +401,14 @@ mod tests {
                 "{tag} lost instructions"
             );
         }
+    }
+
+    #[test]
+    fn test_legacy_raw_oauth_json_deserializes_and_omits_none_instructions() {
+        let parsed: AuthConfig =
+            serde_json::from_str(r#"{"type":"oauth"}"#).expect("legacy oauth JSON must parse");
+        assert!(matches!(parsed, AuthConfig::Oauth { instructions: None }));
+        let serialized = serde_json::to_string(&parsed).unwrap();
+        assert_eq!(serialized, r#"{"type":"oauth"}"#);
     }
 }

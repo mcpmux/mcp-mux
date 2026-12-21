@@ -6,6 +6,7 @@ use crate::commands::server_manager::ServerManagerState;
 use crate::AppState;
 use mcpmux_core::service::{allocate_dynamic_port, is_port_available};
 use mcpmux_core::DomainEvent;
+use mcpmux_gateway::pool::RegistrationGuards;
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, FeatureService, InstalledServerInfo, OAuthCompleteEvent,
     PoolService, ResolvedTransport, ServerKey, ServerManager,
@@ -357,31 +358,65 @@ pub(crate) async fn init_gateway_runtime(
     info!("[Gateway] ServerManager + PoolService attached to state");
 
     // OAuth completion handler — reconnects servers after the user finishes
-    // the OAuth flow in the browser. Spawned as a detached task; lives as
-    // long as the broadcast channel is alive (drops naturally when pool is
-    // dropped on next gateway start).
-    let sm_for_oauth = server_manager.clone();
-    let pool_for_oauth = pool_service.clone();
+    // the OAuth flow in the browser. Holds Weak references to ServerManager and
+    // PoolService so it cannot form an Arc retain cycle with oauth_manager's
+    // broadcast channel across gateway stop/restart.
+    let sm_for_oauth = Arc::downgrade(&server_manager);
+    let pool_for_oauth = Arc::downgrade(&pool_service);
     tokio::spawn(async move {
         let mut rx = oauth_completion_rx;
         info!("[OAuth Handler] Listening for OAuth completions");
         loop {
             match rx.recv().await {
                 Ok(event) => {
+                    let (Some(sm), Some(pool)) = (sm_for_oauth.upgrade(), pool_for_oauth.upgrade())
+                    else {
+                        info!("[OAuth Handler] Gateway runtime stopped, exiting");
+                        break;
+                    };
+                    if pool.is_shutting_down() {
+                        info!("[OAuth Handler] Pool is shutting down, exiting");
+                        break;
+                    }
                     info!(
-                        "[OAuth Handler] Completion received: server={} success={}",
-                        event.server_id, event.success
+                        "[OAuth Handler] Completion received: server={} success={} cancelled={}",
+                        event.server_id, event.success, event.cancelled
                     );
                     if event.success {
-                        let sm = sm_for_oauth.clone();
-                        let pool = pool_for_oauth.clone();
                         let server_id = event.server_id.clone();
                         let space_id = event.space_id;
                         tokio::spawn(async move {
                             let key = ServerKey::new(space_id, &server_id);
+                            // State is written under the registration lock and only
+                            // while the sign-in is current: a logout, disable or
+                            // client change that ran after it set the state that
+                            // must stand.
+                            {
+                                let _lock = RegistrationGuards::shared()
+                                    .lock(space_id, &server_id)
+                                    .await;
+                                if !event.is_current() {
+                                    info!(
+                                        "[OAuth Handler] Sign-in for {} superseded, not reconnecting",
+                                        server_id
+                                    );
+                                    return;
+                                }
+                                sm.set_connecting(&key).await;
+                            }
                             info!("[OAuth Handler] Reconnecting {} after OAuth", server_id);
-                            sm.set_connecting(&key).await;
-                            match pool.reconnect_instance(space_id, &server_id).await {
+                            let result = pool.reconnect_instance(space_id, &server_id).await;
+                            let _lock = RegistrationGuards::shared()
+                                .lock(space_id, &server_id)
+                                .await;
+                            if !event.is_current() {
+                                info!(
+                                    "[OAuth Handler] Sign-in for {} superseded while reconnecting",
+                                    server_id
+                                );
+                                return;
+                            }
+                            match result {
                                 ConnectionResult::Connected { features, .. } => {
                                     info!(
                                         "[OAuth Handler] Reconnected {} — {} features",
@@ -408,16 +443,23 @@ pub(crate) async fn init_gateway_runtime(
                                     );
                                     sm.set_error(&key, error).await;
                                 }
+                                ConnectionResult::Superseded { reason } => {
+                                    info!(
+                                        "[OAuth Handler] Reconnect of {} superseded: {}",
+                                        server_id, reason
+                                    );
+                                }
                             }
                         });
                     } else {
                         let key = ServerKey::new(event.space_id, &event.server_id);
                         let err = event.error.unwrap_or_else(|| "OAuth failed".to_string());
                         warn!(
-                            "[OAuth Handler] OAuth failed for {}: {}",
-                            event.server_id, err
+                            "[OAuth Handler] OAuth failed for {}: {} (cancelled={})",
+                            event.server_id, err, event.cancelled
                         );
-                        sm_for_oauth.set_auth_required(&key, Some(err)).await;
+                        sm.handle_oauth_failure(&key, &event.flow_state, err, event.cancelled)
+                            .await;
                     }
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
@@ -1129,6 +1171,7 @@ pub async fn start_gateway(
 #[tauri::command]
 pub async fn stop_gateway(
     gateway_state: State<'_, Arc<RwLock<GatewayAppState>>>,
+    sm_state: State<'_, Arc<RwLock<ServerManagerState>>>,
     app_handle: tauri::AppHandle,
 ) -> Result<(), String> {
     // Take the handle out under the lock, then drop the guard BEFORE
@@ -1143,8 +1186,14 @@ pub async fn stop_gateway(
         state.running = false;
         state.url = None;
         state.bound_port = None;
+        state.feature_service = None;
         (handle, state.pool_service.take())
     };
+    {
+        let mut sm = sm_state.write().await;
+        sm.manager = None;
+        sm.pool_service = None;
+    }
 
     info!("[Gateway] Stop requested — shutting down gracefully");
     mcpmux_runtime::shutdown_gateway_runtime(handle, pool_service).await;
@@ -1212,6 +1261,17 @@ pub async fn set_gateway_port(port: u16, app_state: State<'_, AppState>) -> Resu
         return Err(format!(
             "Port {} is in the privileged range (≤ 1023). Choose a port between 1024 and 65535.",
             port
+        ));
+    }
+
+    // The OAuth callback server needs its port: the redirect URL users register
+    // would stop matching if the gateway took it.
+    let callback_port =
+        mcpmux_runtime::resolve_oauth_callback_port(app_state.settings_repository.as_ref(), None)
+            .await;
+    if port == callback_port || port == mcpmux_core::branding::DEFAULT_OAUTH_CALLBACK_PORT {
+        return Err(format!(
+            "Port {port} is reserved for OAuth callbacks. Choose a different gateway port."
         ));
     }
 
@@ -1512,8 +1572,14 @@ pub async fn restart_gateway(
         state.running = false;
         state.url = None;
         state.bound_port = None;
+        state.feature_service = None;
         (handle, pool_service)
     };
+    {
+        let mut sm = sm_state.write().await;
+        sm.manager = None;
+        sm.pool_service = None;
+    }
     mcpmux_runtime::shutdown_gateway_runtime(handle, pool_service).await;
 
     // Start with new config
@@ -1683,6 +1749,7 @@ pub async fn connect_server(
                 auth_url
             ))
         }
+        ConnectionResult::Superseded { reason } => Err(reason),
     }
 }
 
@@ -1718,8 +1785,14 @@ pub async fn disconnect_server(
     }
 
     // If logout requested, ensure OAuth tokens are cleared
-    // (PoolService.disconnect_server already does this, but be explicit for logout)
+    // (PoolService.disconnect_server already does this, but be explicit for logout,
+    // and it's the only clear while the gateway is stopped). Under the
+    // registration lock, so a refresh or sign-in still in flight can't store
+    // tokens back.
     if logout.unwrap_or(false) {
+        let _registration_lock = RegistrationGuards::shared()
+            .lock_registration(space_uuid, &server_id)
+            .await;
         match app_state
             .credential_repository
             .clear_tokens(&space_uuid, &server_id)
@@ -1865,7 +1938,7 @@ pub async fn connect_all_enabled_servers(
             // Determine if server requires OAuth
             let requires_oauth = matches!(
                 server_definition.auth,
-                Some(mcpmux_core::domain::AuthConfig::Oauth)
+                Some(mcpmux_core::domain::AuthConfig::Oauth { .. })
             );
 
             let server_info = InstalledServerInfo {
@@ -1934,6 +2007,9 @@ pub async fn connect_all_enabled_servers(
             ConnectionResult::Failed { error } => {
                 result.failed += 1;
                 result.errors.push(format!("{}: {}", server_id, error));
+            }
+            ConnectionResult::Superseded { reason } => {
+                info!("[Gateway] Connect of {} superseded: {}", server_id, reason);
             }
         }
     }

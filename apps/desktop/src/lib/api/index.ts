@@ -8,6 +8,7 @@ export * from './serverFeatures';
 export * from './clientInstall';
 export * from './clients';
 export * from './gateway';
+export * from './oauthClient';
 export * from './serverManager';
 export * from './workspaceBindings';
 export * from './metaTools';

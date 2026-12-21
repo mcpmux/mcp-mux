@@ -988,6 +988,12 @@ pub fn run() {
             commands::get_oauth_client_grants,
             commands::grant_oauth_client_feature_set,
             commands::revoke_oauth_client_feature_set,
+            // Outbound OAuth client credentials (pre-registered OAuth apps)
+            commands::get_oauth_redirect_info,
+            commands::get_server_oauth_client,
+            commands::list_space_oauth_clients,
+            commands::set_server_oauth_client,
+            commands::clear_server_oauth_client,
             // Server Manager commands (event-driven v2)
             commands::get_server_statuses,
             commands::enable_server_v2,

@@ -7,7 +7,7 @@
  * - Auth progress display during OAuth
  */
 
-import { useEffect, useState, useCallback, useMemo } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { open } from '@tauri-apps/plugin-dialog';
 import {
   ChevronDown,
@@ -22,6 +22,7 @@ import {
   Compass,
   ArrowRight,
   ArrowDownAZ,
+  KeyRound,
   Key,
 } from 'lucide-react';
 import { PageHeader } from '@mcpmux/ui';
@@ -60,7 +61,13 @@ import { ServerLogViewer } from '@/components/ServerLogViewer';
 import { ServerIcon } from '@/components/ServerIcon';
 import { ConfigEditorModal } from '@/components/ConfigEditorModal';
 import { ServerDefinitionModal } from '@/components/ServerDefinitionModal';
+import { OAuthClientCredentialsModal } from '@/components/OAuthClientCredentialsModal';
 import { SourceBadge } from '@/components/SourceBadge';
+import {
+  isDcrNotSupportedError,
+  listSpaceOAuthClients,
+  type ServerOAuthClientInfo,
+} from '@/lib/api/oauthClient';
 
 // Helper to merge definitions with states (same as registryStore)
 function isInputSatisfied(
@@ -267,6 +274,15 @@ export function ServersPage() {
   // Config editor state
   const [editConfigSpace, setEditConfigSpace] = useState<{ id: string; name: string } | null>(null);
 
+  // Pre-registered outbound OAuth client metadata (per server in current space)
+  const [oauthClients, setOauthClients] = useState<Record<string, ServerOAuthClientInfo>>({});
+  const [oauthClientModal, setOauthClientModal] = useState<{
+    spaceId: string;
+    server: ServerViewModel;
+    dcrUnsupported?: boolean;
+  } | null>(null);
+  const loadDataSeqRef = useRef(0);
+
   const viewSpace = useViewSpace();
   const navigateTo = useNavigateTo();
 
@@ -352,6 +368,8 @@ export function ServersPage() {
     setServerFeatures({});
     setExpandedServers(new Set());
     setLoadingFeatures(new Set());
+    setOauthClients({});
+    setOauthClientModal(null);
     loadData();
   }, [viewSpace?.id]);
 
@@ -416,20 +434,37 @@ export function ServersPage() {
   // server definitions on status changes - they don't change.
 
   const loadData = async () => {
+    const requestSeq = ++loadDataSeqRef.current;
+    const targetSpaceId = viewSpace?.id;
+
     try {
       setIsLoading(true);
 
       // Use allSettled so we can show installed servers even if registry is offline
-      const [installedResult, gatewayResult, definitionsResult, statusesResult, profilesResult] =
-        await Promise.allSettled([
-          listInstalledServers(viewSpace?.id),
-          getGatewayStatus(viewSpace?.id),
-          discoverServers(),
-          viewSpace?.id
-            ? fetchServerStatuses(viewSpace.id)
-            : Promise.resolve({} as Record<string, ServerStatusResponse>),
-          listCredentialProfiles(),
-        ]);
+      const [
+        installedResult,
+        gatewayResult,
+        definitionsResult,
+        statusesResult,
+        profilesResult,
+        oauthClientsResult,
+      ] = await Promise.allSettled([
+        listInstalledServers(targetSpaceId),
+        getGatewayStatus(targetSpaceId),
+        discoverServers(),
+        targetSpaceId
+          ? fetchServerStatuses(targetSpaceId)
+          : Promise.resolve({} as Record<string, ServerStatusResponse>),
+        listCredentialProfiles(),
+        targetSpaceId
+          ? listSpaceOAuthClients(targetSpaceId)
+          : Promise.resolve({} as Record<string, ServerOAuthClientInfo>),
+      ]);
+
+      // Drop stale responses if the user switched Spaces or triggered a newer load.
+      if (requestSeq !== loadDataSeqRef.current) {
+        return;
+      }
 
       // Extract values, using fallbacks for failures
       const installed = installedResult.status === 'fulfilled' ? installedResult.value : [];
@@ -443,6 +478,12 @@ export function ServersPage() {
       const profileKeysById = new Map<string, ReadonlySet<string>>(
         allProfiles.map((p) => [p.id, new Set(p.input_keys)])
       );
+      const hasFreshOAuthClients =
+        !targetSpaceId || (oauthClientsResult.status === 'fulfilled' && Boolean(oauthClientsResult.value));
+      const spaceOAuthClients: Record<string, ServerOAuthClientInfo> =
+        targetSpaceId && oauthClientsResult.status === 'fulfilled' && oauthClientsResult.value
+          ? oauthClientsResult.value
+          : {};
 
       // Log if registry is offline but we have installed servers
       if (definitionsResult.status === 'rejected' && installed.length > 0) {
@@ -505,12 +546,17 @@ export function ServersPage() {
       }
 
       setInstalledServers(mergedServers);
+      if (hasFreshOAuthClients) {
+        setOauthClients(spaceOAuthClients);
+      }
       setGatewayRunning(gateway.running);
       setGatewayUrl(gateway.url);
     } catch (e) {
       console.error('Failed to load data:', e);
     } finally {
-      setIsLoading(false);
+      if (requestSeq === loadDataSeqRef.current) {
+        setIsLoading(false);
+      }
     }
   };
 
@@ -715,7 +761,12 @@ export function ServersPage() {
         loadFeaturesForServer(server.id);
       }, 1000);
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       // Always refresh server list - the backend sets enabled=true in DB before
       // attempting connection, so we need to reflect that even on connection failure
@@ -745,7 +796,12 @@ export function ServersPage() {
 
       await loadData();
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -872,7 +928,12 @@ export function ServersPage() {
 
       showToast('Configuration saved', 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       // Always refresh server list to reflect DB state (enabled, config changes)
       // even if connection failed
@@ -931,8 +992,7 @@ export function ServersPage() {
       .then((summary) => {
         if (!active) return;
         const hasOverlap =
-          summary !== null &&
-          summary.available_keys.some((key) => emptyInputIds.includes(key));
+          summary !== null && summary.available_keys.some((key) => emptyInputIds.includes(key));
         setPriorCredential(hasOverlap ? summary : null);
       })
       .catch((err) => {
@@ -950,9 +1010,7 @@ export function ServersPage() {
     if (!priorCredential || !configModal.server) return;
     const serverInputs = configModal.server.transport.metadata?.inputs ?? [];
     const declaredInputIds = serverInputs.map((input: InputDefinition) => input.id);
-    const emptyInputIds = declaredInputIds.filter(
-      (id) => !configModal.inputValues[id]?.trim()
-    );
+    const emptyInputIds = declaredInputIds.filter((id) => !configModal.inputValues[id]?.trim());
     if (emptyInputIds.length === 0) {
       setPriorCredential(null);
       return;
@@ -1003,7 +1061,12 @@ export function ServersPage() {
     try {
       await startAuthV2(server.id);
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1015,7 +1078,12 @@ export function ServersPage() {
     try {
       await retryConnectionV2(server.id);
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1045,7 +1113,12 @@ export function ServersPage() {
       await loadData();
       showToast(`${server.name} ${actionLabel.toLowerCase()}ed`, 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1063,7 +1136,12 @@ export function ServersPage() {
         'info'
       );
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1097,7 +1175,12 @@ export function ServersPage() {
       await loadData();
       showToast(`${server.name} saved to My Library and linked to this Space`, 'success');
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1149,7 +1232,12 @@ export function ServersPage() {
         showToast(`${server.name} disconnected and logged out`, 'info');
       }
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1163,7 +1251,12 @@ export function ServersPage() {
       await retryConnectionV2(server.id);
       await loadData();
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1190,7 +1283,12 @@ export function ServersPage() {
         await loadData();
       }
     } catch (e) {
-      showToast(String(e), 'error');
+      const msg = String(e);
+      if (server.transport.type === 'http' && isDcrNotSupportedError(msg) && viewSpace) {
+        setOauthClientModal({ spaceId: viewSpace.id, server, dcrUnsupported: true });
+      } else {
+        showToast(msg, 'error');
+      }
     } finally {
       setActionLoading(null);
     }
@@ -1321,6 +1419,13 @@ export function ServersPage() {
             const isConnected = serverAction === 'running' || serverAction === 'connected_auto';
             const isAuthenticating = serverAction === 'authenticating';
             const runtimeMessage = serverStatuses[server.id]?.message;
+            const effectiveErrorMessage =
+              server.id in serverStatuses ? runtimeMessage : server.last_error;
+            const customOAuthClient = oauthClients?.[server.id]?.userConfigured
+              ? oauthClients[server.id]
+              : null;
+            const dcrUnsupported =
+              server.transport.type === 'http' && isDcrNotSupportedError(effectiveErrorMessage);
 
             return (
               <div
@@ -1431,6 +1536,22 @@ export function ServersPage() {
                             </span>
                           )}
 
+                          {/* Pre-registered OAuth client indicator */}
+                          {customOAuthClient && viewSpace && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setOauthClientModal({ spaceId: viewSpace.id, server })
+                              }
+                              className="inline-flex items-center gap-1 rounded-md bg-[rgb(var(--primary))]/15 px-2 py-0.5 text-xs font-medium text-[rgb(var(--primary))] transition-colors hover:bg-[rgb(var(--primary))]/25"
+                              title="Edit pre-registered OAuth client credentials"
+                              data-testid={`custom-oauth-badge-${server.id}`}
+                            >
+                              <KeyRound className="h-3 w-3" />
+                              Custom OAuth
+                            </button>
+                          )}
+
                           <span className="text-xs text-[rgb(var(--muted))]">
                             {server.transport.type}
                           </span>
@@ -1447,10 +1568,64 @@ export function ServersPage() {
                           </div>
                         )}
 
+                        {/* Surface rejected OAuth credentials / auth_required runtime errors */}
+                        {serverAction === 'auth_required' && effectiveErrorMessage && (
+                          <div
+                            className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-[rgb(var(--warning))]/10 px-3 py-2 text-xs text-[rgb(var(--warning))]"
+                            data-testid={`auth-required-error-${server.id}`}
+                          >
+                            <span className="font-medium">{effectiveErrorMessage}</span>
+                            {server.transport.type === 'http' && viewSpace && (
+                              <>
+                                <span className="text-[rgb(var(--muted))]">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOauthClientModal({
+                                      spaceId: viewSpace.id,
+                                      server,
+                                      dcrUnsupported,
+                                    })
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-[rgb(var(--primary))] px-2 py-0.5 font-medium text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))]"
+                                  data-testid={`auth-required-oauth-client-btn-${server.id}`}
+                                >
+                                  <KeyRound className="h-3 w-3" />
+                                  OAuth Client
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+
                         {/* Show error indicator if in error state */}
                         {serverAction === 'error' && (
-                          <div className="mt-2 flex items-center gap-2 rounded-lg bg-[rgb(var(--error))]/10 px-3 py-2 text-xs text-[rgb(var(--error))]">
-                            <span className="font-medium">Connection error</span>
+                          <div className="mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-[rgb(var(--error))]/10 px-3 py-2 text-xs text-[rgb(var(--error))]">
+                            <span className="font-medium">
+                              {dcrUnsupported
+                                ? 'Requires pre-registered OAuth client'
+                                : 'Connection error'}
+                            </span>
+                            {dcrUnsupported && viewSpace && (
+                              <>
+                                <span className="text-[rgb(var(--muted))]">·</span>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setOauthClientModal({
+                                      spaceId: viewSpace.id,
+                                      server,
+                                      dcrUnsupported: true,
+                                    })
+                                  }
+                                  className="inline-flex cursor-pointer items-center gap-1 rounded bg-[rgb(var(--primary))] px-2 py-0.5 font-medium text-[rgb(var(--primary-foreground))] transition-colors hover:bg-[rgb(var(--primary-hover))]"
+                                  data-testid={`configure-oauth-client-btn-${server.id}`}
+                                >
+                                  <KeyRound className="h-3 w-3" />
+                                  Configure OAuth Client
+                                </button>
+                              </>
+                            )}
                             <span className="text-[rgb(var(--muted))]">·</span>
                             <button
                               onClick={() =>
@@ -1592,17 +1767,24 @@ export function ServersPage() {
                         serverId={server.id}
                         serverName={server.name}
                         hasInputs={(server.transport.metadata?.inputs ?? []).length > 0}
+                        isHttp={server.transport.type === 'http'}
                         isOAuth={
                           // OAuth is detected at runtime, not always in definition
                           server.auth?.type === 'oauth' ||
                           server.oauth_connected ||
-                          serverAction === 'auth_required'
+                          serverAction === 'auth_required' ||
+                          Boolean(customOAuthClient)
                         }
                         isEnabled={server.enabled}
                         isConnected={
                           serverAction === 'running' || serverAction === 'connected_auto'
                         }
                         onConfigure={() => handleConfigureClick(server)}
+                        onConfigureOAuthClient={
+                          viewSpace
+                            ? () => setOauthClientModal({ spaceId: viewSpace.id, server })
+                            : undefined
+                        }
                         onRefresh={() => handleRefresh(server)}
                         onReconnect={() => handleReconnect(server)}
                         onViewLogs={() => setLogViewerServer({ id: server.id, name: server.name })}
@@ -1779,37 +1961,37 @@ export function ServersPage() {
                 priorCredential.available_keys.some(
                   (key) => !profileManagedKeys.has(key) && !configModal.inputValues[key]?.trim()
                 ) && (
-                <div
-                  className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
-                  data-testid="prior-credential-nudge"
-                >
-                  <div className="flex min-w-0 items-center gap-2.5">
-                    <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
-                    <span className="truncate">
-                      You have credentials in{' '}
-                      <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
-                    </span>
+                  <div
+                    className="flex items-center justify-between gap-3 rounded-lg border border-[rgb(var(--primary))]/30 bg-[rgb(var(--primary))]/10 p-3 text-sm text-[rgb(var(--foreground))]"
+                    data-testid="prior-credential-nudge"
+                  >
+                    <div className="flex min-w-0 items-center gap-2.5">
+                      <Key className="h-4 w-4 shrink-0 text-[rgb(var(--primary))]" />
+                      <span className="truncate">
+                        You have credentials in{' '}
+                        <strong>Space "{priorCredential.source_space_name}"</strong>. Use the same?
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleUsePriorCredential}
+                        className="btn btn-sm btn-primary"
+                        data-testid="prior-credential-use-btn"
+                      >
+                        Use
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setPriorCredential(null)}
+                        className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
+                        data-testid="prior-credential-dismiss-btn"
+                      >
+                        Not now
+                      </button>
+                    </div>
                   </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={handleUsePriorCredential}
-                      className="btn btn-sm btn-primary"
-                      data-testid="prior-credential-use-btn"
-                    >
-                      Use
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPriorCredential(null)}
-                      className="btn btn-sm btn-ghost text-[rgb(var(--muted))]"
-                      data-testid="prior-credential-dismiss-btn"
-                    >
-                      Not now
-                    </button>
-                  </div>
-                </div>
-              )}
+                )}
 
               {/* Central Credential Profile Selection */}
               {availableProfiles.length > 0 && (
@@ -2316,6 +2498,72 @@ export function ServersPage() {
           onClose={() => setEditConfigSpace(null)}
           onSaved={() => {
             loadData(); // Reload servers after config save
+          }}
+        />
+      )}
+
+      {/* Pre-registered OAuth Client Credentials Modal */}
+      {oauthClientModal && (
+        <OAuthClientCredentialsModal
+          spaceId={oauthClientModal.spaceId}
+          serverId={oauthClientModal.server.id}
+          serverName={oauthClientModal.server.name}
+          authInstructions={
+            oauthClientModal.server.auth && 'instructions' in oauthClientModal.server.auth
+              ? oauthClientModal.server.auth.instructions
+              : null
+          }
+          dcrUnsupported={oauthClientModal.dcrUnsupported}
+          canConnect={
+            oauthClientModal.server.enabled &&
+            gatewayRunning &&
+            !oauthClientModal.server.missing_required_inputs
+          }
+          onClose={() => setOauthClientModal(null)}
+          onSaved={async (info, shouldConnect) => {
+            const targetServer = oauthClientModal.server;
+            setOauthClientModal(null);
+            setOauthClients((prev) => ({ ...prev, [targetServer.id]: info }));
+            setServerFeatures((prev) => {
+              if (!(targetServer.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[targetServer.id];
+              return next;
+            });
+            setExpandedServers((prev) => {
+              if (!prev.has(targetServer.id)) return prev;
+              const next = new Set(prev);
+              next.delete(targetServer.id);
+              return next;
+            });
+            showToast('OAuth client credentials saved', 'success');
+            void loadData();
+            if (shouldConnect && gatewayRunning && !targetServer.missing_required_inputs) {
+              await handleConnect(targetServer);
+            }
+          }}
+          onCleared={() => {
+            const targetServer = oauthClientModal.server;
+            setOauthClientModal(null);
+            setOauthClients((prev) => {
+              const next = { ...prev };
+              delete next[targetServer.id];
+              return next;
+            });
+            setServerFeatures((prev) => {
+              if (!(targetServer.id in prev)) return prev;
+              const next = { ...prev };
+              delete next[targetServer.id];
+              return next;
+            });
+            setExpandedServers((prev) => {
+              if (!prev.has(targetServer.id)) return prev;
+              const next = new Set(prev);
+              next.delete(targetServer.id);
+              return next;
+            });
+            showToast('Custom OAuth client cleared — reverted to automatic discovery', 'info');
+            void loadData();
           }}
         />
       )}

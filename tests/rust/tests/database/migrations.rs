@@ -216,6 +216,14 @@ fn test_new_schema_objects_exist_after_migration() {
         column_exists(&db, "installed_servers", "credential_profile_id"),
         "migration 027 must add installed_servers.credential_profile_id"
     );
+    assert!(
+        column_exists(&db, "outbound_oauth_clients", "user_configured"),
+        "migration 028 must add outbound_oauth_clients.user_configured"
+    );
+    assert!(
+        column_exists(&db, "outbound_oauth_clients", "scopes"),
+        "migration 029 must add outbound_oauth_clients.scopes"
+    );
 }
 
 #[test]
@@ -241,7 +249,9 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
                  ALTER TABLE feature_sets DROP COLUMN auto_include;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
-                 ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;",
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;",
             )
             .expect("roll schema back to pre-020");
         assert!(
@@ -250,7 +260,7 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         );
     }
 
-    // 2. Reopen — run_migrations() must re-apply 020..=027.
+    // 2. Reopen — run_migrations() must re-apply 020..=029.
     let db = Database::open(&path).expect("reopen older DB");
     assert!(
         table_exists(&db, "inbound_client_api_keys"),
@@ -263,6 +273,8 @@ fn test_pending_migrations_apply_to_an_existing_older_database() {
         "client_secret_encrypted",
         "token_endpoint_auth_method",
         "client_secret_expires_at",
+        "user_configured",
+        "scopes",
     ] {
         assert!(column_exists(&db, "outbound_oauth_clients", column));
     }
@@ -293,6 +305,8 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
                  INSERT INTO spaces (id, name, created_at, updated_at)
                      VALUES ('space-1', 'Old', datetime('now'), datetime('now'));
                  INSERT INTO outbound_oauth_clients
@@ -306,25 +320,87 @@ fn test_024_and_025_keep_existing_outbound_oauth_registrations() {
     }
 
     let db = Database::open(&path).expect("reopen older DB");
-    let (client_id, secret, auth_method, expires_at): (
+    let (client_id, secret, auth_method, expires_at, user_configured): (
         String,
         Option<String>,
         Option<String>,
         Option<String>,
+        i64,
     ) = db
         .connection()
         .query_row(
             "SELECT client_id, client_secret_encrypted, token_endpoint_auth_method,
-                    client_secret_expires_at
+                    client_secret_expires_at, user_configured
              FROM outbound_oauth_clients WHERE server_id = 'miro'",
             [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .expect("registration survives the upgrade");
     assert_eq!(client_id, "old-client");
     assert_eq!(secret, None);
     assert_eq!(auth_method, None);
     assert_eq!(expires_at, None);
+    assert_eq!(user_configured, 0);
+}
+
+/// Upgrading a database that already ran PR #299's migration 027 (`credential_profiles`)
+/// must apply migration 028 (`outbound_oauth_user_configured`), preserving existing
+/// credential profiles and setting `user_configured = 0` on existing OAuth clients.
+#[test]
+fn test_028_upgrade_from_027_preserves_credential_profiles_and_oauth_clients() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("mcpmux.db");
+
+    {
+        let db = Database::open(&path).expect("open");
+        db.connection()
+            .execute_batch(
+                "DELETE FROM schema_migrations WHERE version >= 28;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
+                 INSERT INTO spaces (id, name, created_at, updated_at)
+                     VALUES ('space-27', 'V27 Space', datetime('now'), datetime('now'));
+                 INSERT INTO credential_profiles (id, name, server_id, values_encrypted, created_at, updated_at)
+                     VALUES ('prof-1', 'Work Profile', 'github', 'enc-blob', datetime('now'), datetime('now'));
+                 INSERT INTO outbound_oauth_clients
+                     (id, space_id, server_id, server_url, client_id, redirect_uri, created_at, updated_at)
+                     VALUES ('reg-27', 'space-27', 'cloudflare', 'https://mcp.cloudflare.com/', 'dcr-id',
+                             'http://127.0.0.1:45819/oauth2redirect', datetime('now'), datetime('now'));",
+            )
+            .expect("roll back to v27 schema and seed rows");
+        assert!(!column_exists(
+            &db,
+            "outbound_oauth_clients",
+            "user_configured"
+        ));
+    }
+
+    let db = Database::open(&path).expect("reopen DB to apply migration 028");
+    assert!(column_exists(
+        &db,
+        "outbound_oauth_clients",
+        "user_configured"
+    ));
+
+    let profile_name: String = db
+        .connection()
+        .query_row(
+            "SELECT name FROM credential_profiles WHERE id = 'prof-1'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("v27 credential profile survives upgrade");
+    assert_eq!(profile_name, "Work Profile");
+
+    let user_configured: i64 = db
+        .connection()
+        .query_row(
+            "SELECT user_configured FROM outbound_oauth_clients WHERE id = 'reg-27'",
+            [],
+            |r| r.get(0),
+        )
+        .expect("existing OAuth registration survives upgrade");
+    assert_eq!(user_configured, 0);
 }
 
 fn starter_auto_include(db: &Database) -> bool {
@@ -364,6 +440,8 @@ fn reapply_023(path: &std::path::Path, seed: &str) -> Database {
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_encrypted;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN token_endpoint_auth_method;
                  ALTER TABLE outbound_oauth_clients DROP COLUMN client_secret_expires_at;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN user_configured;
+                 ALTER TABLE outbound_oauth_clients DROP COLUMN scopes;
                  DELETE FROM app_settings WHERE key = 'gateway.auth_disabled';
                  {seed}"
             ))

@@ -9,9 +9,9 @@
 //! etc.). These logs are internal to the desktop app and are never exposed
 //! externally via the HTTP gateway.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::process::Stdio;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -33,6 +33,17 @@ use process_wrap::tokio::{CommandWrap, KillOnDrop, ProcessGroup};
 /// dropped. Without a cap a server writing without newlines grows memory
 /// without bound.
 const MAX_STDERR_LINE: usize = super::MAX_SERVER_LOG_LINE;
+
+/// Number of recent stderr lines attached to a failed STDIO handshake.
+const HANDSHAKE_STDERR_MAX_LINES: usize = 5;
+/// Maximum characters kept per stderr line in a handshake error.
+const HANDSHAKE_STDERR_LINE_CHARS: usize = 300;
+/// Maximum characters kept for the complete stderr excerpt in a handshake error.
+const HANDSHAKE_STDERR_TOTAL_CHARS: usize = 1_200;
+
+/// Recent stderr lines of the current connection attempt, shared between the
+/// stderr reader task and the handshake error path.
+type StderrTail = Arc<Mutex<VecDeque<String>>>;
 
 /// Kills a stdio server's whole process group when its child handle is
 /// dropped.
@@ -373,8 +384,9 @@ fn command_hint(command: &str) -> &'static str {
     }
 }
 
-/// Spawn an async task that reads lines from the child process stderr
-/// and logs them to the server log manager.
+/// Spawn an async task that reads lines from the child process stderr, keeps
+/// the most recent ones for handshake diagnostics, and logs them to the server
+/// log manager.
 ///
 /// The task runs until the stderr stream is closed (child process exits)
 /// or an I/O error occurs.
@@ -384,11 +396,8 @@ fn spawn_stderr_reader(
     space_id: Uuid,
     server_id: String,
     redact: Arc<Vec<String>>,
+    stderr_tail: StderrTail,
 ) {
-    let Some(log_manager) = log_manager else {
-        return;
-    };
-
     let space_id_str = space_id.to_string();
 
     tokio::spawn(async move {
@@ -398,12 +407,14 @@ fn spawn_stderr_reader(
                 Ok(StderrLine::Line(line)) if line.is_empty() => continue,
                 Ok(StderrLine::Line(line)) => line,
                 Ok(StderrLine::TooLong) => {
-                    let log = ServerLog::new(
-                        LogLevel::Warn,
-                        LogSource::Stderr,
-                        format!("[stderr line longer than {MAX_STDERR_LINE} bytes dropped]"),
-                    );
-                    let _ = log_manager.append(&space_id_str, &server_id, log).await;
+                    if let Some(log_manager) = &log_manager {
+                        let log = ServerLog::new(
+                            LogLevel::Warn,
+                            LogSource::Stderr,
+                            format!("[stderr line longer than {MAX_STDERR_LINE} bytes dropped]"),
+                        );
+                        let _ = log_manager.append(&space_id_str, &server_id, log).await;
+                    }
                     continue;
                 }
                 Ok(StderrLine::Eof) => {
@@ -421,11 +432,81 @@ fn spawn_stderr_reader(
                 }
             };
             let message = super::scrub_secrets(&message, &redact);
-            let level = classify_stderr_line(&message);
-            let log = ServerLog::new(level, LogSource::Stderr, &message);
-            let _ = log_manager.append(&space_id_str, &server_id, log).await;
+            push_stderr_tail(&stderr_tail, &message);
+            if let Some(log_manager) = &log_manager {
+                let level = classify_stderr_line(&message);
+                let log = ServerLog::new(level, LogSource::Stderr, &message);
+                let _ = log_manager.append(&space_id_str, &server_id, log).await;
+            }
         }
     });
+}
+
+/// Keep the last few non-empty stderr lines, each truncated to a bounded size.
+fn push_stderr_tail(tail: &StderrTail, line: &str) {
+    let line = line.trim();
+    if line.is_empty() {
+        return;
+    }
+
+    let line = truncate_from_start(line, HANDSHAKE_STDERR_LINE_CHARS);
+    let mut queue = tail.lock().unwrap_or_else(|e| e.into_inner());
+    queue.push_back(line);
+    while queue.len() > HANDSHAKE_STDERR_MAX_LINES {
+        queue.pop_front();
+    }
+}
+
+/// Return the tail (most recent part) of a long line, marking the cut.
+fn truncate_from_start(text: &str, max_chars: usize) -> String {
+    let count = text.chars().count();
+    if count <= max_chars {
+        return text.to_string();
+    }
+
+    let tail: String = text.chars().skip(count - max_chars).collect();
+    format!("…{tail}")
+}
+
+fn stderr_tail_snapshot(tail: &StderrTail) -> Vec<String> {
+    tail.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .cloned()
+        .collect()
+}
+
+/// Append a bounded, already-redacted stderr excerpt to an error message.
+fn append_stderr_context(message: String, stderr_lines: &[String]) -> String {
+    if stderr_lines.is_empty() {
+        return message;
+    }
+
+    let mut excerpt = stderr_lines.join(" | ");
+    if excerpt.chars().count() > HANDSHAKE_STDERR_TOTAL_CHARS {
+        excerpt = truncate_from_start(&excerpt, HANDSHAKE_STDERR_TOTAL_CHARS);
+    }
+
+    format!("{message} Server stderr: {excerpt}")
+}
+
+/// Give the stderr reader a brief moment to drain what the child wrote before
+/// it exited, so the handshake failure can explain the cause.
+async fn collect_handshake_stderr(tail: &StderrTail) -> Vec<String> {
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut lines = stderr_tail_snapshot(tail);
+
+    if lines.is_empty() {
+        for _ in 0..10 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            lines = stderr_tail_snapshot(tail);
+            if !lines.is_empty() {
+                break;
+            }
+        }
+    }
+
+    lines
 }
 
 /// One read from a server's stderr.
@@ -647,7 +728,9 @@ impl Transport for StdioTransport {
             }
         };
 
-        // Start the async stderr reader if we got a handle
+        // Start the async stderr reader if we got a handle. It runs even without
+        // a log manager because the recent lines feed handshake diagnostics.
+        let stderr_tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
         if let Some(stderr) = child_stderr {
             spawn_stderr_reader(
                 stderr,
@@ -655,6 +738,7 @@ impl Transport for StdioTransport {
                 self.space_id,
                 self.server_id.clone(),
                 Arc::clone(&self.redact),
+                Arc::clone(&stderr_tail),
             );
         } else {
             warn!(
@@ -678,7 +762,11 @@ impl Transport for StdioTransport {
             Ok(Ok(client)) => client,
             Ok(Err(e)) => {
                 let hint = command_hint(&self.command);
-                let err = format!("MCP handshake failed: {e}.{hint}");
+                let stderr_lines = collect_handshake_stderr(&stderr_tail).await;
+                let err = append_stderr_context(
+                    format!("MCP handshake failed: {e}.{hint}"),
+                    &stderr_lines,
+                );
                 error!(server_id = %self.server_id, "{}", err);
                 self.log(LogLevel::Error, LogSource::Connection, err.clone())
                     .await;
@@ -686,7 +774,11 @@ impl Transport for StdioTransport {
             }
             Err(_) => {
                 let hint = command_hint(&self.command);
-                let err = format!("Connection timeout ({:?}).{hint}", self.connect_timeout);
+                let stderr_lines = collect_handshake_stderr(&stderr_tail).await;
+                let err = append_stderr_context(
+                    format!("Connection timeout ({:?}).{hint}", self.connect_timeout),
+                    &stderr_lines,
+                );
                 error!(server_id = %self.server_id, "{}", err);
                 self.log(LogLevel::Error, LogSource::Connection, err.clone())
                     .await;
@@ -820,6 +912,80 @@ mod tests {
             crate::pool::transport::scrub_secrets("nothing to hide", &secrets),
             "nothing to hide"
         );
+    }
+
+    #[test]
+    fn stderr_tail_keeps_only_recent_lines_and_bounds_their_size() {
+        let tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+        for i in 0..8 {
+            push_stderr_tail(&tail, &format!("line {i}"));
+        }
+        push_stderr_tail(&tail, "   ");
+        push_stderr_tail(&tail, &format!("{}END", "x".repeat(1_000)));
+
+        let lines = stderr_tail_snapshot(&tail);
+        assert_eq!(lines.len(), HANDSHAKE_STDERR_MAX_LINES);
+        assert_eq!(lines[0], "line 4");
+        assert_eq!(lines[3], "line 7");
+        assert!(lines[4].ends_with("END"));
+        assert!(lines[4].chars().count() <= HANDSHAKE_STDERR_LINE_CHARS + 1);
+        assert!(lines[4].starts_with('…'));
+    }
+
+    #[test]
+    fn handshake_error_appends_stderr_only_when_present() {
+        let plain = append_stderr_context("MCP handshake failed: bad.".into(), &[]);
+        assert_eq!(plain, "MCP handshake failed: bad.");
+
+        let with_stderr = append_stderr_context(
+            "MCP handshake failed: bad.".into(),
+            &[
+                "LoginRefreshRequired".to_string(),
+                "reauthenticate".to_string(),
+            ],
+        );
+        assert_eq!(
+            with_stderr,
+            "MCP handshake failed: bad. Server stderr: LoginRefreshRequired | reauthenticate"
+        );
+
+        let long = append_stderr_context(
+            "MCP handshake failed: bad.".into(),
+            &[format!("{}TAIL", "a".repeat(5_000))],
+        );
+        assert!(long.contains("TAIL"));
+        assert!(long.chars().count() < 1_500);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stdio_handshake_failure_exposes_redacted_server_stderr() {
+        let transport = StdioTransport::new(
+            "sh".to_string(),
+            vec![
+                "-c".to_string(),
+                "echo 'botocore.exceptions.LoginRefreshRequired: super-secret expired' >&2; exit 1"
+                    .to_string(),
+            ],
+            HashMap::new(),
+            Uuid::new_v4(),
+            "aws-mcp".to_string(),
+            None,
+            Duration::from_secs(3),
+            None,
+        )
+        .with_redacted_values(vec!["super-secret".to_string()]);
+
+        let result = transport.connect().await;
+        let TransportConnectResult::Failed(err) = result else {
+            panic!("expected the handshake to fail");
+        };
+
+        assert!(err.contains("MCP handshake failed:"), "{err}");
+        assert!(err.contains("Server stderr:"), "{err}");
+        assert!(err.contains("LoginRefreshRequired"), "{err}");
+        assert!(err.contains("[redacted]"), "{err}");
+        assert!(!err.contains("super-secret"), "{err}");
     }
 
     use super::*;

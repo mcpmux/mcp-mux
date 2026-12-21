@@ -397,8 +397,9 @@ fn spawn_stderr_reader(
     server_id: String,
     redact: Arc<Vec<String>>,
     stderr_tail: StderrTail,
-) {
+) -> tokio::task::JoinHandle<()> {
     let space_id_str = space_id.to_string();
+    let redact = Arc::new(redaction_needles(&redact));
 
     tokio::spawn(async move {
         let mut reader = tokio::io::BufReader::new(stderr);
@@ -439,7 +440,33 @@ fn spawn_stderr_reader(
                 let _ = log_manager.append(&space_id_str, &server_id, log).await;
             }
         }
-    });
+    })
+}
+
+/// Expand multiline secrets into per-line fragments so a PEM key or a
+/// multi-line token printed line by line is still fully redacted. Sorting
+/// longest first lets `scrub_secrets` replace a full secret before a fragment.
+fn redaction_needles(secrets: &[String]) -> Vec<String> {
+    let mut needles: Vec<String> = secrets
+        .iter()
+        .filter(|secret| !secret.is_empty())
+        .cloned()
+        .collect();
+
+    for secret in secrets {
+        if secret.contains('\n') || secret.contains('\r') {
+            for line in secret.lines() {
+                let fragment = line.trim();
+                if fragment.chars().count() >= 8 {
+                    needles.push(fragment.to_string());
+                }
+            }
+        }
+    }
+
+    needles.sort_by(|a, b| b.len().cmp(&a.len()));
+    needles.dedup();
+    needles
 }
 
 /// Keep the last few non-empty stderr lines, each truncated to a bounded size.
@@ -490,23 +517,23 @@ fn append_stderr_context(message: String, stderr_lines: &[String]) -> String {
     format!("{message} Server stderr: {excerpt}")
 }
 
-/// Give the stderr reader a brief moment to drain what the child wrote before
-/// it exited, so the handshake failure can explain the cause.
-async fn collect_handshake_stderr(tail: &StderrTail) -> Vec<String> {
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut lines = stderr_tail_snapshot(tail);
-
-    if lines.is_empty() {
-        for _ in 0..10 {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            lines = stderr_tail_snapshot(tail);
-            if !lines.is_empty() {
-                break;
-            }
+/// Wait (bounded) for the stderr reader to drain what the child wrote before
+/// exiting, so the handshake failure can explain the real cause instead of
+/// stopping at an informational line printed earlier.
+async fn collect_handshake_stderr(
+    tail: &StderrTail,
+    reader: Option<tokio::task::JoinHandle<()>>,
+) -> Vec<String> {
+    if let Some(mut handle) = reader {
+        if tokio::time::timeout(Duration::from_millis(500), &mut handle)
+            .await
+            .is_err()
+        {
+            handle.abort();
         }
     }
 
-    lines
+    stderr_tail_snapshot(tail)
 }
 
 /// One read from a server's stderr.
@@ -731,15 +758,16 @@ impl Transport for StdioTransport {
         // Start the async stderr reader if we got a handle. It runs even without
         // a log manager because the recent lines feed handshake diagnostics.
         let stderr_tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+        let mut stderr_reader: Option<tokio::task::JoinHandle<()>> = None;
         if let Some(stderr) = child_stderr {
-            spawn_stderr_reader(
+            stderr_reader = Some(spawn_stderr_reader(
                 stderr,
                 self.log_manager.clone(),
                 self.space_id,
                 self.server_id.clone(),
                 Arc::clone(&self.redact),
                 Arc::clone(&stderr_tail),
-            );
+            ));
         } else {
             warn!(
                 server_id = %self.server_id,
@@ -762,7 +790,8 @@ impl Transport for StdioTransport {
             Ok(Ok(client)) => client,
             Ok(Err(e)) => {
                 let hint = command_hint(&self.command);
-                let stderr_lines = collect_handshake_stderr(&stderr_tail).await;
+                let stderr_lines =
+                    collect_handshake_stderr(&stderr_tail, stderr_reader.take()).await;
                 let err = append_stderr_context(
                     format!("MCP handshake failed: {e}.{hint}"),
                     &stderr_lines,
@@ -774,7 +803,8 @@ impl Transport for StdioTransport {
             }
             Err(_) => {
                 let hint = command_hint(&self.command);
-                let stderr_lines = collect_handshake_stderr(&stderr_tail).await;
+                let stderr_lines =
+                    collect_handshake_stderr(&stderr_tail, stderr_reader.take()).await;
                 let err = append_stderr_context(
                     format!("Connection timeout ({:?}).{hint}", self.connect_timeout),
                     &stderr_lines,
@@ -915,6 +945,19 @@ mod tests {
     }
 
     #[test]
+    fn multiline_secret_fragments_are_scrubbed() {
+        let secret = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC\n-----END PRIVATE KEY-----".to_string();
+        let needles = redaction_needles(&[secret]);
+
+        let scrubbed = crate::pool::transport::scrub_secrets(
+            "error loading MIIEvQIBADANBgkqhkiG9w0BAQEFAASC",
+            &needles,
+        );
+
+        assert_eq!(scrubbed, "error loading [redacted]");
+    }
+
+    #[test]
     fn stderr_tail_keeps_only_recent_lines_and_bounds_their_size() {
         let tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
         for i in 0..8 {
@@ -986,6 +1029,28 @@ mod tests {
         assert!(err.contains("LoginRefreshRequired"), "{err}");
         assert!(err.contains("[redacted]"), "{err}");
         assert!(!err.contains("super-secret"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn collect_handshake_stderr_waits_for_staggered_reader_lines() {
+        let tail: StderrTail = Arc::new(Mutex::new(VecDeque::new()));
+        let tail_for_task = Arc::clone(&tail);
+        let handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            push_stderr_tail(&tail_for_task, "banner: starting");
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            push_stderr_tail(&tail_for_task, "LoginRefreshRequired: late cause");
+        });
+
+        let lines = collect_handshake_stderr(&tail, Some(handle)).await;
+
+        assert_eq!(
+            lines,
+            vec![
+                "banner: starting".to_string(),
+                "LoginRefreshRequired: late cause".to_string(),
+            ]
+        );
     }
 
     use super::*;

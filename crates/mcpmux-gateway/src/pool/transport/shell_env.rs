@@ -17,6 +17,12 @@ use tracing::{debug, info, warn};
 /// Cached shell PATH, resolved once on first access.
 static SHELL_PATH: OnceLock<Option<OsString>> = OnceLock::new();
 
+/// Daemons already inherit their service environment. Select it before
+/// opening transports so server startup never sources interactive profiles.
+pub fn use_process_path() {
+    SHELL_PATH.get_or_init(|| std::env::var_os("PATH"));
+}
+
 /// Get the user's full shell PATH.
 ///
 /// On Unix (macOS / Linux), this spawns the user's login shell to read the

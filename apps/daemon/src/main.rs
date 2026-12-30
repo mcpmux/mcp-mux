@@ -71,6 +71,7 @@ async fn run(args: Args) -> anyhow::Result<()> {
         mcpmux_core::branding::DISPLAY_NAME,
     );
 
+    mcpmux_gateway::pool::transport::shell_env::use_process_path();
     let mut runtime_builder = RuntimeBuilder::new()
         .with_data_dir(
             args.data_dir

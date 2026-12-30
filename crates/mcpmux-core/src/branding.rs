@@ -177,6 +177,40 @@ pub fn outbound_oauth_logo_uri() -> String {
 /// - Falls back to dynamic port if unavailable, then persists that port
 pub const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 45819;
 
+/// Loopback host constants for outbound OAuth callback URLs.
+///
+/// CIMD and DCR use `127.0.0.1` per RFC 8252 Section 7.3 (matching the
+/// published Client ID Metadata Document). Pre-registered (user-supplied)
+/// OAuth apps often require `localhost` because providers like HubSpot reject
+/// raw IP addresses in registered redirect URLs.
+pub const OAUTH_CALLBACK_HOST_LOCALHOST: &str = "localhost";
+pub const OAUTH_CALLBACK_HOST_LOOPBACK_IP: &str = "127.0.0.1";
+
+/// Validate and canonicalize a loopback host choice for an outbound OAuth
+/// redirect URI. Only `"localhost"` and `"127.0.0.1"` are accepted.
+pub fn normalize_oauth_callback_host(host: &str) -> Option<&'static str> {
+    let trimmed = host.trim();
+    if trimmed.eq_ignore_ascii_case(OAUTH_CALLBACK_HOST_LOCALHOST) {
+        Some(OAUTH_CALLBACK_HOST_LOCALHOST)
+    } else if trimmed == OAUTH_CALLBACK_HOST_LOOPBACK_IP {
+        Some(OAUTH_CALLBACK_HOST_LOOPBACK_IP)
+    } else {
+        None
+    }
+}
+
+/// Build a complete OAuth callback URI for a specific loopback host and port.
+pub fn oauth_callback_uri_for_host(host: &str, port: u16) -> String {
+    let canonical = normalize_oauth_callback_host(host).unwrap_or(OAUTH_CALLBACK_HOST_LOOPBACK_IP);
+    format!("http://{}:{}{}", canonical, port, oauth_callback_path())
+}
+
+/// Build a complete OAuth callback URI using `localhost` (for pre-registered
+/// OAuth clients on providers that reject raw IP addresses such as HubSpot).
+pub fn oauth_localhost_callback_uri_with_port(port: u16) -> String {
+    oauth_callback_uri_for_host(OAUTH_CALLBACK_HOST_LOCALHOST, port)
+}
+
 /// Build a complete OAuth callback URI for loopback redirect
 ///
 /// # Arguments
@@ -188,7 +222,7 @@ pub const DEFAULT_OAUTH_CALLBACK_PORT: u16 = 45819;
 /// // Returns: "http://127.0.0.1:9876/oauth2redirect"
 /// ```
 pub fn oauth_callback_uri_with_port(port: u16) -> String {
-    format!("http://127.0.0.1:{}{}", port, oauth_callback_path())
+    oauth_callback_uri_for_host(OAUTH_CALLBACK_HOST_LOOPBACK_IP, port)
 }
 
 // =============================================================================
@@ -279,6 +313,29 @@ mod tests {
         assert!(uri.contains(":9876"));
         assert!(uri.ends_with("/oauth2redirect"));
         assert_eq!(uri, "http://127.0.0.1:9876/oauth2redirect");
+    }
+
+    #[test]
+    fn test_oauth_callback_host_helpers() {
+        assert_eq!(
+            oauth_localhost_callback_uri_with_port(45819),
+            "http://localhost:45819/oauth2redirect"
+        );
+        assert_eq!(
+            oauth_callback_uri_for_host("LOCALHOST", 45819),
+            "http://localhost:45819/oauth2redirect"
+        );
+        assert_eq!(
+            oauth_callback_uri_for_host("127.0.0.1", 45819),
+            "http://127.0.0.1:45819/oauth2redirect"
+        );
+        // Arbitrary hosts are rejected and fall back safely to loopback IP
+        assert_eq!(normalize_oauth_callback_host("evil.example"), None);
+        assert_eq!(normalize_oauth_callback_host("0.0.0.0"), None);
+        assert_eq!(
+            oauth_callback_uri_for_host("evil.example", 45819),
+            "http://127.0.0.1:45819/oauth2redirect"
+        );
     }
 
     #[test]

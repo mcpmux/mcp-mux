@@ -81,3 +81,51 @@ async fn shutdown_is_idempotent() {
 
     assert!(pool.is_shutting_down());
 }
+
+#[tokio::test]
+async fn a_slow_drain_still_releases_the_oauth_callback_port() {
+    let pool = test_pool_service();
+    pool.oauth_manager()
+        .ensure_callback_port()
+        .await
+        .expect("callback server starts");
+
+    // A backend that accepts connections and never answers keeps a connect,
+    // and its connect lock, in flight past the caller's shutdown timeout.
+    let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = silent.local_addr().unwrap();
+    let acceptor = tokio::spawn(async move {
+        let mut held = Vec::new();
+        while let Ok((socket, _)) = silent.accept().await {
+            held.push(socket);
+        }
+    });
+    let connecting = {
+        let pool = pool.clone();
+        tokio::spawn(async move {
+            let ctx = ConnectionContext::new(
+                Uuid::new_v4(),
+                "silent-http",
+                ResolvedTransport::Http {
+                    url: format!("http://{addr}/mcp"),
+                    headers: HashMap::new(),
+                },
+            )
+            .with_auto_reconnect(true);
+            pool.connect_server(&ctx).await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Callers bound shutdown with a timeout (POOL_SHUTDOWN_TIMEOUT); the drain
+    // can't finish here, but the callback port must be released regardless.
+    let _ = tokio::time::timeout(Duration::from_millis(500), pool.shutdown()).await;
+    assert_eq!(
+        pool.oauth_manager().current_callback_port().await,
+        None,
+        "the callback server must be released even when the drain times out"
+    );
+
+    connecting.abort();
+    acceptor.abort();
+}

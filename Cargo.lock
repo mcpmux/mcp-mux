@@ -2980,11 +2980,13 @@ dependencies = [
  "clap",
  "libc",
  "mcpmux-control",
+ "mcpmux-core",
  "mcpmux-gateway",
  "mcpmux-runtime",
  "serde",
  "serde_json",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -2996,6 +2998,7 @@ dependencies = [
  "serde_json",
  "thiserror 1.0.69",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -3024,6 +3027,7 @@ dependencies = [
  "url",
  "urlencoding",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]

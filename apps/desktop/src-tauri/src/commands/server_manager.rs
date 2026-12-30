@@ -8,6 +8,7 @@
 
 use crate::AppState;
 use mcpmux_gateway::pool::transport::resolution::resolve_transport_config; // Import from gateway
+use mcpmux_gateway::pool::RegistrationGuards;
 use mcpmux_gateway::{
     ConnectionContext, ConnectionResult, ConnectionStatus, ServerKey, ServerManager,
 };
@@ -34,6 +35,37 @@ pub struct ServerStatusResponse {
 pub struct ServerManagerState {
     pub manager: Option<Arc<ServerManager>>,
     pub pool_service: Option<Arc<mcpmux_gateway::PoolService>>,
+}
+
+impl ServerManagerState {
+    /// The live gateway's manager and pool, or `None` while the gateway is
+    /// stopped (stop/restart clear both).
+    fn live(&self) -> Option<(Arc<ServerManager>, Arc<mcpmux_gateway::PoolService>)> {
+        Some((self.manager.clone()?, self.pool_service.clone()?))
+    }
+}
+
+/// Mark a server's cached features unavailable, through the gateway's
+/// FeatureService when it runs and in storage otherwise.
+async fn mark_features_unavailable(
+    gateway_state: &Arc<RwLock<crate::commands::gateway::GatewayAppState>>,
+    app_state: &AppState,
+    space_id: &str,
+    server_id: &str,
+) {
+    let feature_service = gateway_state.read().await.feature_service.clone();
+    let result = match feature_service {
+        Some(feature_service) => feature_service.mark_unavailable(space_id, server_id).await,
+        None => {
+            app_state
+                .server_feature_repository_core
+                .mark_unavailable(space_id, server_id)
+                .await
+        }
+    };
+    if let Err(e) = result {
+        warn!("[ServerManager] Failed to mark features unavailable: {}", e);
+    }
 }
 
 // Event bridge moved to unified gateway event system in commands/gateway.rs
@@ -112,18 +144,15 @@ pub async fn enable_server_v2(
         .await
         .map_err(|e| format!("Failed to update database: {}", e))?;
 
-    let manager_state = state.read().await;
-    let manager = manager_state
-        .manager
-        .as_ref()
-        .ok_or("ServerManager not initialized")?
-        .clone();
-    let pool_service = manager_state
-        .pool_service
-        .as_ref()
-        .ok_or("PoolService not initialized")?
-        .clone();
-    drop(manager_state);
+    // With the gateway stopped, enabling only persists the flag: the server
+    // connects with the other enabled servers when the gateway starts.
+    let Some((manager, pool_service)) = state.read().await.live() else {
+        info!(
+            "[ServerManager] Server {} enabled while the gateway is stopped",
+            server_id
+        );
+        return Ok(());
+    };
 
     let key = ServerKey::new(space_uuid, &server_id);
 
@@ -154,8 +183,18 @@ pub async fn enable_server_v2(
         ConnectionResult::OAuthRequired { .. } => {
             // OAuth is needed - set state to AuthRequired
             // auto_reconnect=true prevented OAuth flow from starting, so no cancel needed
-            // User will click "Connect" to start the actual OAuth flow
-            manager.set_auth_required(&key, None).await;
+            // User will click "Connect" to start the actual OAuth flow.
+            // Only over this enable's own Connecting, under the lock: a disable
+            // or client change that ran meanwhile has set the state.
+            {
+                let _lock = RegistrationGuards::shared()
+                    .lock(space_uuid, &server_id)
+                    .await;
+                if !manager.is_status(&key, ConnectionStatus::Connecting).await {
+                    return Ok(());
+                }
+                manager.set_auth_required(&key, None).await;
+            }
 
             // Mark features unavailable - not connected
             if let Some(ref feature_service) = gateway_state.read().await.feature_service {
@@ -184,6 +223,8 @@ pub async fn enable_server_v2(
 
             Err(error)
         }
+        // Auto connects start no sign-in to supersede
+        ConnectionResult::Superseded { .. } => Ok(()),
     }
 }
 
@@ -206,31 +247,28 @@ pub async fn disable_server_v2(
         .map_err(|e| format!("Failed to get server: {}", e))?
         .ok_or_else(|| format!("Server {} not installed", server_id))?;
 
-    let manager_state = state.read().await;
-    let manager = manager_state
-        .manager
-        .as_ref()
-        .ok_or("ServerManager not initialized")?
-        .clone();
-    let pool_service = manager_state
-        .pool_service
-        .as_ref()
-        .ok_or("PoolService not initialized")?
-        .clone();
-    drop(manager_state);
+    // Disabling keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock(space_uuid, &server_id)
+        .await;
 
-    let key = ServerKey::new(space_uuid, &server_id);
+    // The gateway may be stopped (no manager or pool): disabling then only
+    // updates storage.
+    if let Some((manager, pool_service)) = state.read().await.live() {
+        let key = ServerKey::new(space_uuid, &server_id);
 
-    // Just remove from pool (close connection) but don't clear tokens
-    pool_service.remove_instance(space_uuid, &server_id);
+        // Just remove from pool (close connection) but don't clear tokens
+        pool_service.remove_instance(space_uuid, &server_id);
 
-    // Cancel any pending OAuth flows
-    pool_service
-        .oauth_manager()
-        .cancel_flow_for_space(space_uuid, &server_id);
+        // Cancel any pending OAuth flows
+        pool_service
+            .oauth_manager()
+            .cancel_flow_for_space(space_uuid, &server_id);
 
-    // Update state to disconnected (not connected, but not cleared either)
-    manager.set_disconnected(&key).await;
+        // Update state to disconnected (not connected, but not cleared either)
+        manager.set_disconnected(&key).await;
+    }
 
     // Update database - just mark as disabled
     app_state
@@ -241,14 +279,7 @@ pub async fn disable_server_v2(
 
     // Mark features as unavailable (they'll be re-discovered on re-enable)
     // This ensures features don't show in effective features while server is disabled
-    if let Some(ref feature_service) = gateway_state.read().await.feature_service {
-        if let Err(e) = feature_service
-            .mark_unavailable(&space_id, &server_id)
-            .await
-        {
-            warn!("[ServerManager] Failed to mark features unavailable: {}", e);
-        }
-    }
+    mark_features_unavailable(&gateway_state, &app_state, &space_id, &server_id).await;
 
     info!(
         "[ServerManager] Server {} disabled (features unavailable, tokens preserved)",
@@ -345,7 +376,24 @@ pub async fn start_auth_v2(
             Ok(())
         }
         ConnectionResult::OAuthRequired { auth_url } => {
-            manager.set_authenticating(&key, auth_url.clone()).await;
+            // Recorded only while this sign-in is still pending, under the lock
+            // its cancellers hold: one cancelled meanwhile has set the state.
+            {
+                let _lock = RegistrationGuards::shared()
+                    .lock(space_uuid, &server_id)
+                    .await;
+                if !pool_service
+                    .oauth_manager()
+                    .is_flow_active(space_uuid, &server_id, &auth_url)
+                {
+                    info!(
+                        "[ServerManager] Sign-in for {} was cancelled before it opened",
+                        server_id
+                    );
+                    return Ok(());
+                }
+                manager.set_authenticating(&key, auth_url.clone()).await;
+            }
             if !manager.open_browser(&auth_url) {
                 manager
                     .set_error(&key, mcpmux_gateway::pool::REFUSED_AUTH_URL.to_string())
@@ -357,6 +405,15 @@ pub async fn start_auth_v2(
         ConnectionResult::Failed { error } => {
             manager.set_error(&key, error.clone()).await;
             Err(error)
+        }
+        // A newer action (the client was saved or cleared, the server was
+        // disconnected, ...) stopped this sign-in and set the server's state.
+        ConnectionResult::Superseded { reason } => {
+            info!(
+                "[ServerManager] Sign-in for {} superseded: {}",
+                server_id, reason
+            );
+            Ok(())
         }
     }
 }
@@ -386,10 +443,21 @@ pub async fn cancel_auth_v2(
 
     let key = ServerKey::new(space_uuid, &server_id);
 
-    // Cancel the pending OAuth flow in BackendOAuthManager
+    // Held through the state writes below: the success handlers check that
+    // the sign-in is current under this lock, so a success either lands before
+    // this cancel or sees it.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock(space_uuid, &server_id)
+        .await;
+
+    // Cancel the pending OAuth flow in BackendOAuthManager, and drop the
+    // server's instance: a post-sign-in reconnect still running on it then
+    // finishes on an orphan and is shut down instead of serving tools while
+    // the server shows "Authentication cancelled".
     pool_service
         .oauth_manager()
         .cancel_flow_for_space(space_uuid, &server_id);
+    pool_service.remove_instance(space_uuid, &server_id);
 
     // Clear oauth_connected flag - requires fresh approval
     if let Ok(Some(installed)) = app_state
@@ -468,28 +536,25 @@ pub async fn logout_server(
 ) -> Result<(), String> {
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
-    let manager_state = server_manager_state.read().await;
-    let manager = manager_state
-        .manager
-        .as_ref()
-        .ok_or("ServerManager not initialized")?
-        .clone();
-    let pool_service = manager_state
-        .pool_service
-        .as_ref()
-        .ok_or("PoolService not initialized")?
-        .clone();
-    drop(manager_state);
-
+    // The gateway may be stopped (no manager or pool): logging out then only
+    // updates storage.
+    // Held while cancelling and deleting: a sign-in saving tokens finishes
+    // first, and one still running can't save any afterwards.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock_registration(space_uuid, &server_id)
+        .await;
+    let live = server_manager_state.read().await.live();
     let key = ServerKey::new(space_uuid, &server_id);
 
-    // 1. Close active connection (if any)
-    pool_service.remove_instance(space_uuid, &server_id);
+    if let Some((_, ref pool_service)) = live {
+        // 1. Close active connection (if any)
+        pool_service.remove_instance(space_uuid, &server_id);
 
-    // 2. Cancel any pending OAuth flows
-    pool_service
-        .oauth_manager()
-        .cancel_flow_for_space(space_uuid, &server_id);
+        // 2. Cancel any pending OAuth flows
+        pool_service
+            .oauth_manager()
+            .cancel_flow_for_space(space_uuid, &server_id);
+    }
 
     // 3. Clear all credentials for this server
     if let Err(e) = app_state
@@ -524,19 +589,14 @@ pub async fn logout_server(
     }
 
     // 5. Set state = auth_required (keep enabled = true)
-    manager
-        .set_auth_required(&key, Some("Logged out - please reconnect".to_string()))
-        .await;
+    if let Some((ref manager, _)) = live {
+        manager
+            .set_auth_required(&key, Some("Logged out - please reconnect".to_string()))
+            .await;
+    }
 
     // 6. Mark features unavailable - not connected
-    if let Some(ref feature_service) = gateway_state.read().await.feature_service {
-        if let Err(e) = feature_service
-            .mark_unavailable(&space_id, &server_id)
-            .await
-        {
-            warn!("[ServerManager] Failed to mark features unavailable: {}", e);
-        }
-    }
+    mark_features_unavailable(&gateway_state, &app_state, &space_id, &server_id).await;
 
     info!(
         "[ServerManager] Server {} logged out (tokens cleared, features unavailable)",
@@ -563,20 +623,17 @@ pub async fn disconnect_server_v2(
 
     let space_uuid = Uuid::parse_str(&space_id).map_err(|e| format!("Invalid space_id: {}", e))?;
 
-    let manager_state = server_manager_state.read().await;
-    let manager = manager_state
-        .manager
-        .as_ref()
-        .ok_or("ServerManager not initialized")?
-        .clone();
-    let pool_service = manager_state
-        .pool_service
-        .as_ref()
-        .ok_or("PoolService not initialized")?
-        .clone();
-    drop(manager_state);
+    // Nothing is connected while the gateway is stopped.
+    let Some((manager, pool_service)) = server_manager_state.read().await.live() else {
+        return Ok(());
+    };
 
     let key = ServerKey::new(space_uuid, &server_id);
+    // Disconnecting keeps the tokens: a token save in progress finishes first,
+    // and the cancel below stops a sign-in still running.
+    let _registration_lock = RegistrationGuards::shared()
+        .lock(space_uuid, &server_id)
+        .await;
 
     // 1. Close active connection only
     pool_service.remove_instance(space_uuid, &server_id);
@@ -595,7 +652,7 @@ pub async fn disconnect_server_v2(
         .flatten();
     let is_oauth = installed
         .and_then(|i| i.get_definition())
-        .map(|def| matches!(def.auth, Some(AuthConfig::Oauth)))
+        .map(|def| matches!(def.auth, Some(AuthConfig::Oauth { .. })))
         .unwrap_or(false);
 
     // 4. Set state based on server type

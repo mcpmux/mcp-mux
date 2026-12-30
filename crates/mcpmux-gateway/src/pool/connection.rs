@@ -46,6 +46,14 @@ pub enum ConnectionResult {
         /// Error message
         error: String,
     },
+    /// The OAuth sign-in this connect started was stopped by a newer action
+    /// (the server's OAuth client was changed or cleared, or the server was
+    /// disconnected, disabled or logged out). That action has set the
+    /// server's state, so callers leave it alone.
+    Superseded {
+        /// Why the sign-in stopped
+        reason: String,
+    },
 }
 
 /// Connection Service handles server connection lifecycle
@@ -157,11 +165,19 @@ impl ConnectionService {
         // Determine the actual config to use (checking for DCR override)
         let mut final_config = config.clone();
 
-        // If HTTP, check if we have a DCR registration with a different URL
+        // If HTTP, check if we have a DCR registration with a different URL.
+        // For user-configured (pre-registered) clients, keep the server definition's
+        // configured URL authoritative.
         if let Some(config_url) = config.url() {
-            if let Ok(Some(registration)) = self.backend_oauth_repo.get(&space_id, server_id).await
+            if let Ok(Some(registration)) = self
+                .backend_oauth_repo
+                .get_summary(&space_id, server_id)
+                .await
             {
-                if registration.server_url != config_url {
+                if !registration.user_configured
+                    && !registration.server_url.is_empty()
+                    && registration.server_url != config_url
+                {
                     info!(
                         "[ConnectionService] Overriding config URL with DCR URL: {}",
                         mcpmux_core::log_redact::url_for_log(&registration.server_url)
@@ -261,13 +277,15 @@ impl ConnectionService {
                 }
             }
             TransportConnectResult::OAuthRequired { server_url } => {
-                // Log OAuth requirement to server log
+                // Log OAuth requirement to server log (redact URL query/fragment/userinfo)
                 self.log_connection_event(
                     &space_id,
                     server_id,
                     mcpmux_core::LogLevel::Info,
                     "OAuth authentication required - waiting for user authorization",
-                    Some(serde_json::json!({ "server_url": server_url })),
+                    Some(serde_json::json!({
+                        "server_url": mcpmux_core::log_redact::url_for_log(&server_url)
+                    })),
                 )
                 .await;
 
@@ -468,10 +486,16 @@ impl ConnectionService {
             space_id, server_id
         );
 
-        // Get server URL from OAuth registration
-        let server_url = match self.backend_oauth_repo.get(&space_id, server_id).await {
-            Ok(Some(registration)) => registration.server_url,
-            Ok(None) => {
+        // Get server URL from OAuth registration (without decrypting client_secret)
+        let server_url = match self
+            .backend_oauth_repo
+            .get_summary(&space_id, server_id)
+            .await
+        {
+            Ok(Some(registration)) if !registration.server_url.is_empty() => {
+                registration.server_url
+            }
+            Ok(Some(_)) | Ok(None) => {
                 return ConnectionResult::Failed {
                     error: "No OAuth registration found - cannot determine server URL".to_string(),
                 };
@@ -653,6 +677,9 @@ impl ConnectionService {
             }
             Ok(OAuthInitResult::NotSupported(reason)) => ConnectionResult::Failed {
                 error: format!("OAuth not supported: {}", reason),
+            },
+            Err(e) if super::oauth::is_superseded(&e) => ConnectionResult::Superseded {
+                reason: e.to_string(),
             },
             Err(e) => ConnectionResult::Failed {
                 error: format!("OAuth flow failed: {}", e),

@@ -18,6 +18,7 @@ mod instance;
 mod oauth;
 mod oauth_registration;
 mod oauth_utils;
+mod registration_guard;
 mod routing;
 mod server_manager;
 mod service;
@@ -37,8 +38,11 @@ pub use instance::{
 // OAuth
 pub use credential_store::DatabaseCredentialStore;
 pub use oauth::{
-    OAuthCallback, OAuthCompleteEvent, OAuthInitResult, OAuthTokenInfo, OutboundOAuthManager,
+    is_superseded, OAuthCallback, OAuthCompleteEvent, OAuthInitResult, OAuthTokenInfo,
+    OutboundOAuthManager,
 };
+pub use oauth_utils::{checked_oauth_url, extract_origin, is_acceptable_oauth_endpoint};
+pub use registration_guard::{FlowSuperseded, FlowTicket, RegistrationGuards, RegistrationLock};
 
 // SOLID Services
 pub use connection::{ConnectionResult, ConnectionService};

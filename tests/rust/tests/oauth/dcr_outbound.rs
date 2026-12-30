@@ -626,7 +626,8 @@ async fn client_secret_is_sent_with_the_registered_auth_method() {
     assert_eq!(registration.client_secret_expires_at, None);
     // What's stored is the server's own metadata, not the narrowed list
     assert_eq!(
-        registration.metadata.unwrap().additional_fields["token_endpoint_auth_methods_supported"],
+        registration.metadata.as_ref().unwrap().additional_fields
+            ["token_endpoint_auth_methods_supported"],
         serde_json::json!(["client_secret_basic", "client_secret_post"])
     );
 

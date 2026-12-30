@@ -184,30 +184,55 @@ impl HttpTransport {
         // Set our database-backed credential store
         auth_manager.set_credential_store(credential_store);
 
-        let registration = self
+        let registration = match self
             .backend_oauth_repo
             .get(&self.space_id, &self.server_id)
             .await
-            .unwrap_or_else(|e| {
+        {
+            Ok(reg) => reg,
+            Err(e) => {
+                // If a user-configured pre-registered client secret cannot be
+                // decrypted (e.g. after a master key reset), require explicit
+                // sign-in so start_oauth_flow surfaces the actionable error
+                // instead of falling back to DCR/CIMD.
+                if self
+                    .backend_oauth_repo
+                    .get_summary(&self.space_id, &self.server_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|s| s.user_configured)
+                {
+                    warn!(
+                        server_id = %self.server_id,
+                        "Stored pre-registered OAuth client secret could not be decrypted: {}",
+                        e
+                    );
+                    return TransportConnectResult::OAuthRequired {
+                        server_url: self.url.clone(),
+                    };
+                }
                 warn!(
                     server_id = %self.server_id,
                     "Failed to load OAuth client registration: {}", e
                 );
                 None
-            });
+            }
+        };
 
-        // Pin checked metadata before rmcp can refresh with the stored
-        // credentials: the metadata saved at sign-in, or freshly discovered
-        // metadata that passes the same endpoint check. rmcp never
-        // re-discovers it unchecked.
-        use crate::pool::oauth_utils::{pin_checked_metadata, MetadataPin};
-        match pin_checked_metadata(&mut auth_manager, registration.as_ref(), &self.url).await {
-            MetadataPin::Stored | MetadataPin::Discovered => {}
-            MetadataPin::Refused => {
+        // Never send a user-configured client_secret over plaintext http:// or
+        // to a different origin than the one it was saved for.
+        if let Some(ref reg) = registration {
+            if reg.user_configured
+                && (!crate::pool::oauth_utils::is_acceptable_oauth_endpoint(&self.url)
+                    || !crate::pool::oauth_utils::registration_matches_server_origin(
+                        reg, &self.url,
+                    ))
+            {
                 self.log(
                     LogLevel::Warn,
                     LogSource::OAuth,
-                    "OAuth metadata names an endpoint McpMux won't use; sign-in required"
+                    "Server URL origin changed or is not acceptable for stored pre-registered OAuth client credentials; re-authorization required"
                         .to_string(),
                 )
                 .await;
@@ -215,24 +240,47 @@ impl HttpTransport {
                     server_url: self.url.clone(),
                 };
             }
-            MetadataPin::Unavailable => {
-                // Some servers don't publish metadata. Use the stored access
-                // token as is (no refresh, so no credentials go to a token
-                // endpoint).
-                self.log(
-                    LogLevel::Warn,
-                    LogSource::OAuth,
-                    "OAuth metadata unavailable, trying the stored access token".to_string(),
-                )
-                .await;
-                return self.connect_with_manual_token(header_map).await;
-            }
         }
+
+        // Pin checked metadata before rmcp can refresh with the stored
+        // credentials: the metadata saved at sign-in, or freshly discovered
+        // metadata that passes the same endpoint check. rmcp never
+        // re-discovers it unchecked.
+        use crate::pool::oauth_utils::{pin_checked_metadata, MetadataPin};
+        let pinned_metadata =
+            match pin_checked_metadata(&mut auth_manager, registration.as_ref(), &self.url).await {
+                MetadataPin::Stored(meta) | MetadataPin::Discovered(meta) => meta,
+                MetadataPin::Refused => {
+                    self.log(
+                        LogLevel::Warn,
+                        LogSource::OAuth,
+                        "OAuth metadata names an endpoint McpMux won't use; sign-in required"
+                            .to_string(),
+                    )
+                    .await;
+                    return TransportConnectResult::OAuthRequired {
+                        server_url: self.url.clone(),
+                    };
+                }
+                MetadataPin::Unavailable => {
+                    // Some servers don't publish metadata. Use the stored access
+                    // token as is (no refresh, so no credentials go to a token
+                    // endpoint).
+                    self.log(
+                        LogLevel::Warn,
+                        LogSource::OAuth,
+                        "OAuth metadata unavailable, trying the stored access token".to_string(),
+                    )
+                    .await;
+                    return self.connect_with_manual_token(header_map).await;
+                }
+            };
         // Initialize from stored credentials, including the client secret rmcp doesn't
         // restore. A stored client that can't be configured comes back as Ok(false).
         let init_result = crate::pool::oauth_utils::initialize_from_store(
             &mut auth_manager,
             registration.as_ref(),
+            Some(&pinned_metadata),
         )
         .await;
 

@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tokio::sync::broadcast;
 use tracing::{debug, error, info, warn};
 
-use crate::pool::OAuthCompleteEvent;
+use crate::pool::{OAuthCompleteEvent, RegistrationGuards};
 
 /// OAuth event handler
 pub struct OAuthEventHandler {
@@ -85,6 +85,19 @@ impl OAuthEventHandler {
                         event.server_id
                     )
                 })?;
+
+            // Under the registration lock, and only for a sign-in still current:
+            // a logout or disable that ran after it must not be undone.
+            let _registration_lock = RegistrationGuards::shared()
+                .lock(event.space_id, &event.server_id)
+                .await;
+            if !event.is_current() {
+                debug!(
+                    "[OAuthHandler] Sign-in for {}/{} superseded - not setting oauth_connected",
+                    event.space_id, event.server_id
+                );
+                return Ok(());
+            }
 
             // Set oauth_connected=true
             self.installed_server_repo
